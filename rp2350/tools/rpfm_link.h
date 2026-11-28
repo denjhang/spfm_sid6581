@@ -43,6 +43,7 @@ bool rpfm_link_is_open(void);
  * player uses are repeated here; the rest stay in the firmware header. */
 #define CMD_RESET      0x03
 #define CMD_BOOTSEL    0x20
+#define CMD_QUERY      0x10
 #define CMD_SID_EVENTS 0x30
 #define CMD_PHI2       0x31
 #define CMD_SID_WRITE  0x32
@@ -90,5 +91,11 @@ bool rpfm_sid_write_now(uint8_t reg, uint8_t val);
  * against absolute deadlines, exactly like the SPFM player does, so a slow
  * frame cannot make the tune drift. */
 int64_t rpfm_now_us(void);
+
+/* Send one CMD_QUERY frame and hand back the whole uplink reply verbatim
+ * (byte 0 is the report id, always 0). For probes that define their own
+ * payload layout in the reply instead of using the standard ACK/STATUS
+ * header. Returns false if the board did not answer. */
+bool rpfm_link_query_raw(uint8_t *out, size_t out_len);
 
 #endif /* RPFM_LINK_H */

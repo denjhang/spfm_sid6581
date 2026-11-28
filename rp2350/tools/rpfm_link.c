@@ -191,6 +191,22 @@ uint16_t rpfm_link_queue_level(void)
     return (uint16_t)(rbuf[3] | (rbuf[4] << 8));
 }
 
+bool rpfm_link_query_raw(uint8_t *out, size_t out_len)
+{
+    if (s_handle == INVALID_HANDLE_VALUE) return false;
+    if (out_len < 64) return false;
+
+    if (!rpfm_link_send(CMD_QUERY, NULL, 0, NULL)) return false;
+
+    uint8_t rbuf[65];
+    memset(rbuf, 0, sizeof rbuf);
+    rbuf[0] = 0;
+    if (!HidD_GetInputReport(s_handle, rbuf, 65)) return false;
+    /* rbuf[0] is the report id; the 64-byte frame starts at rbuf[1]. */
+    memcpy(out, rbuf + 1, 64);
+    return true;
+}
+
 /* ---- SID event stream ------------------------------------------------- */
 
 void rpfm_sid_stream_begin(void)

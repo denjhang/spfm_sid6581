@@ -40,6 +40,16 @@ add_executable(led_test
     src/usb_descriptors.c
 )
 
+# QSPI flash identification probe. Reports JEDEC ID, SFDP, unique ID, and does
+# one erase-program-readback test at 0xF00000 to prove whether the full 16 MB
+# address range is really there. Same USB descriptors, so both flash.sh and the
+# host probe find it. Deliberately does NOT play anything, and does no flash
+# work after tud_init(), so there is no second core to lock out.
+add_executable(flashprobe
+    src/flashprobe.c
+    src/usb_descriptors.c
+)
+
 # tusb_config.h has to win over the SDK's own copy.
 include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
@@ -67,6 +77,19 @@ target_link_libraries(led_test PRIVATE
     tinyusb_device
 )
 
+# flash_range_erase() has hard_assert(offset + count <= PICO_FLASH_SIZE_BYTES),
+# and pico2.h defaults that to 4 MB. The whole point of this probe is to write
+# at 0xF00000, which is past 4 MB, so the target has to be told the chip might
+# be 16 MB. If it turns out not to be, the probe's alias check at 0x300000 is
+# what reports that - it never touches anything below 3 MB.
+target_link_libraries(flashprobe PRIVATE
+    pico_stdlib
+    hardware_gpio
+    hardware_flash
+    tinyusb_device
+)
+target_compile_definitions(flashprobe PRIVATE PICO_FLASH_SIZE_BYTES=16777216)
+
 # The USB stack is the only console; UART stdio would fight the pins.
 pico_enable_stdio_usb(rpfm_sid_player 0)
 pico_enable_stdio_uart(rpfm_sid_player 0)
@@ -74,5 +97,9 @@ pico_enable_stdio_uart(rpfm_sid_player 0)
 pico_enable_stdio_usb(led_test 0)
 pico_enable_stdio_uart(led_test 0)
 
+pico_enable_stdio_usb(flashprobe 0)
+pico_enable_stdio_uart(flashprobe 0)
+
 pico_add_extra_outputs(rpfm_sid_player)
 pico_add_extra_outputs(led_test)
+pico_add_extra_outputs(flashprobe)
