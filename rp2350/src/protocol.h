@@ -76,6 +76,21 @@
 #define CMD_FS_STAT     0x49
 #define CMD_FS_ABORT    0x4A
 
+/* ---- APP 加载 (0x50-0x5F) ------------------------------------------- *
+ *
+ * The APP is an ELF living in littlefs; this loads it into SRAM at a fixed
+ * address and jumps to it. No relocation, no symbol resolution (see
+ * src/app_abi.h). One command, because there is nothing to sequence:
+ *
+ *   APP_RUN [len][path]   -> uplink: app_run_t in the FS reply slot
+ *
+ * The uplink reuses the FS reply layout (magic 'F','S' at frame byte 8) so
+ * the host needs no new parsing path. Inside it:
+ *   value = rc (APP_OK or negative error), aux = entry address
+ *   data[0..3]  segments, data[4..7] bytes copied, data[8..11] app_main() ret
+ */
+#define CMD_APP_RUN     0x50
+
 #define CMD_NOP         0xFF
 
 // STATUS bits

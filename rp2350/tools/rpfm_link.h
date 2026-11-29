@@ -136,4 +136,21 @@ typedef struct {
 bool rpfm_fs_send(uint8_t cmd, const uint8_t *payload, uint8_t plen,
                   rpfm_fs_reply_t *out);
 
+/* ---- APP loading ------------------------------------------------------ *
+ * The APP is an ELF stored in littlefs. Loading it copies its PT_LOAD
+ * segments into SRAM at a fixed address and jumps to app_main. It runs
+ * synchronously on the device: the USB link stalls until it returns, so
+ * this is for short tasks only. */
+#define CMD_APP_RUN     0x50
+
+typedef struct {
+    int32_t  rc;        /* 0 = ok, otherwise a negative APP_ERR_* */
+    uint32_t entry;     /* address that was jumped to */
+    uint32_t segs;      /* PT_LOAD segments copied */
+    uint32_t bytes;     /* bytes copied (excludes .bss) */
+    int32_t  ret;       /* app_main()'s return value */
+} rpfm_app_result_t;
+
+bool rpfm_app_run(const char *path, rpfm_app_result_t *out);
+
 #endif /* RPFM_LINK_H */

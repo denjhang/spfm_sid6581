@@ -31,6 +31,10 @@ add_executable(rpfm_sid_player
     src/usb_descriptors.c
     src/rpfm_fs.c
     src/rpfm_fs_cmd.c
+    src/app_loader.c
+    src/sched.c
+    src/sid_source.c
+    src/sid_hw.c
     src/littlefs/lfs.c
     src/littlefs/lfs_util.c
     src/emu/scc.c
@@ -64,6 +68,38 @@ add_executable(lfstest
     src/littlefs/lfs.c
     src/littlefs/lfs_util.c
 )
+
+# ---- demo APP -------------------------------------------------------------
+#
+# A loadable ELF, not a Pico program: no crt0, no SDK, no flash startup. It is
+# linked at base 0 and the loader adds the load address to every relocation, so
+# moving the APP region (or growing the kernel) never requires rebuilding APPs.
+# That is why --emit-relocs is here: without it the ELF carries no .rel.*
+# sections and the loader would have nothing to apply, leaving every absolute
+# pointer at its base-0 offset.
+#
+# Doing this with add_executable would drag in the SDK's startup code and
+# memmap, hence the explicit compiler invocation.
+set(APP_LD   ${CMAKE_CURRENT_SOURCE_DIR}/src/app.ld)
+set(APP_ELF  ${CMAKE_CURRENT_BINARY_DIR}/demo_app.elf)
+set(APP_BIN  ${CMAKE_CURRENT_BINARY_DIR}/demo_app.bin)
+
+add_custom_command(
+    OUTPUT ${APP_ELF} ${APP_BIN}
+    COMMAND ${CMAKE_C_COMPILER}
+            -mcpu=cortex-m33 -mthumb -O2 -ffreestanding -fno-common
+            -nostdlib -nostartfiles
+            -T ${APP_LD}
+            -Wl,--emit-relocs
+            -Wl,--build-id=none
+            -o ${APP_ELF}
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/demo_app.c
+    COMMAND ${CMAKE_OBJCOPY} -O binary ${APP_ELF} ${APP_BIN}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/demo_app.c ${APP_LD}
+    COMMENT "Building demo APP ELF (position independent, linked at 0)"
+)
+
+add_custom_target(demo_app ALL DEPENDS ${APP_ELF} ${APP_BIN})
 
 # tusb_config.h has to win over the SDK's own copy.
 include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/src)

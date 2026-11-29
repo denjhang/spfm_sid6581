@@ -82,6 +82,13 @@ static void path_from(const uint8_t *payload, uint8_t len, char *out)
 
 /* ---------------------------------------------------------------- */
 
+/* FS 回复的 12 字节数据槽，供 app_loader 填写 */
+void rpfm_fs_put_slot(uint32_t value, uint32_t aux, const void *data, uint32_t n)
+{
+    reply_reset(0, value, aux);
+    if (n) reply_put(data, n);
+}
+
 void rpfm_fs_handle(uint8_t cmd, const uint8_t *payload, uint8_t len)
 {
     lfs_t *fs = rpfm_fs();

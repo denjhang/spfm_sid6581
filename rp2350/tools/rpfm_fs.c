@@ -44,6 +44,22 @@ static const char *err_name(int e)
     }
 }
 
+/* APP 加载器的错误码，与 src/app_loader.h 保持一致 */
+static const char *app_err_name(int32_t rc)
+{
+    switch (rc) {
+    case -1: return "APP_ERR_NOENT (file not found)";
+    case -2: return "APP_ERR_NOTELF (not an ELF)";
+    case -3: return "APP_ERR_NOTARM (not ARM)";
+    case -4: return "APP_ERR_NOTEXEC (not ET_EXEC)";
+    case -5: return "APP_ERR_OUTOFRANGE (segment outside the APP region)";
+    case -6: return "APP_ERR_READ (read failed)";
+    case -7: return "APP_ERR_NOENTRY (entry not inside the APP region - wrong ELF?)";
+    case -8: return "APP_ERR_NOFS (littlefs not mounted)";
+    default: return "unknown error";
+    }
+}
+
 /* rpfm_fs_send 有两条失败路径，要分开报：
  *   - 板子没回帧（HID 被别的进程占着，或板子没响应）
  *   - 回了帧但 littlefs 报错
@@ -119,7 +135,8 @@ int main(int argc, char **argv)
             "  rpfm_fs get <remote> <local>\n"
             "  rpfm_fs rm <remote>\n"
             "  rpfm_fs mkdir <remote>\n"
-            "  rpfm_fs stat <remote>\n");
+            "  rpfm_fs stat <remote>\n"
+            "  rpfm_fs run <remote ELF>\n");
         return 2;
     }
 
@@ -257,6 +274,29 @@ int main(int argc, char **argv)
             fprintf(stderr, "WARNING: expected %u bytes, got %u\n", expect, got_total);
             rc = 1;
         }
+
+    } else if (!strcmp(cmd, "run")) {
+        if (argc < 3) { fprintf(stderr, "run needs a remote ELF path\n"); rc = 2; goto done; }
+        rpfm_app_result_t a;
+        bool got = rpfm_app_run(argv[2], &a);
+        /* Print the header first: stderr is unbuffered and would otherwise
+         * appear above it and read like a failure of the wrong thing. */
+        fflush(stderr);
+        printf("run %s\n", argv[2]);
+        if (!got) {
+            fprintf(stderr, "  no reply from board\n");
+            rc = 1; goto done;
+        }
+        if (a.rc != 0) {
+            printf("  FAILED   : %s\n", app_err_name(a.rc));
+            rc = 1;
+            goto done;
+        }
+        printf("  entry    : 0x%08X\n", a.entry);
+        printf("  segments : %u\n", a.segs);
+        printf("  copied   : %u bytes\n", a.bytes);
+        printf("  app_main : 0x%08X (%d)\n", (uint32_t)a.ret, a.ret);
+        printf("  OK\n");
 
     } else {
         fprintf(stderr, "unknown command: %s\n", cmd);

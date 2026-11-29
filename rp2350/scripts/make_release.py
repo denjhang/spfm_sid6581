@@ -1,4 +1,4 @@
-"""打包 v1.8 的 bin 与 src 两个 zip。
+"""打包 v1.9 的 bin 与 src 两个 zip。
 
 沿用 v1.3/v1.4 的做法（本仓库没有 zip.exe，也没有压缩工具链）：
 用 Python 的 zipfile 直接写。Windows 路径要用反斜杠，/tmp 在 Python 里
@@ -8,8 +8,8 @@ import os
 import zipfile
 
 ROOT = r"E:\working\zcode-projects\spfm_sid6581"
-OUT_BIN = os.path.join(ROOT, "spfm_sid6581-rp2350-v1.8-bin.zip")
-OUT_SRC = os.path.join(ROOT, "spfm_sid6581-rp2350-v1.8-src.zip")
+OUT_BIN = os.path.join(ROOT, "spfm_sid6581-rp2350-v1.9-bin.zip")
+OUT_SRC = os.path.join(ROOT, "spfm_sid6581-rp2350-v1.9-src.zip")
 
 # 固件产物 + 上位机工具
 BIN_FILES = [
@@ -18,6 +18,7 @@ BIN_FILES = [
     ("rp2350/build/led_test.uf2",        "firmware/led_test.uf2"),
     ("rp2350/build/flashprobe.uf2",      "firmware/flashprobe.uf2"),
     ("rp2350/build/lfstest.uf2",         "firmware/lfstest.uf2"),
+    ("rp2350/build/demo_app.elf",        "firmware/demo_app.elf"),
     ("build/rpfm_sid.exe",               "host/rpfm_sid.exe"),
     ("build/rpfm_fs.exe",                "host/rpfm_fs.exe"),
     ("build/flashprobe.exe",             "host/flashprobe.exe"),

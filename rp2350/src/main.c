@@ -22,27 +22,29 @@
 #include "command_buffer.h"
 #include "rpfm_fs.h"
 #include "rpfm_fs_cmd.h"
+#include "app_loader.h"
+#include "sched.h"
+#include "sid_source.h"
+#include "sid_hw.h"
 
 // ========== Pin Definitions ==========
-#define PIN_BUS_BASE  0
+//
+// Only the pins this file still owns directly. Everything the SID bus needs
+// (data bus, /CS, PHI2, direction, IC#) is declared once in the sid_pins_t
+// table in main() and handed to sid_hw_init(), so changing the wiring is a
+// one-line edit instead of a search across four macros.
 #define PIN_CS_BASE   12    /* CS0# = GPIO12, CS1# = GPIO13 (spare) */
-#define PIN_DIR       11    /* 74LVC245 U1 pin1: 1 = MCU -> bus */
-#define PIN_PHI2      14    /* SID pin 8, PIO-generated 985248 Hz */
-#define PIN_IC        21
 #define PIN_LED       25
 #define PIN_WS2812    16    /* measured: 22 has no LED on this board */
 #define NUM_WS_LEDS   4
 
 // ========== PIO State ==========
-static PIO s_bus_pio = pio0;
-static uint s_bus_sm = 0;
+// The bus and /CS state machines now live in sid_hw.c. What is left here is the
+// AY8910 state machine slot (the legacy YM/AY path still writes through the same
+// PIO program) and the WS2812 one.
 static uint s_ay_sm = 0;      // AY8910 dedicated SM (slower clock)
-static PIO s_cs_pio = pio1;
-static uint s_cs_sm = 0;
 static PIO s_ws_pio = pio1;
 static uint s_ws_sm = 0;
-static PIO s_phi_pio = pio0;
-static uint s_phi_sm = 0;
 static bool s_ws_ready = false;
 static uint32_t s_ws_leds[NUM_WS_LEDS] = {0};
 static bool s_led_state = false;
@@ -88,38 +90,11 @@ static inline bool deferred_pop(uint8_t *slot, uint8_t *addr, uint8_t *data, uin
 }
 
 // ========== PIO Init ==========
+//
+// The SID bus (/CS, PHI2, direction, data bus) is initialised by sid_hw_init().
+// Nothing left to do here for it.
 
-static void pio_bus_init(void) {
-    uint offset = pio_add_program(s_bus_pio, &spfm_bus_write_program);
-    s_bus_sm = pio_claim_unused_sm(s_bus_pio, true);
-    spfm_bus_write_program_init(s_bus_pio, s_bus_sm, offset, PIN_BUS_BASE, PIN_PHI2);
-
-    // The AY8910 state machine is deliberately NOT started: it runs the same
-    // program on the same 11 pins, so a second enabled SM would fight this one
-    // for the bus. SID writes all go through s_bus_sm.
-}
-
-#define CS_IDLE 0x03
-
-static inline uint32_t cs_pack(uint8_t slot) {
-    return CS_IDLE & ~(1u << slot);
-}
-
-static inline void pio_cs_put(PIO pio, uint sm, uint32_t val) {
-    pio_sm_put_blocking(pio, sm, val);
-    while (!pio_sm_is_tx_fifo_empty(pio, sm)) {}
-}
-
-static void pio_cs_init(void) {
-    uint offset = pio_add_program(s_cs_pio, &cs_out_program);
-    s_cs_sm = pio_claim_unused_sm(s_cs_pio, true);
-    cs_out_program_init(s_cs_pio, s_cs_sm, offset, PIN_CS_BASE);
-    pio_cs_put(s_cs_pio, s_cs_sm, CS_IDLE);
-}
-
-static inline void cs_select(uint8_t slot) {
-    pio_cs_put(s_cs_pio, s_cs_sm, cs_pack(slot));
-}
+static inline void cs_select(uint8_t slot) { sid_hw_cs_select(slot); }
 
 // ========== WS2812: write-density meter ==========
 //
@@ -236,7 +211,7 @@ static uint32_t ws_frame(uint32_t col, uint32_t level)
     return (g << 16) | (r << 8) | b;
 }
 
-/* Called by write_reg_sid() on Core 1 for every write that reached the chip.
+/* Called by sid_hw_write() on Core 1 for every write that reached the chip.
  *
  * Voice registers set a level; the $D415-$D418 block counts writes. Nothing here
  * does more than a nibble shift and a compare, so the hot path stays cheap. */
@@ -292,43 +267,6 @@ static void ws2812_init(void) {
     s_ws_digi = 0;
     ws2812_update();
     s_ws_tick = make_timeout_time_ms(WS_TICK_MS);
-}
-
-/* PHI2 source: PIO on GPIO14, 985248 Hz (PAL) / 1022727 Hz (NTSC).
- *
- * The clock comes from the emulator's own master clock, not from a 1 MHz can.
- * A 1 MHz crystal would put every PAL tune 25.7 cents sharp; a PIO divider of
- * 150e6/(2*985248) = 76.123 lands on 985272 Hz, which is +0.04 cents. */
-#define USE_PIO_PHI2 1
-
-/* Switch the clock without re-adding the program.
- *
- * pio_add_program() appends to the PIO's instruction memory and has no
- * counterpart that frees it while an SM is running, so calling it on every
- * CMD_PHI2 would exhaust the 32-instruction space after a dozen track changes
- * and then hand back a garbage offset. Re-initialising the same offset only
- * reloads the divider and the pin mapping. */
-static uint s_phi_off = 0;
-static bool s_phi_ready = false;
-
-static void phi2_set(float hz) {
-    if (!s_phi_ready) return;
-    pio_sm_set_enabled(s_phi_pio, s_phi_sm, false);
-    phi2_program_init(s_phi_pio, s_phi_sm, s_phi_off, PIN_PHI2, hz);
-}
-
-/* Start the clock. The GPIO-first blink that used to live here has been
- * removed: it ran for six seconds before tud_init(), so USB never enumerated
- * until it finished and the host player could not find the board. The pin is
- * proven; the blink belongs in the bring-up notes, not in the boot path. */
-static void phi2_init(void) {
-#if !USE_PIO_PHI2
-    return;
-#endif
-    s_phi_off = pio_add_program(s_phi_pio, &phi2_gen_program);
-    s_phi_sm = pio_claim_unused_sm(s_phi_pio, true);
-    phi2_program_init(s_phi_pio, s_phi_sm, s_phi_off, PIN_PHI2, PHI2_HZ_PAL);
-    s_phi_ready = true;
 }
 
 static void led_update(void)
@@ -389,69 +327,17 @@ static inline void ws_led_off_all(void) {
 
 static inline void write_reg_ym(uint8_t slot, uint8_t addr, uint8_t data) {
     cs_select(slot);
-    ym2413_pio_write_reg(s_bus_pio, s_bus_sm, addr, data);
+    ym2413_pio_write_reg(sid_hw_bus_pio(), sid_hw_bus_sm(), addr, data);
 }
 
 static inline void write_reg_ay(uint8_t slot, uint8_t addr, uint8_t data) {
     cs_select(slot);
-    ay8910_pio_write_reg(s_bus_pio, s_ay_sm, addr, data);
+    ay8910_pio_write_reg(sid_hw_bus_pio(), s_ay_sm, addr, data);
 }
 
-/* How many PHI2 periods the data phase is held low. This is the /CS (and R/W)
- * assertion window, and the SID needs it long enough to actually latch.
- *
- * 12 periods = 12.2 us at PAL. The number to beat is the old 20 us busy_wait,
- * whose digi drums were perfect; 12 is the same order and is expressed in chip
- * clock cycles instead of a host constant, so it scales with PAL/NTSC and lands
- * on a whole number of clock periods.
- *
- * The reason this knob exists at all: with a one-period window (the first
- * USBSID-style version) ordinary PSID improved but digi drums degenerated into
- * noise. A drum is 591227 $D418 writes at a median 181 us spacing and the sound
- * is those spacings; every write has to land, so the window cannot be shortened
- * just because the spacing got better. */
-#define SID_HOLD_CYCLES_DEFAULT 12
-#define SID_HOLD_CYCLES_MAX     32
-
-static volatile uint32_t s_sid_hold = SID_HOLD_CYCLES_DEFAULT;
-
-/* SID 6581 register write.
- *
- *   word 1  A0=0 D=addr WR#=1   address setup
- *   word 2  A0=0 D=addr WR#=0   LE = NOR(A0,/WR) rises -> 374 latches addr
- *   word 3  A0=0 D=addr WR#=1
- *   word 4  A0=1 D=data WR#=1   data setup
- *   word 5..N  A0=1 D=data WR#=0  TRIG_n low AND R/W low -> SID latches,
- *                                 held for s_sid_hold PHI2 periods
- *   word     A0=1 D=data WR#=1   release
- *   idle     bus released
- *
- * CS0# is held low for the whole session, so TRIG_n = !A0 | /WR | 0 needs both
- * A0 and /WR low, i.e. only the data-phase pulse writes the chip. That also
- * means the CS term is doing no work: cs_select(0) is called but never undone,
- * so this pin is a constant. Kept because the board is wired that way;
- * docs/直驱还是锁存_RP2350接SID审计.md measures what removing it would buy.
- *
- * No host sleep anywhere: the state machine waits for a PHI2 edge before
- * releasing each word (spfm_bus.pio), so every interval is a whole number of
- * chip clock periods. */
-static inline void write_reg_sid(uint8_t addr, uint8_t data) {
-    uint8_t a = (uint8_t)(addr & 0x1F);
-
-    cs_select(0);
-    sid_pio_write_reg(s_bus_pio, s_bus_sm, a, data, s_sid_hold);
-
-    /* Counts only: this runs thousands of times a second and a WS2812 frame
-     * costs ~120 us of PIO time. led_update() composes the picture. */
-    if (s_ws_ready) ws_sid_activity(a, data);
-}
-
-/* Reset leaves volume (0x18) at 0. Every C64 tune's init writes $D418, so the
- * host stream supplies the volume; leaving it at 0 here is what keeps a bare
- * board silent. */
-static void sid_clear_all(void) {
-    for (uint8_t r = 0x00; r <= 0x18; r++) write_reg_sid(r, 0x00);
-}
+/* The /CS window and the whole SID register write moved to sid_hw.c, together
+ * with the PIO init and the IC# pin. What is left here is the legacy YM/AY path,
+ * which still shares the same PIO program. */
 
 /* There used to be a boot-time arpeggio/chord self-test here. It is gone: the
  * board now boots silent and waits for the host, because a board that starts
@@ -459,144 +345,42 @@ static void sid_clear_all(void) {
  * still gets cleared so it cannot hold whatever the previous run left in the
  * 374's latches. */
 
-// ========== SID event queue: Core 0 produces, Core 1 consumes ==========
+// ========== SID playback: a source on the Core 1 scheduler ==========
 //
-// This is RPFM's split, applied to SID events instead of VGM bytes
-// (src/rpfm/main.c: the HID callback writes into cmd_buf on Core 0, and
-// core1_vgm_main drains it). The reason is a hard number: write_reg_sid()
-// spends 7 * 20 us = 140 us on the bus, and the densest tune in this
-// collection issues ~4500 writes/s (Turbo Outrun: 733634 writes / 162.6 s).
-// That is 63% of one core, and the busy frames go well past 100% - so doing it
-// on Core 0 starves tud_task() and the tune drags. Core 1 has nothing else to
-// do; moving the playback loop there makes Core 0 purely a USB endpoint, which
-// is exactly how RPFM keeps its FM playback smooth.
+// The playback loop used to live here and own Core 1 outright: its own queue,
+// its own deadline/anchor/starve logic, its own spin. That worked for one chip
+// but privatised the only valuable thing it had - 1 us class timing - so the
+// next chip (AY, YM, or whatever PIO program gets hot-loaded later) would have
+// had to copy all of it, and two chips wanting timing would have fought over
+// the core.
 //
-// The queue is the same shape as cmd_buf_t: single producer, single consumer,
-// volatile head/tail, power-of-two mask. Head is only written on Core 0, tail
-// only on Core 1, so no lock is needed on this chip.
+// It is now split in two (src/sched.h explains the model):
+//
+//   sched.c        picks the earliest due source and waits for it precisely.
+//                  Knows nothing about SID or the bus.
+//   sid_source.c   the SID source: queue, timeline semantics, start/stop/reset.
+//
+// What stays here is the only part that is actually SID-hardware-specific: how
+// to write a register and how to pulse IC#. Those are injected into the source
+// at init, so sid_source.c contains no PIO and no HID.
 
-#define SID_Q_SIZE 8192   // power of two; 4 bytes each = 32 KiB
-
-typedef struct {
-    uint16_t dt_us;
-    uint8_t  addr;
-    uint8_t  data;
-} sid_ev_t;
-
-static sid_ev_t s_sid_q[SID_Q_SIZE];
-static volatile uint32_t s_sid_q_head = 0;   // written by Core 0
-static volatile uint32_t s_sid_q_tail = 0;   // written by Core 1
-static uint64_t s_sid_deadline  = 0;
-static bool     s_sid_need_anchor = true;    // next event becomes the clock origin
-
-/* addr 0xFF is a wait-only event: the host could not express a gap longer than
- * the 16-bit delta field, so it splits it into a chain of these. They advance
- * the deadline and write nothing. */
-#define SID_EV_WAIT_ONLY 0xFF
-
-/* How far wall time may run past the deadline on an empty queue before the
- * timeline is re-anchored onto the present. One PAL video frame is 19.95 ms and
- * a digi burst is one write every ~137 us, so a gap of 20 ms is silence, never
- * a note. See the starved branch in core1_sid_main(). */
-#define SID_STARVE_GRACE_US 20000
-
-static inline bool sid_q_push(uint16_t dt, uint8_t addr, uint8_t data) {
-    uint32_t next = (s_sid_q_head + 1) & (SID_Q_SIZE - 1);
-    if (next == s_sid_q_tail) return false;
-    s_sid_q[s_sid_q_head].dt_us = dt;
-    s_sid_q[s_sid_q_head].addr  = addr;
-    s_sid_q[s_sid_q_head].data  = data;
-    s_sid_q_head = next;
-    return true;
+/* IC# pulse and register clear are injected into the source as one op, so the
+ * source never has to know that resetting the chip is two separate hardware
+ * actions. */
+static void sid_source_write(uint8_t addr, uint8_t data) {
+    sid_hw_write(addr, data);
 }
 
-static inline bool sid_q_pop(sid_ev_t *out) {
-    if (s_sid_q_head == s_sid_q_tail) return false;
-    *out = s_sid_q[s_sid_q_tail];
-    s_sid_q_tail = (s_sid_q_tail + 1) & (SID_Q_SIZE - 1);
-    return true;
-}
-
-static inline uint32_t sid_q_used(void) {
-    return (s_sid_q_head - s_sid_q_tail) & (SID_Q_SIZE - 1);
-}
-
-/* Playback gate. RPFM's host fills a quarter of the firmware buffer before it
- * sends CMD_VGM_START, and only then does Core 1 begin consuming; the buffer is
- * refilled before it can run dry. That prefill is why the original has no
- * start-of-tune instability at all.
- *
- * Here the same idea, sized in events: the host pushes PREFILL events before
- * CMD_SID_START, so when consumption begins there is already a full queue to
- * play out and the host has a wide margin to keep refilling. Without it the
- * board starts on an almost empty queue, plays the first burst at whatever rate
- * events happen to arrive, and only settles once the queue is deep enough -
- * heard as the first second or two running fast. */
-static volatile bool s_sid_running = false;
-
-/* Reset request, raised by the HID callback on Core 0 and serviced by Core 1. */
-static volatile bool s_sid_reset_req = false;
-
-/* Stop request: shut the gate, drop what is still queued, forget the timeline.
- * Lightweight - no IC# pulse - so it can run at every track boundary.
- *
- * The event head is written by Core 0 only, so Core 0 records where the queue
- * ended at the moment the stop was parsed and Core 1 truncates *to that mark*.
- * Core 1 must not simply cut to its own current head: the host starts pushing
- * the next tune's prefill immediately after the stop frame, and cutting to the
- * live head would throw that prefill away. */
-static volatile bool     s_sid_stop_req = false;
-static volatile uint32_t s_sid_stop_mark = 0;
-
-/* Start request. This used to be applied by Core 0 inside the HID callback,
- * which was a race: STOP is only a flag that Core 1 services later, so if
- * START ran first Core 1 would then take the stop branch and set
- * s_sid_running back to false - closing the gate it had just opened and
- * stranding whatever the host pushed after the stop. That is the "press q and
- * the notes keep ringing" report: the host's mute is STOP, clear, START, and
- * the clear is what got stranded.
- *
- * Making START a request too puts every control transition on Core 1, which
- * services reset -> stop -> start in that order in a single pass. The host's
- * frames always arrive in that order, so the end state is well defined. */
-static volatile bool s_sid_start_req = false;
-
-/* Is a control transition pending? Checked in the deadline wait so a stop is
- * not delayed by a long inter-event gap (a tune can leave tens of ms between
- * two writes, and Core 1 would otherwise sit in that spin loop). */
-static inline bool sid_ctrl_pending(void) {
-    return s_sid_reset_req || s_sid_stop_req || s_sid_start_req;
-}
-
-static void sid_q_request_clear(void) {
-    s_sid_reset_req = true;
-}
-
-// ========== IC# Reset ==========
-
-/* Only Core 1 calls this: it is a 100 ms pulse and Core 1 is the core that owns
- * the bus. Core 0 must keep running tud_task() meanwhile, which is exactly why
- * this became a Core 1 job - the old version sat on Core 0 and stopped the USB
- * stack for 100 ms on every track change. */
-static void bus_ic_reset(void) {
-    gpio_put(PIN_IC, 0);
-    sleep_ms(50);
-    gpio_put(PIN_IC, 1);
-    sleep_ms(50);
+static void sid_source_chip_reset(void) {
+    sid_hw_ic_reset();
+    sid_hw_clear_all();
 }
 
 // ========== GPIO Init ==========
 
+/* Everything the bus needs (direction, IC#, data bus, /CS, PHI2) is set up by
+ * sid_hw_init(). Only the plain status LED is left here. */
 static void gpio_init_all(void) {
-    /* 74LVC245 data bus direction: high = RP2350A drives the 5 V side.
-     * Kept high for the whole session; only a read would flip it. */
-    gpio_init(PIN_DIR);
-    gpio_set_dir(PIN_DIR, GPIO_OUT);
-    gpio_put(PIN_DIR, 1);
-
-    gpio_init(PIN_IC);
-    gpio_set_dir(PIN_IC, GPIO_OUT);
-    gpio_put(PIN_IC, 1);
     gpio_init(PIN_LED);
     gpio_set_dir(PIN_LED, GPIO_OUT);
     gpio_put(PIN_LED, 0);
@@ -653,11 +437,10 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
     }
     case CMD_RESET: {
         if (len >= 1) {
-            /* The host is changing tunes. Hand the reset to Core 1, which owns
-             * the bus and the queue's tail; doing it here would touch state the
-             * other core is reading. Core 1 clears the backlog, pulses IC# and
-             * re-clears the registers. */
-            s_sid_reset_req = true;
+            /* The host is changing tunes. Hand the reset to the SID source on
+             * Core 1: it owns the queue tail and the bus. Core 1 clears the
+             * backlog, pulses IC# and re-clears the registers. */
+            sid_source_reset();
         }
         break;
     }
@@ -718,14 +501,14 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
     case CMD_SID_WRITE: {
         // [addr,data] x N, written immediately, in order
         for (uint8_t i = 0; i + 1 < len; i += 2)
-            sid_q_push(0, payload[i], payload[i + 1]);
+            sid_source_push(0, payload[i], payload[i + 1]);
         break;
     }
     case CMD_SID_EVENTS: {
         // [dt_lo,dt_hi,addr,data] x N
         for (uint8_t i = 0; i + 3 < len; i += 4) {
             uint16_t dt = (uint16_t)(payload[i] | ((uint16_t)payload[i + 1] << 8));
-            sid_q_push(dt, payload[i + 2], payload[i + 3]);
+            sid_source_push(dt, payload[i + 2], payload[i + 3]);
         }
         break;
     }
@@ -747,35 +530,29 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
          * run immediately, the first non-zero delta sets the origin to "now".
          *
          * Raised as a request rather than applied here so it cannot overtake a
-         * pending STOP (see s_sid_start_req). */
-        s_sid_start_req = true;
+         * pending STOP (see sid_source.c's service()). */
+        sid_source_start();
         break;
     }
     case CMD_SID_STOP: {
         /* Track boundary: close the gate, drop whatever is still queued and
          * forget the timeline. Core 1 owns the queue tail, so it does the
          * work; the mark tells it how far to cut. */
-        s_sid_stop_mark = s_sid_q_head;
-        s_sid_stop_req = true;
+        sid_source_stop();
         break;
     }
     case CMD_SID_STEP: {
-        /* The data-phase hold, in PHI2 periods (1..32). This is the /CS low
-         * window, so it is the knob that decides whether a write lands - see the
-         * comment at SID_HOLD_CYCLES_DEFAULT. */
-        if (len >= 1) {
-            uint32_t v = payload[0];
-            if (v < 1) v = 1;
-            if (v > SID_HOLD_CYCLES_MAX) v = SID_HOLD_CYCLES_MAX;
-            s_sid_hold = v;
-        }
+        /* The data-phase hold, in PHI2 periods. This is the /CS low window, so
+         * it is the knob that decides whether a write lands - see the comment
+         * at SID_HOLD_CYCLES_DEFAULT in sid_hw.c. Clamping lives there too, so
+         * there is one definition of the legal range. */
+        if (len >= 1)
+            sid_hw_set_hold(payload[0]);
         break;
     }
     case CMD_PHI2: {
-#if USE_PIO_PHI2
         if (len >= 1)
-            phi2_set(payload[0] ? PHI2_HZ_NTSC : PHI2_HZ_PAL);
-#endif
+            sid_hw_set_ntsc(payload[0] != 0);
         break;
     }
     case CMD_NOP:
@@ -786,8 +563,26 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
     /* File system commands (0x40-0x4F) go to their own module. Doing this
      * after the switch rather than as cases keeps the two concerns apart:
      * nothing in the FS path touches the SID bus. */
-    if (cmd >= CMD_FS_LIST && cmd <= CMD_FS_ABORT)
+    if (cmd >= CMD_FS_LIST && cmd <= CMD_FS_ABORT) {
         rpfm_fs_handle(cmd, payload, len);
+    } else if (cmd == CMD_APP_RUN && len >= 1) {
+        /* Load and run an ELF from littlefs. This blocks: tud_task() is not
+         * called until the APP returns, so the USB link stalls for its
+         * duration. Fine for short tasks; the next version will add a
+         * kernel service table so an APP can yield. */
+        char path[96];
+        uint8_t n = len;
+        if (n >= sizeof path) n = sizeof path - 1;
+        memcpy(path, payload, n);
+        path[n] = 0;
+
+        app_run_result_t r = app_run(path);
+        uint8_t extra[12];
+        memcpy(extra + 0, &r.segs, 4);
+        memcpy(extra + 4, &r.bytes, 4);
+        memcpy(extra + 8, &r.ret, 4);
+        rpfm_fs_put_slot((uint32_t)r.rc, r.entry, extra, sizeof extra);
+    }
 }
 
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
@@ -799,8 +594,8 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
 
     memset(buffer, 0, RPFM_FRAME_SIZE);
     buffer[0] = s_last_seq;
-    uint32_t used = sid_q_used();
-    if (used > (SID_Q_SIZE * 3 / 4))
+    uint32_t used = sid_source_used();
+    if (used > (sid_source_capacity() * 3 / 4))
         s_status |= STATUS_BUF_HIGH;
     else
         s_status &= ~STATUS_BUF_HIGH;
@@ -822,142 +617,36 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
     return RPFM_FRAME_SIZE;
 }
 
-// ========== Core 1: SID playback ==========
+// ========== Core 1: the scheduler ==========
 //
-// Same shape as RPFM's core1_vgm_main(): spin on the shared queue, do the
-// hardware work here, never call into the USB stack. Core 0 is left free to
-// service HID frames, which is what removes the drag.
+// Core 1 no longer belongs to SID. It runs sched_run(), which waits for whichever
+// registered source is due next and calls its fire(). SID is currently the only
+// source; the point of the split is that it will not be the only one - AY, YM
+// and any PIO protocol hot-loaded later all register here and share the same
+// 1 us class timing instead of each owning a core.
 //
-// Idle is a tight spin, not a sleep: the queue is fed 400 ms ahead so there is
-// almost always something ready, and a sleep would have to be woken to gain
-// anything. RPFM spins the same way ("Tight idle — don't sleep, just spin").
+// The old loop spun on the queue with tight_loop_contents(), which on RP2350 is
+// an empty inline function - a genuine full-speed busy-wait, burning ~30k cycles
+// through a 20 ms silent gap. Now: gaps > 50 us arm a timer1 alarm and __wfe();
+// gaps <= 50 us spin (an interrupt costs 2-4 us, more than three PHI2 periods,
+// so digi spacing at 137-181 us would pick up jitter if it slept). See sched.h.
+//
+// Core 0 stays a pure USB endpoint and only ever pushes events / raises request
+// flags, both followed by sched_wake().
 
 static void core1_sid_main(void) {
-    sid_ev_t ev;
+    static const sid_hw_ops_t ops = {
+        .write      = sid_source_write,
+        .chip_reset = sid_source_chip_reset,
+    };
 
-    /* Declare this core a lockout victim before touching anything else.
-     * flash_safe_execute() (used by every littlefs write) pauses this core
-     * while the XIP window is closed during an erase/program. Without this
-     * call it refuses to proceed and returns PICO_ERROR_NOT_PERMITTED, and a
-     * write would silently never happen. */
-    multicore_lockout_victim_init();
-
-    for (;;) {
-        /* Reset requests are serviced here so head/tail stay single-writer. A
-         * track change must not replay the previous tune's backlog.
-         *
-         * A reset supersedes any stop or start still pending: the stop mark was
-         * recorded before the reset cleared the queue, so applying it afterwards
-         * would move the tail backwards and resurrect discarded events. */
-        if (s_sid_reset_req) {
-            s_sid_reset_req = false;
-            s_sid_stop_req = false;
-            s_sid_start_req = false;
-            s_sid_q_tail = s_sid_q_head;
-            s_sid_need_anchor = true;
-            s_sid_running = false;
-            bus_ic_reset();
-            sid_clear_all();
-            continue;
-        }
-
-        /* Stop requests: drop the backlog and forget the timeline, but leave the
-         * chip alone. This is what a track boundary needs; CMD_RESET also
-         * pulses IC# and is far too slow to do between two files of a
-         * playlist. */
-        if (s_sid_stop_req) {
-            s_sid_stop_req = false;
-            s_sid_q_tail = s_sid_stop_mark;
-            s_sid_need_anchor = true;
-            s_sid_running = false;
-            continue;
-        }
-
-        /* Start requests, always after the stop above: the host sends
-         * STOP -> clear -> START, so servicing them in this order means the
-         * clear lands on a queue that is already empty and the gate that opens
-         * lasts. Applying START on Core 0 instead let it run before this stop,
-         * which then closed the gate again and stranded the clear - the chip
-         * kept the old volume and the notes rang on after quitting. */
-        if (s_sid_start_req) {
-            s_sid_start_req = false;
-            s_sid_deadline = 0;
-            s_sid_need_anchor = true;
-            s_sid_running = true;
-            continue;
-        }
-
-        /* Nothing is consumed until the host says the queue is prefilled. This
-         * is RPFM's CMD_VGM_START: fill first, then play. */
-        if (!s_sid_running) {
-            tight_loop_contents();
-            continue;
-        }
-
-        if (!sid_q_pop(&ev)) {
-            /* Starved: nothing to play. Do not let the music clock run away.
-             *
-             * A tune can be silent for seconds and then fire a dense $D418 digi
-             * burst (Great Giana Sisters RSID writes 79 registers in its first
-             * second, nothing much for three more, then 7247 per second). While
-             * the queue is empty the deadline cannot advance, so wall time
-             * passes it. When the burst finally arrives every event's deadline
-             * is already in the past and the board writes each HID batch
-             * back-to-back at bus speed (15 writes in 285 us) instead of at the
-             * 137 us spacing that is the drum. That is the "digi turns to mush"
-             * report, and it is the same failure as a rushed opening.
-             *
-             * Re-anchor onto the present once the gap is real (> 20 ms, well
-             * over one video frame). The next event then gets its full delta
-             * measured from now, so the *spacing* the recorder intended is kept
-             * even though the absolute origin moved. Only the origin moves: a
-             * gap that long is silence, so nothing audible shifts. */
-            if (!s_sid_need_anchor &&
-                time_us_64() > s_sid_deadline + SID_STARVE_GRACE_US)
-                s_sid_deadline = time_us_64();
-            tight_loop_contents();
-            continue;
-        }
-
-        /* Anchor the clock on the first event that carries a non-zero delta,
-         * not on the first event at all.
-         *
-         * A tune's init burst is hundreds of writes all stamped t=0, and each
-         * one costs real bus time (~18 us here). Anchoring on the first of them
-         * starts the music clock before the init has finished executing, so by
-         * the time the first real note arrives the deadline is already that
-         * whole burst behind - and the board then rushes to catch up. That is
-         * the "first second or two is played too fast" report.
-         *
-         * Anchoring on the first non-zero delta makes "t=0" mean what the
-         * recorder meant by it: init complete. The init burst is free. */
-        if (s_sid_need_anchor) {
-            if (ev.dt_us == 0) {
-                if (ev.addr != SID_EV_WAIT_ONLY)
-                    write_reg_sid(ev.addr, ev.data);
-                continue;
-            }
-            s_sid_deadline = time_us_64();
-            s_sid_need_anchor = false;
-        }
-
-        if (ev.dt_us) {
-            s_sid_deadline += ev.dt_us;
-            while (time_us_64() < s_sid_deadline) {
-                /* A stop or start must not wait out a long gap between two
-                 * events - a tune can leave tens of ms of silence and the user
-                 * pressing q expects the chip to go quiet now. Drop this event
-                 * instead of writing it early: a pending request only ever
-                 * means "close the gate", and firing one last note on the way
-                 * out is exactly what the mute is trying to avoid. */
-                if (sid_ctrl_pending()) goto next_pass;
-                tight_loop_contents();
-            }
-        }
-        if (ev.addr != SID_EV_WAIT_ONLY)
-            write_reg_sid(ev.addr, ev.data);
-    next_pass:;
-    }
+    /* Register the SID source, then hand the core to the scheduler. sched_run()
+     * calls sched_init() itself, which does multicore_lockout_victim_init() -
+     * without it every littlefs write from Core 0 fails with
+     * PICO_ERROR_NOT_PERMITTED because flash_safe_execute() refuses to pause a
+     * core that never opted in. */
+    sid_source_init(&ops);
+    sched_run();
 }
 
 // ========== Main ==========
@@ -965,13 +654,22 @@ static void core1_sid_main(void) {
 int main() {
     stdio_init_all();
 
+    /* The whole SID bus in one call, from one table. Changing wiring means
+     * editing this table, not hunting for macros. */
+    static const sid_pins_t pins = {
+        .bus_base = 0,
+        .cs_base  = PIN_CS_BASE,
+        .dir_pin  = 11,
+        .phi2_pin = 14,
+        .ic_pin   = 21,
+    };
+    sid_hw_init(&pins);
+    sid_hw_set_activity_cb(ws_sid_activity);
+
     gpio_init_all();
-    pio_bus_init();
-    pio_cs_init();
-    phi2_init();
     ws2812_init();
     cmd_buf_init(&s_cmd);
-    vgm_player_init(&s_cmd, s_bus_pio, s_ay_sm);
+    vgm_player_init(&s_cmd, sid_hw_bus_pio(), s_ay_sm);
 
     /* Mount littlefs before USB comes up: mounting may format, which takes
      * seconds and stops XIP. Doing it here means no second core and no
@@ -984,11 +682,11 @@ int main() {
     s_ws_ready = true;
     cs_select(0);
 
-    /* Everything that touches the SID bus happens on Core 1 from here on, so the
-     * initial reset/clear goes with it. Core 0 starts the player and then only
-     * ever handles USB and the LEDs. */
+    /* Core 1 registers sources and then hands the core to sched_run(). The
+     * initial IC# pulse + register clear is a SID request, so it goes through
+     * the same path a host CMD_RESET would. Core 0 then only ever handles USB
+     * and the LEDs. */
     multicore_launch_core1(core1_sid_main);
-    s_sid_reset_req = true;
 
     s_led_next = make_timeout_time_ms(500);
 

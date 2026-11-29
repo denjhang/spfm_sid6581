@@ -306,3 +306,19 @@ bool rpfm_fs_send(uint8_t cmd, const uint8_t *payload, uint8_t plen,
     }
     return true;
 }
+
+bool rpfm_app_run(const char *path, rpfm_app_result_t *out)
+{
+    rpfm_fs_reply_t r;
+    if (!rpfm_fs_send(CMD_APP_RUN, (const uint8_t *)path,
+                      (uint8_t)strlen(path), &r))
+        return false;
+    if (out) {
+        out->rc    = (int32_t)r.value;
+        out->entry = r.aux;
+        memcpy(&out->segs,  r.data + 0, 4);
+        memcpy(&out->bytes, r.data + 4, 4);
+        memcpy(&out->ret,   r.data + 8, 4);
+    }
+    return true;
+}

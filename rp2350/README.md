@@ -1,5 +1,17 @@
 # rp2350 —— SID 6581 控制器固件（RP2350A）
 
+> **v1.9（2026-11-29）**：**Core 1 的 1 µs 级定时升级成"总定时器"，SID 变成
+> 挂在它上面的一个源。** 内核切成四层：`sched.c`（选最早到期、精确等待）/
+> `sid_source.c`（SID 的队列与时间线）/ `sid_hw.c`（总线、PHI2、/CS、IC#）/
+> `main.c`（HID 与命令分发）。等待策略从"全速空转"改成"500 µs 以上挂 timer1
+> alarm 睡、以内纯自旋"——阈值由 digi 鼓点的 137~181 µs 间隔定，保证那段最
+> 要紧的路径上没有任何中断参与。
+> **ELF 热加载改成位置无关**：APP 基址 0 链接 + `-Wl,--emit-relocs`，装载器逐条
+> 套 `R_ARM_ABS32`。实测 `run /APPS/DEMO.ELF` 返回 `0xA5A5045A`，entry
+> `0x20040005`，重定位确实套上了。**这一版必须重烧固件**
+> （uf2 md5 `f827954fc6f90c64910db330465c7705`）。详见
+> [../docs/平台化_Flash卷与热加载.md](../docs/平台化_Flash卷与热加载.md) §13。
+>
 > **v1.8（2026-11-29）**：**板载 16 MB QSPI flash 变成设备自己的文件系统**，
 > 换文件不再需要烧录。实测芯片 Boya BY25Q128AS（JEDEC `68 40 18`），全址可用。
 > 分区只有两段：`0x000000` +512 KB 固件、`0x080000` +15.5 MB littlefs。
@@ -7,10 +19,7 @@
 > 假目录，只能放一小部分内容），所以文件操作全走 HID：
 > `build\rpfm_fs.exe put/get/ls/rm/mkdir/stat`。实测 8 KB 往返 169/61 ms、
 > 6.7 MB sidvgm 94/138 KB/s，md5 全一致；**播放中传文件不中断**。
-> **这一版必须重烧固件**（uf2 md5 `2a9b29ae3a247d57e3a8bbf1ba96c0a9`），
-> 并且旧的 MSC 方案已整套删掉（`msc_flash.c`），
-> 设备枚举回到 CDC + HID。详见
-> [../docs/平台化_Flash卷与热加载.md](../docs/平台化_Flash卷与热加载.md)。
+> 旧的 MSC 方案已整套删掉（`msc_flash.c`），设备枚举回到 CDC + HID。
 >
 > **v1.6（2026-11-27）**：`Q` 退出后音符残留彻底修掉。根因是固件竞态——
 > `CMD_SID_START` 由 Core 0 直接置闸门，而 `CMD_SID_STOP` 只是待处理标志，
@@ -67,6 +76,9 @@
 | `.sidreg` 事件流播放（`tools/sid_stream.exe`） | ✅ 早期工具，保留 |
 | **16 MB QSPI flash + littlefs**（15.5 MB 可用，掉电安全） | ✅ v1.8，真板验证 |
 | **HID 传文件**（`build/rpfm_fs.exe` put/get/ls/rm/mkdir/stat） | ✅ v1.8，8 KB/6.7 MB 往返 md5 一致 |
+| **Core 1 总定时器 + 源模型**（SID 只是第一个源，下一个芯片不用抢核） | ✅ v1.9，A_Pig_Quest / Giana 回归通过 |
+| **ELF 热加载（位置无关）** | ✅ v1.9，`run /APPS/DEMO.ELF` → `0xA5A5045A` |
+| **PIO 程序热加载** | ❌ 未做（指令本身就是 4–8 字节，但见下） |
 | 多文件管理 | ❌ **需要 `rpfm_fs.exe` 逐个传**（没有盘符，Windows 认不出 littlefs） |
 
 ## 硬件

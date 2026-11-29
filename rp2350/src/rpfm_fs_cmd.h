@@ -15,6 +15,10 @@
 /* 在 HID 下行帧里被调用。payload 已经通过 CRC 校验，len 是有效字节数。 */
 void rpfm_fs_handle(uint8_t cmd, const uint8_t *payload, uint8_t len);
 
+/* 把一段结果填进待发回复槽。value -> 字节 12..15，aux -> 16..19，
+ * data -> 20 起。给 APP 加载器复用同一套上行解析用。 */
+void rpfm_fs_put_slot(uint32_t value, uint32_t aux, const void *data, uint32_t n);
+
 /* 上行帧的 FS 部分由 get_report 调用填充。返回从 buffer+8 起写入的字节数
  * （不含标准 8 字节头），0 表示没有 FS 内容要回。 */
 uint32_t rpfm_fs_fill_reply(uint8_t *buffer);
