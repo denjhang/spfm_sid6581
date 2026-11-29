@@ -1,5 +1,13 @@
 /*
- * app_loader.c - 从 littlefs 读 ELF，套重定位，装进 SRAM，跳过去跑，再回来。
+ * app_loader.c - ELF 格式的 blob handler：装载、套重定位、跳转、返回。
+ *
+ * 这一版和上一版的区别只有一处，但很关键：**它不再认识 littlefs**。
+ * 数据源通过 blob_loader_t 传进来，所以同一个函数可以装来自 littlefs 的
+ * ELF、来自 HID 直传缓冲区的 ELF、或者（将来）直接放在 XIP 可执行 flash 里
+ * 的 ELF。文件系统的知识全在 blob_loader.c 里。
+ *
+ * 这也是把 app_loader 注册进 blob_fmt 表的原因：下一步 PIO 的 blob 会是
+ * 第二个 handler，装载器主流程（blob_load）一行都不用改。
  *
  * ## 为什么要重定位
  *
@@ -35,11 +43,12 @@
  */
 #include "app_loader.h"
 #include "app_abi.h"
+#include "blob_loader.h"
 #include "rpfm_fs.h"
-#include "protocol.h"
 
 #include <string.h>
 #include "pico/stdlib.h"
+#include "littlefs/lfs.h"
 
 /* ---- 堆封顶 ---------------------------------------------------------- *
  * 强定义覆盖 SDK 的 __weak _sbrk。上限 = APP 区起点，所以堆永远长不进
@@ -120,7 +129,6 @@ typedef struct {
     uint32_t r_info;
 } elf32_rel_t;
 
-#define R_SYM(info)  ((info) >> 8)
 #define R_TYPE(info) ((info) & 0xFF)
 
 /* ---- 跳转 trampoline ------------------------------------------------- *
@@ -149,14 +157,159 @@ static app_run_result_t s_last;
 
 const app_run_result_t *app_last_result(void) { return &s_last; }
 
-/* ---- 装载 ------------------------------------------------------------ */
+/* ---- ELF handler ----------------------------------------------------- */
 
-static int read_at(lfs_t *fs, lfs_file_t *f, uint32_t off, void *buf, uint32_t n)
+static int elf_load(blob_loader_t *src, const char *name, void *out)
 {
-    if (lfs_file_seek(fs, f, (lfs_soff_t)off, LFS_SEEK_SET) < 0) return -1;
-    if (lfs_file_read(fs, f, buf, n) != (lfs_ssize_t)n) return -1;
-    return 0;
+    (void)name;
+    app_run_result_t *r = out;
+    memset(r, 0, sizeof *r);
+    r->rc = APP_OK;
+
+    elf32_ehdr_t eh;
+    if (blob_read_at(src, 0, &eh, sizeof eh) != BLOB_OK) {
+        /* 魔数已由 blob_load() 按 handler 的 magic 筛过，走到这里说明文件
+         * **确实是** ELF，只是短得装不下头（被截断）。那不是"不是我的格式"，
+         * 是真错误 —— 报 ENOEXEC 会让装载器继续试别的 handler，最后统一报
+         * "格式不认识"，把真正的原因藏掉。这正是 NuttX binfmt_loadmodule.c
+         * 里那个 `first` 变量要防的情况。 */
+        r->rc = APP_ERR_READ; return BLOB_EIO;
+    }
+
+    if (eh.e_ident[0] != 0x7F || eh.e_ident[1] != 'E' ||
+        eh.e_ident[2] != 'L'  || eh.e_ident[3] != 'F') {
+        r->rc = APP_ERR_NOTELF; return BLOB_ENOEXEC;
+    }
+    if (eh.e_machine != EM_ARM)  { r->rc = APP_ERR_NOTARM;  return BLOB_EINVAL; }
+    if (eh.e_type    != ET_EXEC) { r->rc = APP_ERR_NOTEXEC; return BLOB_EINVAL; }
+    if (eh.e_phentsize != sizeof(elf32_phdr_t) ||
+        eh.e_shentsize != sizeof(elf32_shdr_t)) {
+        r->rc = APP_ERR_NOTELF; return BLOB_EINVAL;
+    }
+
+    /* 基址是运行时算的：APP 位置无关，所以将来把 APP 区挪走（例如给屏幕
+     * 帧缓冲让路）只改一个宏，APP 不用重编译。 */
+    const uint32_t base = APP_REGION_START;
+
+    /* 第一遍：只检查，不写。半个 APP 比不装更危险。 */
+    uint32_t max_end = 0;
+    for (uint16_t i = 0; i < eh.e_phnum; i++) {
+        elf32_phdr_t ph;
+        if (blob_read_at(src, eh.e_phoff + (uint32_t)i * eh.e_phentsize,
+                         &ph, sizeof ph) != BLOB_OK) {
+            r->rc = APP_ERR_READ; return BLOB_EIO;
+        }
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+
+        /* 基址 0 链接 => p_vaddr 是偏移，越界检查按"偏移 + 大小"，
+         * 写成减法形式避免加法溢出。 */
+        if (ph.p_vaddr >= APP_REGION_SIZE ||
+            ph.p_memsz > APP_REGION_SIZE - ph.p_vaddr) {
+            r->rc = APP_ERR_OUTOFRANGE; return BLOB_ERANGE;
+        }
+        uint32_t end = ph.p_vaddr + ph.p_memsz;
+        if (end > max_end) max_end = end;
+    }
+    if (max_end == 0) { r->rc = APP_ERR_NOTEXEC; return BLOB_ENOEXEC; }
+
+    /* 栈放在所有段之上，8 字节对齐（AAPCS 要求）。 */
+    uint32_t stack_low = (max_end + 7u) & ~7u;
+    uint32_t stack_top = stack_low + APP_STACK_SIZE;
+    if (stack_top > APP_REGION_SIZE) {
+        r->rc = APP_ERR_OUTOFRANGE; return BLOB_ERANGE;
+    }
+
+    /* 入口：基址 0 链接 => e_entry 是偏移。 */
+    if (eh.e_entry >= APP_REGION_SIZE) {
+        r->rc = APP_ERR_NOENTRY; return BLOB_ERANGE;
+    }
+
+    /* 第二遍：真正拷贝。 */
+    for (uint16_t i = 0; i < eh.e_phnum; i++) {
+        elf32_phdr_t ph;
+        if (blob_read_at(src, eh.e_phoff + (uint32_t)i * eh.e_phentsize,
+                         &ph, sizeof ph) != BLOB_OK) {
+            r->rc = APP_ERR_READ; return BLOB_EIO;
+        }
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
+
+        uint8_t *dst = (uint8_t *)(base + ph.p_vaddr);
+
+        if (ph.p_filesz) {
+            if (blob_read_at(src, ph.p_offset, dst, ph.p_filesz) != BLOB_OK) {
+                r->rc = APP_ERR_READ; return BLOB_EIO;
+            }
+            r->bytes += ph.p_filesz;
+        }
+        if (ph.p_memsz > ph.p_filesz)
+            memset(dst + ph.p_filesz, 0, ph.p_memsz - ph.p_filesz);
+
+        r->segs++;
+    }
+
+    /* 第三遍：套重定位表。--emit-relocs 会留下 .rel.text/.rel.data 之类，
+     * 全是 SHT_REL。 */
+    for (uint16_t i = 0; i < eh.e_shnum; i++) {
+        elf32_shdr_t sh;
+        if (blob_read_at(src, eh.e_shoff + (uint32_t)i * eh.e_shentsize,
+                         &sh, sizeof sh) != BLOB_OK) {
+            r->rc = APP_ERR_READ; return BLOB_EIO;
+        }
+        if (sh.sh_type != SHT_REL || sh.sh_size == 0) continue;
+
+        uint32_t n = sh.sh_size / sizeof(elf32_rel_t);
+        for (uint32_t k = 0; k < n; k++) {
+            elf32_rel_t rel;
+            if (blob_read_at(src, sh.sh_offset + k * sizeof(elf32_rel_t),
+                             &rel, sizeof rel) != BLOB_OK) {
+                r->rc = APP_ERR_READ; return BLOB_EIO;
+            }
+
+            uint32_t type = R_TYPE(rel.r_info);
+
+            /* 只处理"基址加数"这一类。其余（包括引用 APP 外部符号的）
+             * 需要符号解析，第一版不做，直接拒绝 —— 让它在这里失败，
+             * 而不是跳到一段错地址上。 */
+            if (type != R_ARM_ABS32 && type != R_ARM_RELATIVE) {
+                r->rc = APP_ERR_RELOC; return BLOB_EINVAL;
+            }
+            if (rel.r_offset >= APP_REGION_SIZE - 3) {
+                r->rc = APP_ERR_OUTOFRANGE; return BLOB_ERANGE;
+            }
+
+            uint32_t *loc = (uint32_t *)(base + rel.r_offset);
+            *loc += base;
+            r->relocs++;
+        }
+    }
+
+    if (r->segs == 0) { r->rc = APP_ERR_NOTEXEC; return BLOB_ENOEXEC; }
+
+    /* 刚写进去的代码在 SRAM 里，流水线里可能还有旧指令。 */
+    __asm volatile("dsb 0xF" ::: "memory");
+    __asm volatile("isb 0xF" ::: "memory");
+
+    r->entry = base + eh.e_entry;
+    r->ret   = app_trampoline((void *)r->entry, (void *)(base + stack_top));
+    return BLOB_OK;
 }
+
+static blob_fmt_t s_fmt_elf = {
+    .name      = "elf32-arm",
+    .magic     = (const uint8_t *)"\x7F" "ELF",
+    .magic_len = 4,
+    .load      = elf_load,
+    .unload    = NULL,   /* APP 的代码留在 APP 区，没有需要释放的东西 */
+    .next      = NULL,
+};
+
+/* 注册。main() 在 rpfm_fs_init() 之后、接受命令之前调用一次。 */
+void app_loader_init(void)
+{
+    blob_fmt_register(&s_fmt_elf);
+}
+
+/* ---- 对外入口 -------------------------------------------------------- */
 
 app_run_result_t app_run(const char *path)
 {
@@ -172,127 +325,20 @@ app_run_result_t app_run(const char *path)
         r.rc = APP_ERR_NOENT; s_last = r; return r;
     }
 
-    elf32_ehdr_t eh;
-    if (lfs_file_read(fs, &f, &eh, sizeof eh) != (lfs_ssize_t)sizeof eh) {
-        /* 短到装不下 ELF 头的文件不是 ELF。报 READ 会让人去查 flash。 */
-        r.rc = APP_ERR_NOTELF; goto out;
+    /* 数据源抽象就位：从这里往下，ELF handler 不再知道 littlefs 存在。 */
+    blob_lfs_t src;
+    blob_lfs_open(&src, fs, &f);
+
+    blob_fmt_t *used = NULL;
+    int rc = blob_load(&src.l, path, &r, &used);
+    blob_finalize(&src.l);   /* 关文件 */
+
+    if (rc != BLOB_OK && r.rc == APP_OK) {
+        /* handler 没跑起来（读失败之类），给个合理的码。 */
+        r.rc = (rc == BLOB_ENOENT) ? APP_ERR_NOENT
+             : (rc == BLOB_ENOEXEC) ? APP_ERR_NOTELF
+             : APP_ERR_READ;
     }
-
-    if (eh.e_ident[0] != 0x7F || eh.e_ident[1] != 'E' ||
-        eh.e_ident[2] != 'L'  || eh.e_ident[3] != 'F') {
-        r.rc = APP_ERR_NOTELF; goto out;
-    }
-    if (eh.e_machine != EM_ARM)  { r.rc = APP_ERR_NOTARM;  goto out; }
-    if (eh.e_type    != ET_EXEC) { r.rc = APP_ERR_NOTEXEC; goto out; }
-    if (eh.e_phentsize != sizeof(elf32_phdr_t) ||
-        eh.e_shentsize != sizeof(elf32_shdr_t)) {
-        r.rc = APP_ERR_NOTELF; goto out;
-    }
-
-    /* 基址是运行时算的：APP 位置无关，所以将来把 APP 区挪走（例如给屏幕
-     * 帧缓冲让路）只改一个宏，APP 不用重编译。 */
-    const uint32_t base = APP_REGION_START;
-
-    /* 第一遍：只检查，不写。半个 APP 比不装更危险。 */
-    uint32_t max_end = 0;
-    for (uint16_t i = 0; i < eh.e_phnum; i++) {
-        elf32_phdr_t ph;
-        if (read_at(fs, &f, eh.e_phoff + (uint32_t)i * eh.e_phentsize,
-                    &ph, sizeof ph) != 0) {
-            r.rc = APP_ERR_READ; goto out;
-        }
-        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
-
-        /* 基址 0 链接 => p_vaddr 是偏移，越界检查按"偏移 + 大小"，
-         * 写成减法形式避免加法溢出。 */
-        if (ph.p_vaddr >= APP_REGION_SIZE ||
-            ph.p_memsz > APP_REGION_SIZE - ph.p_vaddr) {
-            r.rc = APP_ERR_OUTOFRANGE; goto out;
-        }
-        uint32_t end = ph.p_vaddr + ph.p_memsz;
-        if (end > max_end) max_end = end;
-    }
-    if (max_end == 0) { r.rc = APP_ERR_NOTEXEC; goto out; }
-
-    /* 栈放在所有段之上，8 字节对齐（AAPCS 要求）。 */
-    uint32_t stack_low = (max_end + 7u) & ~7u;
-    uint32_t stack_top = stack_low + APP_STACK_SIZE;
-    if (stack_top > APP_REGION_SIZE) { r.rc = APP_ERR_OUTOFRANGE; goto out; }
-
-    /* 入口：基址 0 链接 => e_entry 是偏移。 */
-    if (eh.e_entry >= APP_REGION_SIZE) { r.rc = APP_ERR_NOENTRY; goto out; }
-
-    /* 第二遍：真正拷贝。 */
-    for (uint16_t i = 0; i < eh.e_phnum; i++) {
-        elf32_phdr_t ph;
-        if (read_at(fs, &f, eh.e_phoff + (uint32_t)i * eh.e_phentsize,
-                    &ph, sizeof ph) != 0) {
-            r.rc = APP_ERR_READ; goto out;
-        }
-        if (ph.p_type != PT_LOAD || ph.p_memsz == 0) continue;
-
-        uint8_t *dst = (uint8_t *)(base + ph.p_vaddr);
-
-        if (ph.p_filesz) {
-            if (read_at(fs, &f, ph.p_offset, dst, ph.p_filesz) != 0) {
-                r.rc = APP_ERR_READ; goto out;
-            }
-            r.bytes += ph.p_filesz;
-        }
-        if (ph.p_memsz > ph.p_filesz)
-            memset(dst + ph.p_filesz, 0, ph.p_memsz - ph.p_filesz);
-
-        r.segs++;
-    }
-
-    /* 第三遍：套重定位表。--emit-relocs 会留下 .rel.text/.rel.data 之类，
-     * 全是 SHT_REL。 */
-    for (uint16_t i = 0; i < eh.e_shnum; i++) {
-        elf32_shdr_t sh;
-        if (read_at(fs, &f, eh.e_shoff + (uint32_t)i * eh.e_shentsize,
-                    &sh, sizeof sh) != 0) {
-            r.rc = APP_ERR_READ; goto out;
-        }
-        if (sh.sh_type != SHT_REL || sh.sh_size == 0) continue;
-
-        uint32_t n = sh.sh_size / sizeof(elf32_rel_t);
-        for (uint32_t k = 0; k < n; k++) {
-            elf32_rel_t rel;
-            if (read_at(fs, &f, sh.sh_offset + k * sizeof(elf32_rel_t),
-                        &rel, sizeof rel) != 0) {
-                r.rc = APP_ERR_READ; goto out;
-            }
-
-            uint32_t type = R_TYPE(rel.r_info);
-
-            /* 只处理"基址加数"这一类。其余（包括引用 APP 外部符号的）
-             * 需要符号解析，第一版不做，直接拒绝 —— 让它在这里失败，
-             * 而不是跳到一段错地址上。 */
-            if (type != R_ARM_ABS32 && type != R_ARM_RELATIVE) {
-                r.rc = APP_ERR_RELOC; goto out;
-            }
-            if (rel.r_offset >= APP_REGION_SIZE - 3) {
-                r.rc = APP_ERR_OUTOFRANGE; goto out;
-            }
-
-            uint32_t *loc = (uint32_t *)(base + rel.r_offset);
-            *loc += base;
-            r.relocs++;
-        }
-    }
-
-out:
-    lfs_file_close(fs, &f);
-
-    if (r.rc != APP_OK) { s_last = r; return r; }
-    if (r.segs == 0)    { r.rc = APP_ERR_NOTEXEC; s_last = r; return r; }
-
-    /* 刚写进去的代码在 SRAM 里，流水线里可能还有旧指令。 */
-    __asm volatile("dsb 0xF" ::: "memory");
-    __asm volatile("isb 0xF" ::: "memory");
-
-    r.entry = base + eh.e_entry;
-    r.ret = app_trampoline((void *)r.entry, (void *)(base + stack_top));
 
     s_last = r;
     return r;

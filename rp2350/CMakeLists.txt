@@ -32,6 +32,7 @@ add_executable(rpfm_sid_player
     src/rpfm_fs.c
     src/rpfm_fs_cmd.c
     src/app_loader.c
+    src/blob_loader.c
     src/sched.c
     src/sid_source.c
     src/sid_hw.c

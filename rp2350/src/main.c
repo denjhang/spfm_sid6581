@@ -676,6 +676,11 @@ int main() {
      * interrupts are involved yet. */
     rpfm_fs_init();
 
+    /* Register the blob formats. Currently that is just ELF; the PIO blob
+     * will be registered here too and blob_load() will dispatch by magic -
+     * no change to any caller. */
+    app_loader_init();
+
     // Init TinyUSB device stack
     tud_init(BOARD_TUD_RHPORT);
 

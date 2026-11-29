@@ -31,6 +31,11 @@ typedef struct {
     int32_t  ret;         /* app_main() 的返回值 */
 } app_run_result_t;
 
+/* 注册 ELF 这个 blob 格式。main() 在 rpfm_fs_init() 之后调一次。
+ * 之所以要注册而不是硬编码：下一步 PIO blob 会成为第二个格式，
+ * 分发由 blob_loader.c 的 blob_load() 做，装载器主流程不改。 */
+void app_loader_init(void);
+
 /* 装载并运行 path 指向的 ELF。返回结果，不抛异常。
  * 调用期间 USB 停在原地（tud_task 不被调用），所以只适合短任务。 */
 app_run_result_t app_run(const char *path);
