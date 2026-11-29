@@ -1,5 +1,17 @@
 # rp2350 —— SID 6581 控制器固件（RP2350A）
 
+> **v1.8（2026-11-29）**：**板载 16 MB QSPI flash 变成设备自己的文件系统**，
+> 换文件不再需要烧录。实测芯片 Boya BY25Q128AS（JEDEC `68 40 18`），全址可用。
+> 分区只有两段：`0x000000` +512 KB 固件、`0x080000` +15.5 MB littlefs。
+> **Windows 看不见这块 flash**（littlefs 它认不出；冒充 FAT 要在 SRAM 里维护
+> 假目录，只能放一小部分内容），所以文件操作全走 HID：
+> `build\rpfm_fs.exe put/get/ls/rm/mkdir/stat`。实测 8 KB 往返 169/61 ms、
+> 6.7 MB sidvgm 94/138 KB/s，md5 全一致；**播放中传文件不中断**。
+> **这一版必须重烧固件**（uf2 md5 `2a9b29ae3a247d57e3a8bbf1ba96c0a9`），
+> 并且旧的 MSC 方案已整套删掉（`msc_flash.c`），
+> 设备枚举回到 CDC + HID。详见
+> [../docs/平台化_Flash卷与热加载.md](../docs/平台化_Flash卷与热加载.md)。
+>
 > **v1.6（2026-11-27）**：`Q` 退出后音符残留彻底修掉。根因是固件竞态——
 > `CMD_SID_START` 由 Core 0 直接置闸门，而 `CMD_SID_STOP` 只是待处理标志，
 > Core 1 稍后执行 stop 时把刚开的闸门又关上，**连带截掉了主机的清寄存器事件**，
@@ -53,6 +65,9 @@
 | **t=0 = 第一条寄存器写入**（不再吞掉 init 末尾空档） | ✅ v1.5 |
 | 4 颗 WS2812 音量表（3 声部 sustain×gate + 主音量） | ✅ 亮度已确认 |
 | `.sidreg` 事件流播放（`tools/sid_stream.exe`） | ✅ 早期工具，保留 |
+| **16 MB QSPI flash + littlefs**（15.5 MB 可用，掉电安全） | ✅ v1.8，真板验证 |
+| **HID 传文件**（`build/rpfm_fs.exe` put/get/ls/rm/mkdir/stat） | ✅ v1.8，8 KB/6.7 MB 往返 md5 一致 |
+| 多文件管理 | ❌ **需要 `rpfm_fs.exe` 逐个传**（没有盘符，Windows 认不出 littlefs） |
 
 ## 硬件
 
@@ -91,15 +106,52 @@ cmake -S . -B build -G "Unix Makefiles" \
 cmake --build build -j8
 ```
 
-产物：`build/rpfm_sid_player.uf2`（SID 播放器）、`build/led_test.uf2`（流水灯自检）。
+产物：`build/rpfm_sid_player.uf2`（SID 播放器）、`build/led_test.uf2`（流水灯自检）、
+`build/flashprobe.uf2`（读 flash 的 JEDEC/SFDP/容量）、`build/lfstest.uf2`
+（littlefs 自检）。
 
-主机侧播放器（在仓库根目录跑，复用 `build/*.o`）：
+主机侧工具（在仓库根目录跑，复用 `build/*.o`）：
 
 ```bash
 bash rp2350/scripts/build_host.sh     # -> build/rpfm_sid.exe
+bash rp2350/scripts/build_probes.sh   # -> 探针 + build/rpfm_fs.exe + build/lfstest.exe
 ```
 
 依赖：ARM GCC 16.2 + picotool 2.3.1（在 `/d/msys64/ucrt64`），Pico SDK 2.2.0 已随仓库带在 `pico-sdk-2.2.0/`。
+
+## 设备文件系统（v1.8 新增）
+
+板载 16 MB QSPI flash 上跑了 littlefs（`0x080000` 起的 15.5 MB）。
+**Windows 看不见它**——littlefs 不是 Windows 认识的文件系统，而冒充 FAT
+需要在 SRAM 里维护一份假目录，容量和一致性都是负担。所以文件操作走 HID：
+
+```powershell
+cd E:\working\zcode-projects\spfm_sid6581
+.\build\rpfm_fs.exe ls /                        # 列根目录
+.\build\rpfm_fs.exe put .\app.bin /APPS/APP.BIN # 上传（覆盖同名）
+.\build\rpfm_fs.exe get /APPS/APP.BIN .\back.bin
+.\build\rpfm_fs.exe mkdir /LOGS
+.\build\rpfm_fs.exe rm /LOGS/OLD.TXT
+.\build\rpfm_fs.exe stat /APPS/APP.BIN
+```
+
+实测 8 KB 往返 169 / 61 ms，6.7 MB 文件 94 / 138 KB/s，**播放中传文件不中断**。
+
+> **在 Git Bash 里跑要加 `export MSYS2_ARG_CONV_EXCL='*'`**，否则
+> `/APPS/APP.BIN` 会被 MSYS 路径转换改成 `D:/Program Files/Git/APPS/APP.BIN`。
+> PowerShell 没这个问题。
+
+> **同一时刻只能有一个程序占用 HID**。跑 `rpfm_fs` 之前先退出 `rpfm_sid.exe`。
+> 工具会校验上行帧的 seq，如果回复属于别的命令会明确报
+> "another program is using the board's HID link"，而不是把别人的数据当成自己的。
+
+离线批量管理（不需要板子在跑，但要进 BOOTSEL）：
+
+```bash
+picotool save -r 0x10080000 0x10FFFFFF dev.bin -t bin
+python -m littlefs list    --block-size 4096 dev.bin
+python -m littlefs extract --block-size 4096 dev.bin outdir/
+```
 
 ## 自动烧录
 
