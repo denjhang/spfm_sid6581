@@ -1,5 +1,22 @@
 # rp2350 —— SID 6581 控制器固件（RP2350A）
 
+> **v1.10（2026-11-25）**：**共享并行总线只剩一个写入口，在 Core 1。**
+> 新增 `src/bus_sink.c`：一张芯片表（`bus_chip_t {name, write}`）+ 一条
+> 1024 深 SPSC 队列 + 一个挂到 `sched` 上的源。主机发来的
+> `CMD_WRITE_REG` / `CMD_WRITE_AY` 现在只是 `bus_sink_push()`，写发生在
+> Core 1，和 SID 的事件按绝对时刻一起排序。
+> **这修掉了 §14.7 那个潜伏竞态**：老的 YM/AY 通路在 Core 0 直接往 PIO
+> FIFO 塞字，而 `s_ay_sm` 从来没被 claim 过、值是 0，正好等于 `s_bus_sm` ——
+> 一次 SID 写要连推 17 个字，中间可以被插进一截 AY 的字，总线上于是出现
+> "地址相位是 SID、数据相位是 AY"。那个假独占的槽位已删除；**AY 和 SID
+> 共用一个 SM 是对的**，因为写已被 `sched` 串行化。
+> AY 通路**只保留架构和接口、没有上板验证**（板上没芯片、主机也不发
+> `CMD_WRITE_AY`）；接上时要做的三件事写在文档 §16.3。
+> 上板实测：Golden_Axe 8 s、Giana RSID 8 s、turboutrun 8 s、
+> `run /APPS/DEMO.ELF` → `0xA5A5045A`、`hidbench` 6328 帧/s，全部正常。
+> **这一版必须重烧固件**（uf2 md5 `27965c57f5b8354953f4cecaa200187a`）。
+> 详见 [../docs/平台化_Flash卷与热加载.md](../docs/平台化_Flash卷与热加载.md) §16。
+>
 > **v1.9（2026-11-29）**：**Core 1 的 1 µs 级定时升级成"总定时器"，SID 变成
 > 挂在它上面的一个源。** 内核切成四层：`sched.c`（选最早到期、精确等待）/
 > `sid_source.c`（SID 的队列与时间线）/ `sid_hw.c`（总线、PHI2、/CS、IC#）/
@@ -8,9 +25,8 @@
 > 要紧的路径上没有任何中断参与。
 > **ELF 热加载改成位置无关**：APP 基址 0 链接 + `-Wl,--emit-relocs`，装载器逐条
 > 套 `R_ARM_ABS32`。实测 `run /APPS/DEMO.ELF` 返回 `0xA5A5045A`，entry
-> `0x20040005`，重定位确实套上了。**这一版必须重烧固件**
-> （uf2 md5 `f827954fc6f90c64910db330465c7705`）。详见
-> [../docs/平台化_Flash卷与热加载.md](../docs/平台化_Flash卷与热加载.md) §13。
+> `0x20040005`，重定位确实套上了。
+> 详见 [../docs/平台化_Flash卷与热加载.md](../docs/平台化_Flash卷与热加载.md) §13。
 >
 > **v1.8（2026-11-29）**：**板载 16 MB QSPI flash 变成设备自己的文件系统**，
 > 换文件不再需要烧录。实测芯片 Boya BY25Q128AS（JEDEC `68 40 18`），全址可用。

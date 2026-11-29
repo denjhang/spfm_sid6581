@@ -26,6 +26,7 @@
 #include "sched.h"
 #include "sid_source.h"
 #include "sid_hw.h"
+#include "bus_sink.h"
 
 // ========== Pin Definitions ==========
 //
@@ -39,10 +40,17 @@
 #define NUM_WS_LEDS   4
 
 // ========== PIO State ==========
-// The bus and /CS state machines now live in sid_hw.c. What is left here is the
-// AY8910 state machine slot (the legacy YM/AY path still writes through the same
-// PIO program) and the WS2812 one.
-static uint s_ay_sm = 0;      // AY8910 dedicated SM (slower clock)
+// The bus and /CS state machines now live in sid_hw.c; only the WS2812 one is
+// left here.
+//
+// There used to be `static uint s_ay_sm = 0;` documented as an "AY8910 dedicated
+// state machine (slower clock)". It was never claimed from the PIO, so the value
+// stayed 0 - which happens to be exactly s_bus_sm. Every AY write therefore went
+// out on the *same* SM and the *same* TX FIFO as the SID, from a different core,
+// with no interlock: two 17-word sequences could interleave and put an SID
+// address phase on the bus with an AY data phase. It was latent only because no
+// host ever sent CMD_WRITE_AY. The slot is gone; AY shares the bus SM on
+// purpose, and every chip write is now ordered by bus_sink.
 static PIO s_ws_pio = pio1;
 static uint s_ws_sm = 0;
 static bool s_ws_ready = false;
@@ -61,33 +69,13 @@ volatile uint8_t s_ay_delay_100ns = 10;  // AY8910 /WR pulse delay (100ns units)
 // VGM player (needs s_status, cs_select, write_reg_ay — declared below via forward decls in vgm_player.h)
 #include "vgm_player.h"
 
-// Deferred write queue (HID callback → main loop)
-#define DEFERRED_Q_SIZE 16
-#define DQF_AY 0x01  // AY8910 fast timing
-static volatile uint8_t s_deferred_q[DEFERRED_Q_SIZE][3];
-static volatile uint8_t s_deferred_flags[DEFERRED_Q_SIZE];
-static volatile uint8_t s_deferred_head = 0;
-static volatile uint8_t s_deferred_tail = 0;
-
-static inline void deferred_push(uint8_t slot, uint8_t addr, uint8_t data, uint8_t flags) {
-    uint8_t next = (s_deferred_head + 1) % DEFERRED_Q_SIZE;
-    if (next == s_deferred_tail) return;
-    s_deferred_q[s_deferred_head][0] = slot;
-    s_deferred_q[s_deferred_head][1] = addr;
-    s_deferred_q[s_deferred_head][2] = data;
-    s_deferred_flags[s_deferred_head] = flags;
-    s_deferred_head = next;
-}
-
-static inline bool deferred_pop(uint8_t *slot, uint8_t *addr, uint8_t *data, uint8_t *flags) {
-    if (s_deferred_head == s_deferred_tail) return false;
-    *slot = s_deferred_q[s_deferred_tail][0];
-    *addr = s_deferred_q[s_deferred_tail][1];
-    *data = s_deferred_q[s_deferred_tail][2];
-    *flags = s_deferred_flags[s_deferred_tail];
-    s_deferred_tail = (s_deferred_tail + 1) % DEFERRED_Q_SIZE;
-    return true;
-}
+/* There used to be a 16-deep "deferred write queue" here: the HID callback
+ * pushed [slot,addr,data] and the Core 0 main loop popped it and wrote straight
+ * into the PIO TX FIFO. That is the §14.7 bus race - the SID writes 17 words per
+ * register from Core 1, and a YM/AY write from Core 0 could land in the middle of
+ * that sequence, producing an address phase from one chip and a data phase from
+ * another. It is replaced by bus_sink, which has exactly one writer (Core 1).
+ * The commands and the wire format are unchanged; only the queue is. */
 
 // ========== PIO Init ==========
 //
@@ -324,6 +312,15 @@ static inline void ws_led_off_all(void) {
 
 
 // ========== Chip Writes ==========
+//
+// These two are the *low level*: they assume the caller already owns the bus,
+// which after this refactor means "is running on Core 1 inside a sched source".
+// They are registered with bus_sink as chips, so the only path to them from
+// Core 0 is bus_sink_push(). Nothing else may call them.
+//
+// Both take the bus SM explicitly rather than a per-chip one. There is exactly
+// one bus and one PIO program; a chip differs only in /CS, the pulse shape and
+// the timing, not in which state machine drives the pins.
 
 static inline void write_reg_ym(uint8_t slot, uint8_t addr, uint8_t data) {
     cs_select(slot);
@@ -332,12 +329,23 @@ static inline void write_reg_ym(uint8_t slot, uint8_t addr, uint8_t data) {
 
 static inline void write_reg_ay(uint8_t slot, uint8_t addr, uint8_t data) {
     cs_select(slot);
-    ay8910_pio_write_reg(sid_hw_bus_pio(), s_ay_sm, addr, data);
+    ay8910_pio_write_reg(sid_hw_bus_pio(), sid_hw_bus_sm(), addr, data);
 }
 
-/* The /CS window and the whole SID register write moved to sid_hw.c, together
- * with the PIO init and the IC# pin. What is left here is the legacy YM/AY path,
- * which still shares the same PIO program. */
+/* The chip table. Registering here is what makes a chip reachable from the HID
+ * callback: bus_sink_push(id, ...) queues the write for Core 1. Adding a third
+ * chip is one more entry plus one more write_reg_* function - no changes to
+ * bus_sink, sched, or the HID dispatch. */
+static const bus_chip_t s_chip_ym = { .name = "ym2413", .write = write_reg_ym };
+static const bus_chip_t s_chip_ay = { .name = "ay8910", .write = write_reg_ay };
+
+static uint8_t s_id_ym = BUS_CHIP_NONE;
+static uint8_t s_id_ay = BUS_CHIP_NONE;
+
+/* The /CS window and the whole SID register write live in sid_hw.c, together with
+ * the PIO init and the IC# pin. The two functions above are the legacy YM/AY
+ * path, which shares the same PIO program. */
+
 
 /* There used to be a boot-time arpeggio/chord self-test here. It is gone: the
  * board now boots silent and waits for the host, because a board that starts
@@ -414,15 +422,15 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
 
     switch (cmd) {
     case CMD_WRITE_REG: {
-        for (uint8_t i = 0; i + 2 < len; i += 3) {
-            deferred_push(payload[i], payload[i+1], payload[i+2], 0);
-        }
+        /* [slot, addr, data] x N -> YM2413. Was deferred_push + a Core 0 write
+         * into the PIO FIFO; now one queue, one writer (Core 1). */
+        for (uint8_t i = 0; i + 2 < len; i += 3)
+            bus_sink_push(s_id_ym, payload[i], payload[i+1], payload[i+2]);
         break;
     }
     case CMD_WRITE_AY: {
-        for (uint8_t i = 0; i + 2 < len; i += 3) {
-            deferred_push(payload[i], payload[i+1], payload[i+2], DQF_AY);
-        }
+        for (uint8_t i = 0; i + 2 < len; i += 3)
+            bus_sink_push(s_id_ay, payload[i], payload[i+1], payload[i+2]);
         break;
     }
     case CMD_WRITE_TICK: {
@@ -644,7 +652,11 @@ static void core1_sid_main(void) {
      * calls sched_init() itself, which does multicore_lockout_victim_init() -
      * without it every littlefs write from Core 0 fails with
      * PICO_ERROR_NOT_PERMITTED because flash_safe_execute() refuses to pause a
-     * core that never opted in. */
+     * core that never opted in.
+     *
+     * bus_sink is registered from main(), on Core 0, before this core starts -
+     * so the queue is already empty and the chip ids already set by the time any
+     * HID command can arrive. */
     sid_source_init(&ops);
     sched_run();
 }
@@ -669,7 +681,26 @@ int main() {
     gpio_init_all();
     ws2812_init();
     cmd_buf_init(&s_cmd);
-    vgm_player_init(&s_cmd, sid_hw_bus_pio(), s_ay_sm);
+
+    /* The VGM/SCC path is kept as an interface but is not driven by anything:
+     * core1_vgm_main() has no caller since Core 1 became the scheduler. Its init
+     * still runs because it sets up the DAC PWM pin and the mixer/SCC state that
+     * the CMD_SET_MUTE / CMD_WRITE_SCC handlers touch. It is handed the shared
+     * bus SM, not a private one - there is only one bus. */
+    vgm_player_init(&s_cmd, sid_hw_bus_pio(), sid_hw_bus_sm());
+
+    /* Tell bus_sink about the two shot chips. Their write() callbacks run on
+     * Core 1 only, so the ids must exist before any host command can push; that
+     * is why this happens before multicore_launch_core1() below. Adding a third
+     * chip is: one write_reg_* function + one entry here. */
+    s_id_ym = bus_sink_register(&s_chip_ym);
+    s_id_ay = bus_sink_register(&s_chip_ay);
+
+    /* Register the sink source itself. This only appends to sched's static
+     * source array, which Core 1 reads after it starts, so doing it here on
+     * Core 0 is safe and keeps "who can touch the bus" in one place: the sink
+     * is already registered before the scheduler runs. */
+    bus_sink_init();
 
     /* Mount littlefs before USB comes up: mounting may format, which takes
      * seconds and stops XIP. Doing it here means no second core and no
@@ -701,14 +732,10 @@ int main() {
         tud_task();
         led_update();
 
-        // Execute deferred register writes (still Core 0: they are YM paths)
-        uint8_t slot, addr, data, flags;
-        while (deferred_pop(&slot, &addr, &data, &flags)) {
-            if (flags & DQF_AY)
-                write_reg_ay(slot, addr, data);
-            else
-                write_reg_ym(slot, addr, data);
-        }
+        /* Nothing else. Every chip write - SID, YM, AY, and any chip added
+         * later - is queued for Core 1 by the HID callback and executed there.
+         * Core 0 does not touch the PIO bus at all, which is what removes the
+         * old interleaving race (see bus_sink.h). */
     }
 
     return 0;

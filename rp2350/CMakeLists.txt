@@ -36,6 +36,7 @@ add_executable(rpfm_sid_player
     src/sched.c
     src/sid_source.c
     src/sid_hw.c
+    src/bus_sink.c
     src/littlefs/lfs.c
     src/littlefs/lfs_util.c
     src/emu/scc.c

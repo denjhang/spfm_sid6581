@@ -1,6 +1,21 @@
 // vgm_player.h — VGM stream player for RP2350A
-// Core 1 tight loop with cycle counter timing (MegaGRRL-style)
-// Timer4 alarm drives emulator render at 44100Hz for stable pitch
+//
+// STATUS: **interface only, no driver.** core1_vgm_main() below is dead code -
+// Core 1 has belonged to src/sched.c since the total-timer refactor, so nothing
+// calls it, and the CMD_VGM_* / CMD_SET_MUTE / CMD_WRITE_SCC handlers in main.c
+// therefore just write into a buffer nobody drains. The file is kept because
+// the SCC emulator, the mixer, the mute map and the DAC PWM setup are reusable
+// and their API is the one a future VGM source will want.
+//
+// If VGM playback is ever brought back, it must be written as a sched_src_t
+// (like sid_source.c), NOT by reviving core1_vgm_main(): the loop below calls
+// write_reg_ay() directly, which would make it a *second* writer to the shared
+// bus FIFO and reintroduce exactly the interleaving race that bus_sink.c exists
+// to remove. The right shape is: push parsed commands with bus_sink_push() from
+// Core 0, or register a source whose fire() does one command.
+//
+// Timer4 alarm was mentioned in the old header but never used; the emulator
+// render was driven by busy-waiting on timerawl in the loop.
 
 #ifndef VGM_PLAYER_H
 #define VGM_PLAYER_H
