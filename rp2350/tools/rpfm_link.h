@@ -98,4 +98,42 @@ int64_t rpfm_now_us(void);
  * header. Returns false if the board did not answer. */
 bool rpfm_link_query_raw(uint8_t *out, size_t out_len);
 
+/* Send any command and return the raw 64-byte uplink frame (report id
+ * stripped). This is what the file system client uses: every FS reply has
+ * its own layout starting at frame byte 8. */
+bool rpfm_link_send_raw(uint8_t cmd, const uint8_t *payload, uint8_t plen,
+                        uint8_t *out, size_t out_len);
+
+/* ---- File system (littlefs over HID) --------------------------------- *
+ * The device exposes no USB disk; these are the only file operations.
+ * A "current file" model is used: only one file is open at a time and an
+ * OPEN implicitly closes the previous one, so there is no handle table. */
+#define CMD_FS_LIST     0x40
+#define CMD_FS_OPEN_R   0x41
+#define CMD_FS_OPEN_W   0x42
+#define CMD_FS_OPEN_A   0x43
+#define CMD_FS_READ     0x44
+#define CMD_FS_WRITE    0x45
+#define CMD_FS_CLOSE    0x46
+#define CMD_FS_REMOVE   0x47
+#define CMD_FS_MKDIR    0x48
+#define CMD_FS_STAT     0x49
+#define CMD_FS_ABORT    0x4A
+
+/* Reply layout, frame byte 8 onward:
+ *   [0] 0xF1  [1] 0xF2  [2] version  [3] lfs error (0 = ok)
+ *   [4..7]  value LE32   (size / bytes transferred)
+ *   [8..11] aux   LE32   (entry count, flags, ...)
+ *   [12..]  payload      (name NUL-terminated, or file data) */
+typedef struct {
+    int      lfs_err;     /* 0 = ok, otherwise the negated LFS_ERR_* */
+    uint32_t value;
+    uint32_t aux;
+    uint32_t data_len;    /* bytes of payload in `data` */
+    uint8_t  data[44];
+} rpfm_fs_reply_t;
+
+bool rpfm_fs_send(uint8_t cmd, const uint8_t *payload, uint8_t plen,
+                  rpfm_fs_reply_t *out);
+
 #endif /* RPFM_LINK_H */

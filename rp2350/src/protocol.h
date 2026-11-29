@@ -40,12 +40,79 @@
 #define CMD_SID_STEP    0x33  // [hold] — data phase held this many PHI2 periods (1..32)
 #define CMD_SID_START   0x34  // no payload — begin consuming queued events
 #define CMD_SID_STOP    0x35  // no payload — shut the gate, drop the queue, re-anchor
+
+/* ---- LittleFS over HID (0x40-0x4F) --------------------------------- *
+ *
+ * There is no MSC: the flash holds littlefs, which Windows cannot read, and
+ * faking a FAT view in SRAM was rejected (see src/rpfm_fs.h). These commands
+ * are the whole file interface. build/rpfm_fs.exe drives them.
+ *
+ * Transfers use a "current file" model rather than handles: only one file is
+ * open at a time, and an open is implicitly closed by the next FS_OPEN or by
+ * FS_CLOSE. That saves a handle table and the state machine bugs that come
+ * with it, and the transport is serialised anyway.
+ *
+ *   FS_LIST   [idx(2B LE)]                  -> uplink carries entry idx
+ *   FS_OPEN_R [len][path]       read         -> FS_BEGIN reply with size
+ *   FS_OPEN_W [len][path]       write/create -> FS_BEGIN reply
+ *   FS_OPEN_A [len][path]       append       -> FS_BEGIN reply
+ *   FS_READ   [n(2B LE)]                    -> uplink carries up to n bytes
+ *   FS_WRITE  [n][bytes]                    -> 52 bytes max per frame
+ *   FS_CLOSE                                -> flush, reply with bytes written
+ *   FS_REMOVE [len][path]
+ *   FS_MKDIR  [len][path]
+ *   FS_STAT   [len][path]                   -> FS_BEGIN-like reply
+ *   FS_ABORT                                -> drop without closing cleanly
+ */
+#define CMD_FS_LIST     0x40
+#define CMD_FS_OPEN_R   0x41
+#define CMD_FS_OPEN_W   0x42
+#define CMD_FS_OPEN_A   0x43
+#define CMD_FS_READ     0x44
+#define CMD_FS_WRITE    0x45
+#define CMD_FS_CLOSE    0x46
+#define CMD_FS_REMOVE   0x47
+#define CMD_FS_MKDIR    0x48
+#define CMD_FS_STAT     0x49
+#define CMD_FS_ABORT    0x4A
+
 #define CMD_NOP         0xFF
 
 // STATUS bits
 #define STATUS_PLAYING   0x01
 #define STATUS_BUF_HIGH  0x02  // buffer > 75%
 #define STATUS_ERROR     0x04
+
+/* ---- File system reply layout --------------------------------------- *
+ *
+ * The uplink frame keeps its standard 8-byte header, then the FS reply:
+ *
+ *   [8]      'F'                 [9]  'S'
+ *   [10]     version             [11] op status (0 = ok)
+ *   [12..15] value, LE32         (file size, bytes read, error code...)
+ *   [16..19] aux,   LE32         (entry count / flags / bytes written)
+ *   [20..63] payload             (name for LIST, file data for READ)
+ *
+ * So one frame carries 44 bytes of file data. READ is the hot path: 6846
+ * frames/s measured on this link, so 44 B/frame is ~300 KB/s in theory and
+ * ~150 KB/s with a backpressure poll every few frames. */
+#define FS_REPLY_MAGIC0   0xF1
+#define FS_REPLY_MAGIC1   0xF2
+#define FS_REPLY_HDR      20
+#define FS_REPLY_DATA     (RPFM_FRAME_SIZE - FS_REPLY_HDR)   /* 44 */
+
+/* FS_LIST aux packing: aux = (total << 8) | flags.
+ * The name starts at reply byte 12, so the flags cannot live in s_reply[12].
+ *   bit0  this entry is a directory
+ *   bit1  listing finished, no more entries */
+#define FS_FLAG_DIR       0x01
+#define FS_FLAG_END       0x02
+#define FS_AUX_FLAGS(a)   ((uint32_t)(a) & 0xFF)
+#define FS_AUX_TOTAL(a)   ((uint32_t)(a) >> 8)
+
+/* FS_WRITE payload limit: 60 - 1 (length byte) = 59, but keep it a
+ * multiple of nothing in particular; the host chunks to this. */
+#define FS_WRITE_MAX      56
 
 // CRC8 (Dallas/Maxim polynomial 0x31)
 static inline uint8_t rpfm_crc8(const uint8_t *data, uint8_t len) {

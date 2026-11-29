@@ -193,18 +193,49 @@ uint16_t rpfm_link_queue_level(void)
 
 bool rpfm_link_query_raw(uint8_t *out, size_t out_len)
 {
+    return rpfm_link_send_raw(CMD_QUERY, NULL, 0, out, out_len);
+}
+
+bool rpfm_link_send_raw(uint8_t cmd, const uint8_t *payload, uint8_t plen,
+                        uint8_t *out, size_t out_len)
+{
     if (s_handle == INVALID_HANDLE_VALUE) return false;
     if (out_len < 64) return false;
 
-    if (!rpfm_link_send(CMD_QUERY, NULL, 0, NULL)) return false;
+    /* Windows lets several processes open the same HID collection, and
+     * GetInputReport then hands the report to whichever asks first — so a
+     * reply can belong to another program's command. The firmware echoes our
+     * seq in frame byte 0, which is how the ACK path and every FS reply
+     * identify themselves. A mismatch means "someone else is using the link";
+     * returning their data as ours would be far worse than failing. */
+    if (!rpfm_link_send(cmd, payload, plen, NULL)) return false;
+    uint8_t want_seq = s_seq;
 
-    uint8_t rbuf[65];
-    memset(rbuf, 0, sizeof rbuf);
-    rbuf[0] = 0;
-    if (!HidD_GetInputReport(s_handle, rbuf, 65)) return false;
-    /* rbuf[0] is the report id; the 64-byte frame starts at rbuf[1]. */
-    memcpy(out, rbuf + 1, 64);
-    return true;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        uint8_t rbuf[65];
+        memset(rbuf, 0, sizeof rbuf);
+        rbuf[0] = 0;
+        if (!HidD_GetInputReport(s_handle, rbuf, 65)) return false;
+
+        /* rbuf[0] is the report id; the 64-byte frame starts at rbuf[1]. */
+        if (rbuf[1] != want_seq) {
+            if (attempt == 0) {
+                /* A stale report queued from before is normal; resend once. */
+                if (!rpfm_link_send(cmd, payload, plen, NULL)) return false;
+                want_seq = s_seq;
+                continue;
+            }
+            fprintf(stderr,
+                "rpfm_link: reply carries seq %u, expected %u.\n"
+                "  Another program is using the board's HID link."
+                " Close it (e.g. rpfm_sid.exe) and retry.\n",
+                rbuf[1], want_seq);
+            return false;
+        }
+        memcpy(out, rbuf + 1, 64);
+        return true;
+    }
+    return false;
 }
 
 /* ---- SID event stream ------------------------------------------------- */
@@ -247,4 +278,31 @@ int64_t rpfm_now_us(void)
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
     return (int64_t)((double)c.QuadPart * 1000000.0 / (double)s_qpc_freq.QuadPart);
+}
+
+bool rpfm_fs_send(uint8_t cmd, const uint8_t *payload, uint8_t plen,
+                  rpfm_fs_reply_t *out)
+{
+    uint8_t raw[64];
+    if (!rpfm_link_send_raw(cmd, payload, plen, raw, sizeof raw))
+        return false;
+
+    const uint8_t *r = raw + 8;
+    if (r[0] != 0xF1 || r[1] != 0xF2)
+        return false;
+
+    if (out) {
+        out->lfs_err  = (int8_t)r[3];
+        out->value    = (uint32_t)r[4] | ((uint32_t)r[5] << 8) |
+                        ((uint32_t)r[6] << 16) | ((uint32_t)r[7] << 24);
+        out->aux      = (uint32_t)r[8] | ((uint32_t)r[9] << 8) |
+                        ((uint32_t)r[10] << 16) | ((uint32_t)r[11] << 24);
+        out->data_len = 44;
+        memcpy(out->data, r + 12, 44);
+        /* Payload length is implied by the command: only READ and LIST carry
+         * data, and READ reports its byte count in value. */
+        if (cmd == CMD_FS_READ) out->data_len = out->value;
+        else if (cmd != CMD_FS_LIST) out->data_len = 0;
+    }
+    return true;
 }

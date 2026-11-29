@@ -20,7 +20,8 @@
 #include "hardware/timer.h"
 #include "protocol.h"
 #include "command_buffer.h"
-#include "msc_flash.h"
+#include "rpfm_fs.h"
+#include "rpfm_fs_cmd.h"
 
 // ========== Pin Definitions ==========
 #define PIN_BUS_BASE  0
@@ -781,6 +782,12 @@ void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
     default:
         break;
     }
+
+    /* File system commands (0x40-0x4F) go to their own module. Doing this
+     * after the switch rather than as cases keeps the two concerns apart:
+     * nothing in the FS path touches the SID bus. */
+    if (cmd >= CMD_FS_LIST && cmd <= CMD_FS_ABORT)
+        rpfm_fs_handle(cmd, payload, len);
 }
 
 uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
@@ -807,6 +814,11 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
     buffer[6] = (uint8_t)((tick >> 16) & 0xFF);
     buffer[7] = (uint8_t)((tick >> 24) & 0xFF);
 
+    /* FS replies live from byte 8 on. Only one pending reply exists at a
+     * time and it is consumed here, so a stale reply can never be read
+     * twice. */
+    rpfm_fs_fill_reply(buffer + 8);
+
     return RPFM_FRAME_SIZE;
 }
 
@@ -824,10 +836,10 @@ static void core1_sid_main(void) {
     sid_ev_t ev;
 
     /* Declare this core a lockout victim before touching anything else.
-     * flash_safe_execute() (used by the MSC flush) pauses this core while the
-     * XIP window is closed during an erase/program. Without this call it
-     * refuses to proceed and returns PICO_ERROR_NOT_PERMITTED, and a flush
-     * would silently never happen. */
+     * flash_safe_execute() (used by every littlefs write) pauses this core
+     * while the XIP window is closed during an erase/program. Without this
+     * call it refuses to proceed and returns PICO_ERROR_NOT_PERMITTED, and a
+     * write would silently never happen. */
     multicore_lockout_victim_init();
 
     for (;;) {
@@ -961,6 +973,11 @@ int main() {
     cmd_buf_init(&s_cmd);
     vgm_player_init(&s_cmd, s_bus_pio, s_ay_sm);
 
+    /* Mount littlefs before USB comes up: mounting may format, which takes
+     * seconds and stops XIP. Doing it here means no second core and no
+     * interrupts are involved yet. */
+    rpfm_fs_init();
+
     // Init TinyUSB device stack
     tud_init(BOARD_TUD_RHPORT);
 
@@ -980,7 +997,6 @@ int main() {
     while (true) {
         tud_task();
         led_update();
-        msc_flash_service();
 
         // Execute deferred register writes (still Core 0: they are YM paths)
         uint8_t slot, addr, data, flags;

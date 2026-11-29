@@ -27,6 +27,18 @@ for t in hidbench wbench qprobe gapsprobe mutebench; do
     echo "built build/$t.exe"
 done
 
+# File system client. The board exposes no USB disk (the QSPI flash holds
+# littlefs), so this is the only way to put files on it or take them off.
+# Hardware-only, same HID link as the probes above.
+$CC $CFLAGS -o build/rpfm_fs.exe rp2350/tools/rpfm_fs.c rp2350/tools/rpfm_link.c \
+    -lsetupapi -lhid
+echo "built build/rpfm_fs.exe"
+
+# littlefs self-test reader (works only while src/lfstest.c is the firmware).
+$CC $CFLAGS -o build/lfstest.exe rp2350/tools/lfstest.c rp2350/tools/rpfm_link.c \
+    -lsetupapi -lhid
+echo "built build/lfstest.exe"
+
 # Probes that need to read a .sidvgm.
 for t in drainprobe pairprobe; do
     $CC $CFLAGS -o "build/$t.exe" "rp2350/tools/$t.c" rp2350/tools/rpfm_link.c \
