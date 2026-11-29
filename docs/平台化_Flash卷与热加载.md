@@ -718,41 +718,193 @@ YM/AY 路径在 Core 0 的主循环里直接推 PIO FIFO（§14.7），既绕过
 在初始化时一次性 claim 好，运行时只查表、不再 claim。RP2350 有三块 PIO
 各 4 个 SM，现在只用了 4 个——够放七八种芯片。
 
-### 15.2 PIO 热加载：可以做，但要按三条约束设计
+### 15.2 PIO 程序必须来自 flash：这是算出来的，不是选出来的
 
-**现在为什么不需要**：四个程序一共 12 条指令，四块 PIO 各 32 条，占用率
-不到 10%。而每个程序 4–8 字节——"热加载"省下的是几十字节 flash，换来的
-是一整条新出错路径。所以这件事的优先级低于多芯片路由。
+**先说数。** RP2350 的 PIO 总量是：
 
-真要做的时候，三条约束决定了设计：
-
-**(a) SDK 已经负责 JMP 重定位，不用自己写。**
-`pio.c:174`：`pio->instr_mem[offset+i] = ... instr + offset`——所有 JMP 都加上
-装载偏移。所以"装到任意位置"本身没问题，`origin` 字段才是硬约束（有些程序
-必须从指令 0 开始）。
-
-**(b) 但裸二进制没有 `pio_program_t`，必须自己重建。**
-从 littlefs 读进来的是纯指令字，装载器要自己填：
-
-```c
-typedef struct {
-    uint16_t instr[32];
-    uint8_t  length;   /* 必须自带，否则不知道几条 */
-    int8_t   origin;   /* -1 = 任意位置，0 = 必须从 0 开始 */
-} pio_blob_hdr_t;      /* 放在文件头，跟着指令走 */
+```
+3 块 PIO × 32 条指令 = 96 条指令字
+3 块 PIO × 4 个状态机 = 12 个 SM
 ```
 
-**文件格式建议**：8 字节头 + N 条指令字。头里放 magic、length、origin、
-CRC8。这样 `rpfm_fs put bus.pio /PIO/BUS.PIO` 传过去就能直接装。
+现在用了 12 条指令、4 个 SM：
 
-**(c) 只能在总线空闲时换，而且要按顺序来。**
-正确的序列是：先 `pio_sm_set_enabled(false)` → `pio_remove_program()` →
-`pio_add_program_at_offset()` → 重新 `sm_config` → enable。中间任何一步
-有 SM 还在跑就会踩到半装的程序。
+| 程序 | 指令数 | 用在哪 |
+|---|---|---|
+| `spfm_bus_write` | 4 | SID / YM / AY 的并行总线 |
+| `phi2_gen` | 2 | PHI2 时钟 |
+| `cs_out` | 2 | /CS |
+| `ws2812` | 4 | 灯 |
 
-**所以接口应该是**：`CMD_PIO_LOAD [slot][len][blob]`，设备侧检查
-"该 slot 对应的源当前队列为空"，不满足就返回 `LFS_ERR_BUSY` 让主机等—
-不要阻塞、不要偷偷排队。
+**30 种芯片**如果每种都要一套独立程序、每套 4–8 条，就是 120–240 条——
+96 条装不下。所以"从 flash 按需装载"不是灵活性上的加分项，**是规模上的
+必要条件**。而且 12 个 SM 意味着**同时最多只能驱动 12 种芯片**，这个上限
+是硬的，得在设计里承认。
+
+**但真正的好消息是：大多数复古音源芯片共用同一个总线程序。**
+
+YM2413 和 AY8910 现在跑的就是同一个 `spfm_bus_write`（4 条指令），区别只在
+**每次写之间要等多久**（YM 20 µs、AY 可调 1 µs），而这个等待是主机侧
+`pio_bus_put()` 之间的间隔，不是指令。所以：
+
+- **一条通用"并行总线写"程序，能服务所有"地址/数据复用 8 位总线"的芯片**
+  （SID、YM2413、YM2151、AY8910、SN76489、OKI MSM6295 的命令口……）。
+- 只有**总线形态真的不同**的才需要新程序：串行（SPI/I²C 类）、纯时钟
+  发生器、WS2812 这种自定时的。
+- 30 种芯片现实里大概只需要 **6–10 套程序，40–80 条指令**——放得下，
+  但接近上限，所以按需装载仍然必须有。
+
+### 15.2.1 一个 PIO 程序到底需要哪些东西才能装
+
+不能只存指令。看 `spfm_bus.pio.h` 里生成的 `*_program_init()`，除了 4 条
+指令，它还设置了七样东西：
+
+```c
+sm_config_set_out_pins(&c, base_pin, 11);      /* 输出：11 根，起点 base_pin */
+sm_config_set_in_pins(&c, phi2_pin);           /* `wait pin 0` 读哪根 */
+sm_config_set_out_shift(&c, true, false, 32);  /* 移位方向 / autopull / 阈值 */
+sm_config_set_wrap(&c, offset, offset + 3);    /* 循环边界（**绝对指令地址**）*/
+for (i...) pio_gpio_init(pio, base_pin + i);   /* 把 GPIO 拨给 PIO 功能 */
+pio_sm_set_consecutive_pindirs(pio, sm, base_pin, 11, true);
+pio_sm_set_pins_with_mask(pio, sm, 初值, 掩码);
+```
+
+还有四样这个例子没用但别的芯片会用：`sideset`（含 optional 位）、
+`clkdiv`（含 frac8）、`jmp_pin`、`origin`。
+
+**关键发现：`pio_sm_config` 在 RP2350A 上正好是 16 字节**（`PICO_PIO_USE_
+GPIO_BASE` = 0，因为 `NUM_BANK0_GPIOS` = 30 ≤ 32，所以没有 `pinhi` 字段）：
+
+```c
+typedef struct { uint32_t clkdiv, execctrl, shiftctrl, pinctrl; } pio_sm_config;
+```
+
+这意味着**整套 SM 配置可以原样序列化、原样 `pio_sm_set_config()` 应用**，
+不需要自己重写 SDK 的位域编码。这是最省事也最不容易错的路。
+
+但有两个字段**必须装机时打补丁**：
+
+1. **`wrap` 是绝对指令地址**（`execctrl` 的 bit 7..16），装载偏移变了就得重算。
+2. **`pinctrl` 里的 pin base 是绝对 GPIO 号**，换板子/换接线就要重绑。
+
+这两处正是"PIO 的 ELF 重定位"——和 §4 里 `R_ARM_ABS32` 是一回事。
+
+### 15.2.2 文件格式：一个自描述的 blob
+
+```
+偏移  内容
+ 0    "PIOB"               magic
+ 4    version = 1
+ 5    length               指令条数 1..32
+ 6    origin               -1 = 任意位置；其它 = 必须从这个槽开始
+ 7    flags                bit0 sideset 存在、bit1 sideset optional、bit2 uses jmp_pin
+ 8    wrap_bottom          相对指令 0
+10    wrap_top             相对指令 0
+12    clkdiv_int           整数分频（硬件值，不是浮点）
+14    clkdiv_frac8         小数分频（1/256 单位）
+15    out_base / out_count   0xFF = 未使用
+17    set_base / set_count
+19    in_base
+20    sideset_base / sideset_count
+22    shift_flags          bit0 in_right, bit1 in_autopush,
+                           bit2 out_right, bit3 out_autopull
+23    in_thresh / out_thresh
+25    pin_count            pins[] 的项数
+26    crc8                 覆盖除本字节外的全部
+27    pins[pin_count]      每项 4 字节：gpio, func(=PIO), dir, init_level
+     instr[length]        每项 2 字节
+```
+
+**为什么存 `clkdiv_int` + `clkdiv_frac8` 而不是浮点**：PHI2 的分频是
+76.123（`150e6/(2*985248)`），浮点来回转换会引入不到 1% 的误差，而这正好
+落在音分上。硬件要的就是"整数 + 1/256"，存硬件值不会有任何损耗。
+
+**为什么 `wrap` 存相对值**：绝对地址依赖装载偏移，存相对值再 `+offset`
+才是可重定位的。
+
+**为什么要 `pin_count` 和 `pins[]`**：`pio_gpio_init()` 和初始电平/方向
+**不属于** `pio_sm_config`，它们是生成代码里另外做的副作用。不把这块带上，
+装进去的程序连引脚都不会动。
+
+体积：`27 + 4×pin_count + 2×length`。一个 11 针 + 4 指令的程序是
+`27 + 44 + 8 = 79` 字节。30 套程序总共 2.4 KB——在 15.5 MB 里连噪声都算不上。
+
+### 15.2.3 装机顺序（顺序错了就是踩半装的程序）
+
+```c
+pio_sm_set_enabled(pio, sm, false);        /* 1. 先停 */
+pio_remove_program(pio, &old, old_off);    /* 2. 再看能不能移除（assert 会检查槽确实被它占着）*/
+pio_add_program_at_offset(pio, &prog, off);/* 3. 装，SDK 自动给 JMP 加 offset */
+/* 4. 打两个补丁：wrap 用 offset + 相对值；pinctrl 的 pin base 重绑 */
+pio_sm_init(pio, sm, off, &cfg);           /* 5. 应用配置 */
+/* 6. 做 pins[] 里的 gpio_init / pindir / 初始电平 */
+pio_sm_set_enabled(pio, sm, true);         /* 7. 最后才跑 */
+```
+
+`pio_remove_program()` 里有 `assert(program_mask == (used_space & program_mask))`，
+所以**卸载前必须确认这个槽真是它占的**——记错 offset 会直接断言重启。
+
+### 15.2.4 什么时候换（这是最关键的一条策略）
+
+不能在播放中换：换程序会让 PHI2 停一拍，而 PHI2 是 SID 的时基。
+
+所以规则是：**按曲目装载，不按事件装载。**
+
+- 一首曲子的头部（或宿主播放器）声明它用哪几种芯片；
+- `CMD_SID_START` 之前把这一组程序全部装好；
+- 曲子播完、`CMD_SID_STOP` 之后才允许换下一组。
+
+这正好和现有的 `sid_source` 控制状态机对齐：`stop` 之后队列是空的，
+总线是闲的，是唯一的合法换程序窗口。**不需要新增任何同步机制**——
+"队列为空"这个条件已经由源自己维护了。
+
+装载失败（文件不存在 / CRC 不对 / origin 放不下 / 槽被占）必须
+**在 START 之前就报错**，不能等到第一个音符才发现，否则听到的是沉默，
+而沉默没法诊断。
+
+### 15.2.5 上电流程：从 flash 读，但留一份固件内的兜底
+
+```
+main()
+  ├ sid_hw_init()           ← 先用固件内置的 12 条指令起来
+  │                           （没有它，连 IC# 复位和清寄存器都做不到，
+  │                            板子会带着上一轮的残留状态启动）
+  ├ rpfm_fs_init()
+  ├ pio_registry_load_all() ← 扫 /PIO/*.PIO，逐个校验 + 装载
+  │     失败的处理：记一条日志，保留内置版本，**不中断启动**
+  └ tud_init()
+```
+
+**内置的那一份不能删。** 它只占 24 字节（12 条指令），但它是"flash 里的
+程序全坏了也还能启动、还能通过 HID 修"的唯一保证。这和 §2 里
+"BOOTSEL 在 ROM 里所以不需要 bootloader"是同一个思路：**恢复路径必须
+不依赖被恢复的东西。**
+
+### 15.2.6 三十种芯片真正麻烦的地方不是 PIO
+
+PIO 程序是这堆事里**最简单**的一件：定长、无依赖、可校验、装错了立刻
+不工作。
+
+真正的工作量在后面两件：
+
+1. **"寄存器号 → 时序"的映射**。SID 的 `$D418` 和 YM 的 `$2A` 完全不同，
+   这层知识现在硬编码在 `sid_source.c` / `vgm_player.h` 里。30 种芯片就是
+   30 份这样的映射——**这才是应该变成 APP 的东西**（§8 的纪律：等第二、
+   第三个真实用例出现再提炼 API，但现在可以确定它会是 APP，因为它是
+   "业务"不是"内核"）。
+2. **芯片组合的描述**。一首曲子同时要 SID + AY + YM 时，谁在第几个 CS、
+   各自的时钟是多少。这天然是配置文件，放 `/CFG/` 里，由 APP 读。
+
+所以最终形态是：
+
+```
+/PIO/SPFM_BUS.PIO        ← 指令 + 配置（本节的 blob）
+/CFG/CHIPS.CFG           ← 板上有哪些芯片、在哪个 CS、什么时钟
+/APPS/PLAYER.ELF         ← 寄存器号 → 时序 的映射 + 播放逻辑
+```
+
+**内核只负责"把 blob 装进 SM"和"按时刻写出字"**，不认识任何一种具体芯片。
+这才是真正支持二三十种芯片的形状。
 
 ### 15.3 三种芯片同时在队列里的样子
 
@@ -783,10 +935,17 @@ YM 事件  → ym_q   ┘   取最早的一个到期                ├ SID: PHI
 2. **修 §14.7 的总线竞态**：把 YM/AY 也做成源，Core 0 不再碰 PIO。
    这是多芯片的前置条件，不是可选项。
 3. **`bus_ops_t` 抽出**：SID 变成第一份实现，接口固定下来。
-4. **第二个芯片的源**（AY 最省事，时序最简单）。
-5. **`pio_slot_t` 表 + 多 SM 分配**。
-6. **PIO 热加载**（§15.2 的格式 + `CMD_PIO_LOAD`）。
-7. 内核服务表（让 APP 能 yield）：等第二个 APP 出现再设计。
+4. **第二个芯片的源**（AY 最省事：几何上和 SID 共用同一条 8 位总线，
+   只差 /WR 脉冲宽度）。
+5. **`pio_slot_t` 表 + 多 SM 分配**（96 条指令 / 12 个 SM 的容量账）。
+6. **PIO blob 格式 + 装载器**（§15.2.2 的格式，先只支持"开机从
+   `/PIO/` 读"，不做运行中热换）。
+7. **运行中热换**（§15.2.3/15.2.4：stop 之后、start 之前那个窗口）。
+8. 内核服务表（让 APP 能 yield）：等第二个 APP 出现再设计。
+
+第 6 步和第 7 步分开，是因为它们的风险完全不同：开机装载失败了还能用兜底
+版本起来，运行中热换失败了当场哑。先把低风险的那半做完，能立刻带来
+"改 PIO 不用重烧固件"的收益。
 
 ## 16. 待确认
 
@@ -797,6 +956,12 @@ YM 事件  → ym_q   ┘   取最早的一个到期                ├ SID: PHI
 - [ ] **digi 鼓点的主观听感**：自旋阈值 500 µs 是为它定的，但只有人耳能
       判断有没有变糊。上板弹 Giana 时确认。
 - [ ] **§14.7 的总线竞态**必须在接第二个芯片之前修掉。
+- [ ] **PIO blob 的 `pio_sm_config` 序列化要上板验证**（§15.2.1）：理论上
+      16 字节原样存取就行，但 `execctrl` 里的 wrap 必须按装载偏移重算，
+      `pinctrl` 里的 pin base 必须重绑。这两条错了的表现是"程序跑起来但
+      行为不对"，比装不上更难查。
+- [ ] **12 个 SM 是硬上限**：同时最多 12 种芯片。如果真到了这个数量，
+      要考虑"同一种程序给多个芯片重用"（靠 CS 区分）而不是一芯片一 SM。
 - [ ] 16 MB 芯片一次完整擦除（64 KB block erase）的实测毫秒数。
 - [ ] 环形日志的频率策略：littlefs 的追加是 copy-on-write，每行 sync 会
       很快磨损，需要定一个"每 N KB 或每 N 秒 flush"的规则。
