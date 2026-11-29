@@ -108,9 +108,9 @@ RP2350 的 BOOTSEL 模式在 **ROM 里**。flash 里的内容再怎么坏，按�
 
 ## 3. USB 复合设备
 
-### 现状
+### 改之前的现状
 
-`src/usb_descriptors.c` 现在是 CDC(2 接口) + HID(1 接口)：
+`src/usb_descriptors.c` 原来是 CDC(2 接口) + HID(1 接口)：
 
 ```c
 enum { ITF_NUM_CDC, ITF_NUM_CDC_DATA, ITF_NUM_HID, ITF_NUM_TOTAL };
@@ -120,23 +120,28 @@ enum { ITF_NUM_CDC, ITF_NUM_CDC_DATA, ITF_NUM_HID, ITF_NUM_TOTAL };
 #define EPNUM_HID       0x83   /* IN  */
 ```
 
-### 加 MSC 只需要四处改动
+### 实际做的改动（已完成）
 
 MSC 加一对 bulk 端点（`0x04` / `0x84`），RP2350 的端点数量够，不用删 CDC。
+**注意 `CFG_TUD_MSC_EP_BUFSIZE` 是 64 不是 512**——full-speed 的 bulk
+端点最大就是 64 字节，写 512 会枚举失败。
 
-1. `src/tusb_config.h`：`CFG_TUD_MSC` 从 `0` 改成 `1`。
-2. `src/usb_descriptors.c`：加 `TUD_MSC_DESCRIPTOR(ITF_NUM_MSC, 0, EPNUM_MSC_OUT, EPNUM_MSC_IN, 512)`，
-   接口计数改成 4。
-3. 实现四个回调（TinyUSB 的 `msc_device.h` 里已声明）：
-   - `tud_msc_read10_cb(lun, lba, offset, buffer, bufsize)` — 从 XIP 指针直接 memcpy
-   - `tud_msc_write10_cb(lun, lba, offset, buffer, bufsize)`
-   - `tud_msc_capacity_cb(lun, block_count, block_size)` — 返回 `APP_FS_SIZE / 512`
-   - `tud_msc_start_stop_cb(lun, power_condition, start, load_eject)` — 挂载/弹出
-4. 把 `PICO_FLASH_SIZE_BYTES` 从默认 4 MB 改成 16 MB（`pico2.h` 第 78 行
-   `pico_board_cmake_set_default(PICO_FLASH_SIZE_BYTES, (4*1024*1024))`）。
-   **不改这一项，访问 `0x10400000` 以上直接总线错误**，而且报错完全没有提示。
-   改完 `build/pico_flash_region.ld` 里那行 `LENGTH = (4 * 1024 * 1024)`
-   才会跟着变成 16 MB。
+1. `src/tusb_config.h`：`CFG_TUD_MSC` 从 `0` 改成 `1`，且**只在
+   `RPFM_WITH_MSC` 定义时**打开——`led_test` 和 `flashprobe` 共用同一个
+   `usb_descriptors.c` 和这个头，它们没有实现 `tud_msc_*` 回调，
+   一开就链接失败。
+2. `src/usb_descriptors.c`：加 `TUD_MSC_DESCRIPTOR`，接口计数 `ITF_NUM_TOTAL`
+   根据 `CFG_TUD_MSC` 条件编译。
+3. 实现五个回调（比原计划多一个）：`tud_msc_inquiry_cb`、
+   `tud_msc_capacity_cb`、`tud_msc_test_unit_ready_cb`、
+   `tud_msc_read10_cb`、`tud_msc_write10_cb`、`tud_msc_start_stop_cb`，
+   外加**必须自己实现的 `tud_msc_scsi_cb`**——TinyUSB 没有给它弱默认定义，
+   不写就链接失败。
+4. `PICO_FLASH_SIZE_BYTES=16777216` 加在 `rpfm_sid_player` 目标上。
+   **不加，`flash_range_erase()` 里的 `hard_assert` 会拦下一切超过 4 MB
+   的地址**，症状像"芯片坏了"。
+
+代码在 `src/msc_flash.c`（约 240 行），分区常量在 `src/msc_flash.h`。
 
 ### 文件系统是谁在读
 
@@ -309,11 +314,11 @@ APP 崩溃怎么恢复**。第一版只解决"能传、能换、断电不丢"这
 
 每一步都能单独上机验证，也都能单独回退。
 
-1. **`CFG_TUD_MSC=1` + 四个回调 + 扇区擦除缓存。**
-   目标：电脑上出现一个 15.5 MB 的空盘，能正常读写、能格式化。
-   这一步**不碰任何播放逻辑**。
+1. ~~**`CFG_TUD_MSC=1` + 回调 + 扇区擦除缓存。** 目标：电脑上出现一个
+   15.5 MB 的空盘，能正常读写。这一步不碰任何播放逻辑。~~ ✅ **已完成**（§11）
 2. **FatFS 只读挂载 + 环形日志。**
    目标：电脑上能看到 `/LOG/BOOT.LOG` 并且内容随播放更新。
+   *现在设备侧还没有 FatFS，卷完全由电脑管理；目录和文件是电脑建的。*
 3. **ELF 加载器 + `CMD_APP_RELOAD`。**
    先传一个只做 `for(;;) __wfi();` 的 200 字节 APP，验证跳转。
 4. **把播放列表搬进 APP。**
@@ -363,12 +368,76 @@ Unique ID  : 5003140210A1890C
    4 MB 时，写 `0xF00000` 会触发 assert 直接重启，症状看起来像"芯片坏了"，
    实际是软件拦下来的。
 
-## 11. 待确认
+## 11. 第一步已落地并实测（2026-11-29）
+
+`CFG_TUD_MSC=1` + 四个回调 + 扇区缓存的通道已经跑通，**电脑上真的出现了一个
+15.5 MB 的盘**。实测数据：
+
+```
+Get-Disk 3:  Denjhang SID Flash App FS   16,252,928 B   USB
+Get-Partition: PartitionNumber 1, DriveLetter G, 15.5 MB, FAT16
+```
+
+| 项目 | 结果 |
+|---|---|
+| 枚举 | 正常，复合设备识别为 `Denjhang SID Flash App FS`，厂商串来自 `tud_msc_inquiry_cb` |
+| 格式化 | `Format-Volume` 成功，**必须显式指定 `-AllocationUnitSize 2048`** |
+| 写 1 MB | 4,455 ms → **235 KB/s** |
+| 读 1 MB | 409 ms → **2,564 KB/s** |
+| 断电持久化 | BOOTSEL 完整重启后文件和目录结构全在，`PLAYER.ELF` md5 一致 |
+| 播放中写盘 | 34 KB 在 609 ms 内写完，**播放没有中断，USB 没有重新枚举** |
+| SID 通路 | `hidbench` 5,830 frames/s（未受影响）；`A_Pig_Quest.sid` 正常出声 |
+
+### 一个必须显式指定的东西
+
+用默认参数格式化会得到 **FAT12**，因为 Windows 按 4 KB 簇算只有 3960 个簇，
+低于 FAT16 的 4085 下限：
+
+```
+默认 4 KB 簇:  3,960 clusters -> FAT12   ← Windows 自己选的结果
+指定 2 KB 簇:  7,912 clusters -> FAT16   ← 正确
+```
+
+FAT12 能读写，但簇数正好卡在 FAT12 上限 4084 附近，不同实现对最大簇号的
+处理不一致。所以格式化时**必须**：
+
+```powershell
+Format-Volume -DriveLetter G -FileSystem FAT -AllocationUnitSize 2048 -NewFileSystemLabel SIDFLASH -Confirm:$false
+```
+
+`rp2350/scripts/fatcheck.ps1` 直接读 BPB 把实际 FAT 类型和簇数打出来，
+不靠 `Get-Volume` 那个笼统的 "FAT" 字样。
+
+### 写比读慢一个数量级的真实原因
+
+235 KB/s 不是 USB 慢（full-speed 上限 1.2 MB/s），也不是 USB 没吃满
+（`hidbench` 证明 5,830 帧/s）。是 flash 的物理代价：每个 4 KB 扇区要
+擦一次（5–10 ms），所以 1 MB / 4 KB = 256 次擦除，光擦除就 1.3–2.6 s。
+读路径不需要擦，直接从 XIP 窗口 memcpy，所以快一个数量级。
+
+这个速度对"传一个几 KB 的 APP"完全够用——**一个 8 KB 的 APP 是 35 ms**。
+只有一次灌很多曲子的时候才会感觉到。
+
+### 实现上三个关键点
+
+1. **`multicore_lockout_victim_init()` 必须在 Core 1 的第一行。** 少了它
+   `flash_safe_execute()` 会返回 `PICO_ERROR_NOT_PERMITTED`，落盘会静默
+   永不发生——数据留在 RAM 里，重启就没了，而且没有任何报错。
+2. **不能每条 WRITE10 都落盘。** 电脑写一个文件会命中同一个扇区很多次，
+   每次都擦等于"写 512 字节擦 4 KB"。改成主循环里按 100 ms 合并
+   （`msc_flash_service()`），换扇区时才真正擦写。
+3. **`tud_msc_scsi_cb` 必须自己实现。** TinyUSB 没有给它弱默认定义，
+   不写就链接失败。
+
+## 12. 待确认
 
 - [x] ~~板子实际 flash 是不是 16 MB~~ → **是，16 MB，Boya BY25Q128AS**（§10）
-- [ ] `multicore_lockout_victim_init()` 现在有没有在 Core 1 上调过。
-- [ ] 电脑弹出卷之后，Windows 多久会重新认盘（这决定上传 APP 的交互节奏）。
+- [x] ~~MSC 通道能不能通~~ → **通，235 KB/s 写 / 2.5 MB/s 读，断电不丢**（§11）
+- [ ] `PICO_FLASH_SIZE_BYTES=16777216` 已经加在 `rpfm_sid_player` 目标上，
+      但 `led_test` 和 `flashprobe` 没加（它们不需要写高地址）。
+      以后新增任何要写 flash 尾部的目标都要记得加。
+- [ ] 16 MB 芯片一次完整擦除（64 KB block erase）的实测毫秒数。
+      现在的 5–10 ms 是按 4 KB 扇区推的，没实测。
+- [ ] 电脑弹出卷之后，Windows 多久会重新认盘（决定上传 APP 的交互节奏）。
 - [ ] 环形日志到底放 FAT 卷里还是单独一个裸扇区区。
       现在文档按"放卷里、预分配、原地覆盖"写，好处是电脑直接能看。
-- [ ] 16 MB 芯片的实测擦写速度（`flash_range_erase` 一个 4 KB 扇区的实际毫秒数），
-      决定一次全卷写入要多久。

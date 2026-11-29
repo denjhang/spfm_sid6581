@@ -29,6 +29,7 @@ pico_sdk_init()
 add_executable(rpfm_sid_player
     src/main.c
     src/usb_descriptors.c
+    src/msc_flash.c
     src/emu/scc.c
     src/lcd.c
 )
@@ -66,8 +67,19 @@ target_link_libraries(rpfm_sid_player PRIVATE
     hardware_pio
     hardware_pwm
     hardware_i2c
+    hardware_flash
     pico_multicore
     tinyusb_device
+)
+
+# The flash tail (0x080000..0xFFFFFF) is exposed as a USB disk, so the erase
+# range check inside flash_range_erase() has to be told the chip is 16 MB.
+# Measured: Boya BY25Q128AS, JEDEC 68 40 18, full 16 MB addressable.
+# Keeping pico2's 4 MB default makes flash_range_erase() hard_assert on
+# anything past 0x400000, which looks like "the chip is broken".
+target_compile_definitions(rpfm_sid_player PRIVATE
+    PICO_FLASH_SIZE_BYTES=16777216
+    RPFM_WITH_MSC=1
 )
 
 target_link_libraries(led_test PRIVATE

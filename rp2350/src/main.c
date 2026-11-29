@@ -20,6 +20,7 @@
 #include "hardware/timer.h"
 #include "protocol.h"
 #include "command_buffer.h"
+#include "msc_flash.h"
 
 // ========== Pin Definitions ==========
 #define PIN_BUS_BASE  0
@@ -822,6 +823,13 @@ uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t report_id,
 static void core1_sid_main(void) {
     sid_ev_t ev;
 
+    /* Declare this core a lockout victim before touching anything else.
+     * flash_safe_execute() (used by the MSC flush) pauses this core while the
+     * XIP window is closed during an erase/program. Without this call it
+     * refuses to proceed and returns PICO_ERROR_NOT_PERMITTED, and a flush
+     * would silently never happen. */
+    multicore_lockout_victim_init();
+
     for (;;) {
         /* Reset requests are serviced here so head/tail stay single-writer. A
          * track change must not replay the previous tune's backlog.
@@ -972,6 +980,7 @@ int main() {
     while (true) {
         tud_task();
         led_update();
+        msc_flash_service();
 
         // Execute deferred register writes (still Core 0: they are YM paths)
         uint8_t slot, addr, data, flags;
