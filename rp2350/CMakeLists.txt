@@ -51,6 +51,17 @@ add_executable(flashprobe
     src/usb_descriptors.c
 )
 
+# littlefs on-board self test. Formats the tail of flash on first run, writes a
+# file, reads it back, then relies on a boot counter to prove the data really
+# persisted across a reboot. No second core, no flash work after tud_init().
+add_executable(lfstest
+    src/lfstest.c
+    src/usb_descriptors.c
+    src/rpfm_fs.c
+    src/littlefs/lfs.c
+    src/littlefs/lfs_util.c
+)
+
 # tusb_config.h has to win over the SDK's own copy.
 include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
@@ -102,6 +113,16 @@ target_link_libraries(flashprobe PRIVATE
 )
 target_compile_definitions(flashprobe PRIVATE PICO_FLASH_SIZE_BYTES=16777216)
 
+# littlefs self test. Needs flash (both the block device glue and the erase
+# range assertion) and the 16 MB size, same reason as the player.
+target_link_libraries(lfstest PRIVATE
+    pico_stdlib
+    hardware_gpio
+    hardware_flash
+    tinyusb_device
+)
+target_compile_definitions(lfstest PRIVATE PICO_FLASH_SIZE_BYTES=16777216)
+
 # The USB stack is the only console; UART stdio would fight the pins.
 pico_enable_stdio_usb(rpfm_sid_player 0)
 pico_enable_stdio_uart(rpfm_sid_player 0)
@@ -112,6 +133,10 @@ pico_enable_stdio_uart(led_test 0)
 pico_enable_stdio_usb(flashprobe 0)
 pico_enable_stdio_uart(flashprobe 0)
 
+pico_enable_stdio_usb(lfstest 0)
+pico_enable_stdio_uart(lfstest 0)
+
 pico_add_extra_outputs(rpfm_sid_player)
 pico_add_extra_outputs(led_test)
 pico_add_extra_outputs(flashprobe)
+pico_add_extra_outputs(lfstest)
