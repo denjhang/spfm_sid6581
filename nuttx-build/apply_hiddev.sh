@@ -36,6 +36,10 @@ echo "==> copying the heartbeat LED"
 cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_heartbeat.c" \
    "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_heartbeat.c"
 
+echo "==> copying the GPIO character-device lower half"
+cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_gpio_dev.c" \
+   "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_gpio_dev.c"
+
 if ! grep -q 'rp23xx_hidrpfm' "$NUTTX/boards/arm/rp23xx/common/src/Make.defs"; then
     python3 - "$NUTTX/boards/arm/rp23xx/common/src/Make.defs" <<'PY'
 import sys
@@ -48,6 +52,7 @@ block = ("ifeq ($(CONFIG_USBHIDDEV_COMPOSITE),y)\n"
          "  CSRCS += rp23xx_usbguard.c\n"
          "  CSRCS += rp23xx_fscmd.c\n"
          "  CSRCS += rp23xx_heartbeat.c\n"
+         "  CSRCS += rp23xx_gpio_dev.c\n"
          "endif\n\n")
 s = s.replace(anchor, block + anchor, 1)
 open(p, 'w').write(s)
@@ -62,7 +67,8 @@ p = sys.argv[1]
 s = open(p).read()
 anchor = "  CSRCS += rp23xx_hidrpfm.c\n"
 assert anchor in s, "hidrpfm line not found"
-want = ["rp23xx_usbguard.c", "rp23xx_fscmd.c", "rp23xx_heartbeat.c"]
+want = ["rp23xx_usbguard.c", "rp23xx_fscmd.c", "rp23xx_heartbeat.c",
+        "rp23xx_gpio_dev.c"]
 add = ""
 for f in want:
     if f not in s:
@@ -139,28 +145,32 @@ else
 fi
 
 
-echo "==> hooking the heartbeat LED into bringup"
-if ! grep -q 'rp23xx_heartbeat_start' "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_common_bringup.c"; then
+echo "==> hooking the GPIO character devices into bringup"
+if ! grep -q 'rp23xx_gpio_dev_initialize' "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_common_bringup.c"; then
     python3 - "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_common_bringup.c" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p).read()
 
-decl = "int rp23xx_heartbeat_start(void);\n\n"
+decl = ("#ifdef CONFIG_DEV_GPIO\n"
+        "int rp23xx_gpio_dev_initialize(void);\n"
+        "#endif\n\n")
 anchor = "/****************************************************************************\n * Public Functions\n"
 assert anchor in s, "public functions anchor not found"
 s = s.replace(anchor, decl + anchor, 1)
 
-body = """  /* Heartbeat on the onboard LED.  Outside the USB block on purpose: it is
-   * the one indicator that survives every USB failure, which is exactly when
-   * it is worth having.
+body = """#ifdef CONFIG_DEV_GPIO
+  /* Expose every GPIO line as /dev/gpioN.  Registration touches no pads, so
+   * this cannot steal a pin from I2C, WS2812 or a PIO state machine: a pad is
+   * only configured when somebody writes to it.  That is what makes the
+   * onboard LED drivable from NSH instead of from a thread that has to be
+   * rebuilt into the firmware.
    */
 
-#ifdef BOARD_GPIO_LED_PIN
-  ret = rp23xx_heartbeat_start();
+  ret = rp23xx_gpio_dev_initialize();
   if (ret < 0)
     {
-      serr("ERROR: Failed to start the heartbeat: %d\\n", ret);
+      serr("ERROR: Failed to register the GPIO character devices: %d\\n", ret);
     }
 #endif
 
@@ -170,7 +180,7 @@ idx = s.rfind(ret_anchor)
 assert idx > 0, "tail not found"
 s = s[:idx] + body + s[idx:]
 open(p, 'w').write(s)
-print("   heartbeat hooked")
+print("   gpio devices hooked")
 PY
 else
     echo "   already hooked"
