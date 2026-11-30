@@ -137,7 +137,9 @@ CONFIG_RP23XX_WS2812_PWR_GPIO=-1   # 这块板没有 WS2812 电源控制脚
   （`ws2812_program_instructions`），开机在 `rp23xx_common_bringup()` 里
   注册成 `/dev/leds0`。
 - 时钟分频按 `BOARD_SYS_FREQ`（150 MHz）算：`divisor = 150e6<<8 / (9*800000)`。
-- 设备节点：**`/dev/leds0`**，写 4 颗 × 3 字节 = **12 字节**。
+- 设备节点：**`/dev/leds0`**。**每颗灯 4 字节**（`WS2812_RW_PIXEL_SIZE 4`，
+  24 位值按 32 位打包，`WWRRGGBB` 会被驱动换成 `GGRRBBWW` 的 WS2812 顺序），
+  4 颗 = **16 字节，长度必须是 4 的倍数**，否则 `-EINVAL`。
 
 ### 3.1 和裸机 v1.9 的差别
 
