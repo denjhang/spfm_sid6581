@@ -28,6 +28,10 @@ echo "==> copying the boot-time USB guard"
 cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_usbguard.c" \
    "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_usbguard.c"
 
+echo "==> copying the file-transfer command handler"
+cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_fscmd.c" \
+   "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_fscmd.c"
+
 if ! grep -q 'rp23xx_hidrpfm' "$NUTTX/boards/arm/rp23xx/common/src/Make.defs"; then
     python3 - "$NUTTX/boards/arm/rp23xx/common/src/Make.defs" <<'PY'
 import sys
@@ -38,24 +42,33 @@ assert anchor in s, "Make.defs anchor not found"
 block = ("ifeq ($(CONFIG_USBHIDDEV_COMPOSITE),y)\n"
          "  CSRCS += rp23xx_hidrpfm.c\n"
          "  CSRCS += rp23xx_usbguard.c\n"
+         "  CSRCS += rp23xx_fscmd.c\n"
          "endif\n\n")
 s = s.replace(anchor, block + anchor, 1)
 open(p, 'w').write(s)
 print("   inserted into board Make.defs")
 PY
-elif ! grep -q 'rp23xx_usbguard' "$NUTTX/boards/arm/rp23xx/common/src/Make.defs"; then
+else
+    # The block is already there; make sure every file this patch ships is
+    # listed in it.  Idempotent, so re-running after adding a file works.
     python3 - "$NUTTX/boards/arm/rp23xx/common/src/Make.defs" <<'PY'
 import sys
 p = sys.argv[1]
 s = open(p).read()
 anchor = "  CSRCS += rp23xx_hidrpfm.c\n"
-assert anchor in s
-s = s.replace(anchor, anchor + "  CSRCS += rp23xx_usbguard.c\n", 1)
-open(p, 'w').write(s)
-print("   guard added to board Make.defs")
+assert anchor in s, "hidrpfm line not found"
+want = ["rp23xx_usbguard.c", "rp23xx_fscmd.c"]
+add = ""
+for f in want:
+    if f not in s:
+        add += "  CSRCS += %s\n" % f
+if add:
+    s = s.replace(anchor, anchor + add, 1)
+    open(p, 'w').write(s)
+    print("   added:" + add.replace("\n", " "))
+else:
+    print("   already present in board Make.defs")
 PY
-else
-    echo "   already present in board Make.defs"
 fi
 
 echo "==> hooking the handler into bringup"
@@ -68,6 +81,7 @@ s = open(p).read()
 decl = ("#ifdef CONFIG_USBHIDDEV_COMPOSITE\n"
         "int rp23xx_hidrpfm_initialize(void);\n"
         "int rp23xx_usbguard_start(void);\n"
+        "int rp23xx_fscmd_start(void);\n"
         "#endif\n\n")
 anchor = "/****************************************************************************\n * Public Functions\n"
 assert anchor in s
@@ -93,6 +107,17 @@ body = """#ifdef CONFIG_USBHIDDEV_COMPOSITE
   if (ret < 0)
     {
       serr("ERROR: Failed to start the USB guard: %d\\n", ret);
+    }
+
+  /* The file-transfer worker.  CMD_FS_* frames arrive in the USB interrupt,
+   * where the VFS may not be touched; the handler queues them and this thread
+   * executes them.
+   */
+
+  ret = rp23xx_fscmd_start();
+  if (ret < 0)
+    {
+      serr("ERROR: Failed to start the FS worker: %d\\n", ret);
     }
 #endif
 
