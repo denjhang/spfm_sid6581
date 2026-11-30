@@ -208,7 +208,21 @@ nsh> nuttx-xipfs -n /mnt/xipfs
 
 ## 8. 相关文档
 
+- `docs/NuttX_底层一次性基线.md` —— **现行固件 `nuttx-usbnsh-all.uf2`**：
+  一次性开好 GPIO/I2C/WS2812/ELF，之后不再动底层
 - `docs/NuttX_USBHID_RPFM_实测.md` —— HID 设备类实现、延迟应答、看门狗
-- `docs/NuttX_ELF热加载_实测.md` —— `run /APPS/*.ELF`
+- `docs/NuttX_ELF热加载_实测.md` —— `exec()` 走内核符号表的经过
 - `docs/平台化_Flash卷与热加载.md` —— xipfs / littlefs 的分区与取舍
 - `docs/外设扩展_SD_屏_触摸.md` —— 屏幕规划
+
+---
+
+## 9. 固件对照表（别烧错版本）
+
+| 文件 | md5 | 有什么 |
+|---|---|---|
+| `nuttx-build/nuttx-usbnsh-all.uf2` | `7be8ed4c…` | **现行**：GPIO/I2C/WS2812/ELF 全开，无心跳灯 |
+| `nuttx-build/nuttx-usbnsh-nohb.uf2` | `37d2c51e…` | 上一版，板子上曾跑过这个，无 GPIO 设备 |
+| `backup/uf2/nuttx-v1.3-heartbeat.uf2` | `4dc10628…` | 有心跳灯，无 GPIO 设备 |
+| `backup/uf2/rp2350-baremetal-v1.9.uf2` | — | 裸机，能播 SID，不能热加载 |
+
