@@ -32,6 +32,10 @@ echo "==> copying the file-transfer command handler"
 cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_fscmd.c" \
    "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_fscmd.c"
 
+echo "==> copying the heartbeat LED"
+cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_heartbeat.c" \
+   "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_heartbeat.c"
+
 if ! grep -q 'rp23xx_hidrpfm' "$NUTTX/boards/arm/rp23xx/common/src/Make.defs"; then
     python3 - "$NUTTX/boards/arm/rp23xx/common/src/Make.defs" <<'PY'
 import sys
@@ -43,6 +47,7 @@ block = ("ifeq ($(CONFIG_USBHIDDEV_COMPOSITE),y)\n"
          "  CSRCS += rp23xx_hidrpfm.c\n"
          "  CSRCS += rp23xx_usbguard.c\n"
          "  CSRCS += rp23xx_fscmd.c\n"
+         "  CSRCS += rp23xx_heartbeat.c\n"
          "endif\n\n")
 s = s.replace(anchor, block + anchor, 1)
 open(p, 'w').write(s)
@@ -57,7 +62,7 @@ p = sys.argv[1]
 s = open(p).read()
 anchor = "  CSRCS += rp23xx_hidrpfm.c\n"
 assert anchor in s, "hidrpfm line not found"
-want = ["rp23xx_usbguard.c", "rp23xx_fscmd.c"]
+want = ["rp23xx_usbguard.c", "rp23xx_fscmd.c", "rp23xx_heartbeat.c"]
 add = ""
 for f in want:
     if f not in s:
@@ -128,6 +133,44 @@ assert idx > 0, "tail not found"
 s = s[:idx] + body + s[idx:]
 open(p, 'w').write(s)
 print("   bringup hooked")
+PY
+else
+    echo "   already hooked"
+fi
+
+
+echo "==> hooking the heartbeat LED into bringup"
+if ! grep -q 'rp23xx_heartbeat_start' "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_common_bringup.c"; then
+    python3 - "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_common_bringup.c" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+
+decl = "int rp23xx_heartbeat_start(void);\n\n"
+anchor = "/****************************************************************************\n * Public Functions\n"
+assert anchor in s, "public functions anchor not found"
+s = s.replace(anchor, decl + anchor, 1)
+
+body = """  /* Heartbeat on the onboard LED.  Outside the USB block on purpose: it is
+   * the one indicator that survives every USB failure, which is exactly when
+   * it is worth having.
+   */
+
+#ifdef BOARD_GPIO_LED_PIN
+  ret = rp23xx_heartbeat_start();
+  if (ret < 0)
+    {
+      serr("ERROR: Failed to start the heartbeat: %d\\n", ret);
+    }
+#endif
+
+"""
+ret_anchor = "  return ret;\n}\n"
+idx = s.rfind(ret_anchor)
+assert idx > 0, "tail not found"
+s = s[:idx] + body + s[idx:]
+open(p, 'w').write(s)
+print("   heartbeat hooked")
 PY
 else
     echo "   already hooked"

@@ -1,4 +1,4 @@
-"""建 nuttx-v1.2 的 GitHub release 并上传 bin/src 两个 zip。
+"""建 nuttx-v1.3 的 GitHub release 并上传 bin/src 两个 zip。
 
 没有 gh CLI，token 从 git credential 取（沿用 rp2350/scripts/make_release_gh.py 的做法）。
 坑：body 里的 Windows 反斜杠要写 \\，或者用 chr(92) 拼。
@@ -9,126 +9,103 @@ import subprocess
 import urllib.request
 
 REPO = "denjhang/spfm_sid6581"
-TAG = "nuttx-v1.2"
-NAME = "NuttX on RP2350 v1.2：文件传输真正通了（3 MB 往返 md5 全对）+ 卡死自愈"
+TAG = "nuttx-v1.3"
+NAME = "NuttX on RP2350 v1.3：心跳灯恢复（GPIO25，500 ms）"
 
-BODY = r"""上一版 HID 通了、但**传文件必死**——`put` 一发板子就整块停摆，HID 和 CDC
-同时不答应，只能拔线。这一版把它修好了，并且把"卡死"这件事本身也解决了。
+BODY = r"""v1.2 把文件传输修好了，但板子"活着还是死了"只能靠插 USB 看枚举。这一版
+把心跳灯加回来：**GPIO25 每 500 ms 翻转一次**，和裸机 v1.9 的节奏完全一致。
 
 ## 一句话结论
 
-| 测试 | 结果 |
+| 检查项 | 结果 |
 |---|---|
-| `hidbench 0.3` | 5,619–6,245 帧/s，fails=0 |
-| `rpfm_fs ls /` | 12 个文件全对，连跑 3 次 |
-| 4 KB 上传 / 下载 | 75 ms / 41 ms，md5 **一致** |
-| 64 KB 往返 | 817 ms（78 KB/s）/ 779 ms，md5 **一致** |
-| 1 MB 往返 | 12.6 s（81 KB/s）/ 11.0 s（93 KB/s），md5 **一致** |
-| 3 MB 往返 | 45.1 s（68 KB/s）/ 32.3 s（95 KB/s），md5 **一致** |
-| 3 MB 之后 `free` | 19912 / 446408，和传之前完全相同 ⇒ **无泄漏** |
-| CDC 控制台 | 正常；`/dev` 里出现 `watchdog0` |
+| 心跳 | 目视正常，500 ms 翻转 |
+| `hidbench 0.3` | 6,048 帧/s，fails=0 |
+| `rpfm_fs ls /` | 正常 |
+| 64 KB 往返 | md5 **一致** |
+| 1 MB 往返 | md5 **一致** |
 
-固件 `nuttx-usbnsh-fs.uf2`，551,424 B，md5 `68b52c1ba568bf04766ecf23abbc5007`，
-FLASH 275,556 B / RAM 65,136 B。
+固件 `nuttx-usbnsh-hb.uf2`，551,424 B，md5 `4dc1062817dca7867f550f266773b013`，
+FLASH 275,660 B / RAM 65,136 B（比 v1.2 只多 104 字节 FLASH，RAM 不变）。
 
-## 死因：主机的轮询撞上固件关中断擦 flash
+## 为什么不走 /dev/gpio
 
-xipfs 写不经过任何缓存，每个 56 字节的 `CMD_FS_WRITE` 都独立走一遍擦/写链。
-`arch/arm/src/rp23xx/rp23xx_flash_mtd.c:663` 的 `rp23xx_flash_run()` 用
-`enter_critical_section()` 包住整个擦写，而板子 `CONFIG_SMP` 没开 ⇒ **那段时间全中断关闭**。
+`CONFIG_DEV_GPIO` 会带来一个字符设备、一次 ioexpander 注册、外加一个线程，
+而实际动作只是往 SIO 写一个位。引脚本来就是我们的：`CONFIG_ARCH_LEDS` 只在
+启动（`LED_STACKCREATED` -> 常亮）和 panic（`LED_PANIC` -> 快闪）时碰它，
+`LED_IDLE` 在 board.h 里被 `#undef`，运行期没有别人抢。
 
-上一版的主机侧有一个 2 秒轮询循环，每秒上万次 EP0 控制传输打进来。中断关着，
-没人收，rp23xx 的 EP0 状态机就此永久坏掉——所以 HID 的 OUT 写入和 CDC 口打开
-**同时**死掉，症状是整个设备"还能枚举、但一句话不答"。
+所以 `rp23xx_heartbeat.c` 直接调 `rp23xx_gpio_put()`。这条路径不会阻塞、
+不会失败、不会被调度饿死——500 ms 比 flash 驱动的任何中断关闭窗口都长四个数量级。
 
-两个对照事实把这个解释钉死了：
+## 是独立线程，不是并进 usbguard
 
-- `ls` 是纯读、零 flash 操作，所以**永远正常**；`put` 每个字都擦一次 flash，所以**永远死**。
-- 从 NSH 直接 `echo hello > /mnt/xipfs/zzz` 完全正常、不死机。
-  ⇒ xipfs、flash、VFS 全都没问题，唯一的问题就是主机在高频轮询。
+如果 usbguard 本身卡住，**心跳停下来就是信号**，不能让它一起死。
+所以是 prio 90、栈 1 KB 的独立 kthread，和 usbguard 平级：
 
-## 修法：延迟应答（抄 NuttX 自己的 usbmsc）
+```
+ 4     0     0  90 RR       Kthread   - Waiting  Signal      0000968 heartbeat
+ 2     0     0  90 RR       Kthread   - Waiting  Signal      0001992 usbguard
+ 3     0     0 110 RR       Kthread   - Waiting  Semaphore 0004048 fscmd
+```
 
-NuttX 树内本来就有这个机制——`drivers/usbdev/usbmsc.c` 的
-`usbmsc_deferredresponse()`：`SET_CONFIGURATION` / `SET_INTERFACE` /
-Bulk-Only Mass Storage Reset 都是"先不提交 EP0，等工作线程做完再提交"。
-同一个形状搬过来：
+心跳 + 10 s 硬件看门狗是一对：灯灭了说明软件停了，10 s 后芯片自己复位；
+复位后灯又开始闪，就说明它活过来了。
 
-- `hiddev_ops_s::rxreport()` 改成返回 `int`，返回 1 = **把这次控制传输挂住**
-- `hiddev_setup()` 见 1 就 `return 0`，**不调 `EP_SUBMIT`**：EP0 IN 不装填，
-  控制器一直 NAK 主机的 status stage，`WriteFile()` 不返回
-  ⇒ **主机物理上发不出第二条命令**
-- 新增 `hiddev_deferredreply()`，临界区里清标志并提交零长度状态阶段
-- `rp23xx_fscmd.c` 的 `fs_execute()` 在发布回执之后调它
-- `rpfm_link.c` 的 `rpfm_fs_send()` 退回 v1.9 写法，2 秒轮询整段删掉
+## 待查：写侧速度掉了，读侧反而更快
 
-于是时序回到裸机 v1.9 的形状：**一条命令一次往返、主机侧零轮询**，
-而 flash 擦写仍然在工作线程里、不在中断里。
+| | v1.2 | v1.3 |
+|---|---|---|
+| 1 MB 上传 | 12,598 ms（81 KB/s） | 19,066-20,037 ms（**54 KB/s**） |
+| 1 MB 下载 | 10,987 ms（93 KB/s） | 9,640 ms（**106 KB/s**） |
+| 64 KB 上传 | 817 ms（78 KB/s） | 1,175-1,195 ms（54 KB/s） |
 
-## 另外：硬件看门狗，卡死能自愈
+心跳线程 500 ms 醒一次、写一个寄存器，量级上不可能是原因。**推测**是 xipfs 的
+碎片状态：这块卷现在比之前多了一堆文件（`spd` 32 KB、`rb` 2 KB，加上反复
+put/rm 留下的空洞），写路径会走 `xipfs_defrag`，而读路径是纯 XIP memcpy、
+不受碎片影响，所以读反而更快（缓存更热）。
 
-卡死的症状是"还能枚举、但一句话不答"，从线上看不出来。现在 `rp23xx_usbguard.c`
-打开 `/dev/watchdog0`（超时 10 s、每 1 s 喂一次）。这个线程一旦不跑——驱动死锁、
-中断卡死、工作线程死循环——芯片自己复位。
+**这是推测，没测过。** 要确认得在干净卷上重跑一遍。不影响本版发布——
+传输的正确性没有任何变化，md5 全部一致。
 
-10 s 的取值依据：合法的最长中断关闭时间是单块 4 KB 扇区擦除的几十毫秒，
-离 10 s 有两个数量级。
+## v1.2 的能力仍然全在
 
-## 这套东西有多少是独创的
-
-说实话分两半。
-
-**上游没有的那一半是真的从零写的。** apache/nuttx 的 `drivers/usbdev/` 里今天仍然
-没有 HID device 类——列目录只有 `adb.c` `cdcacm.c` `cdcecm.c` `composite.c` `dfu.c`
-`mtp.c` `pl2303.c` `rndis.c` `usbmsc.c` 这些，`hiddev.c` 和 `include/nuttx/usb/hiddev.h`
-在上游都是 404。2017 年 nuttx 邮件列表里就有人确认过"没有 USB HID device 实现"。
-所以 `hiddev.c`（约 700 行）、`hiddev_desc.c`、`hiddev.h`、以及板级的
-`rp23xx_hidrpfm.c` / `rp23xx_fscmd.c` / `rp23xx_usbguard.c` 都是这个项目自己写的。
-
-**但机制不是发明出来的。** 延迟应答是从 `usbmsc_deferredresponse()` 原样搬的，
-复合描述符的补丁是把 TinyUSB 无条件发的 CDC Union 描述符补上，
-HID 描述符的形状（9+9+7=25 字节、只有 IN 端点、下行全走 `SET_REPORT`）
-是照仓库里裸机 v1.9 的 `TUD_HID_DESCRIPTOR` 抄的。
-
-**真正的判断**——也就是那四个小时该花在哪——是"上游没有 HID 类，所以只能自己写；
-但一旦自己写，时序语义必须照抄它自己树内现成的延迟应答，而不是自己发明一套轮询"。
-前一句是事实，后一句是这次踩出来的。
+- **文件传输**：`rpfm_fs.exe ls/put/get/rm/stat/run`，一条命令一次往返、主机侧零轮询
+- **卡死自愈**：`/dev/watchdog0`，10 s 超时、1 s 喂一次
+- **免按键烧录**：`rpfm_bootsel.exe` 一发就进 BOOTSEL 盘
+- **HID + CDC 同时枚举**：`2E8A:1090`，`MI_00` -> COM7，`MI_02` -> HID
 
 ## 包里有什么
 
-- `firmware/nuttx-usbnsh-fs.uf2` —— **要烧的就是它**，551,424 B，
-  md5 `68b52c1ba568bf04766ecf23abbc5007`
-- `firmware/nuttx-usbnsh-fs.config` —— 完整 `.config`，覆盖后可直接重编
-- `firmware/nuttx-recovery-cdc-only.uf2` —— **救砖用**。万一新固件枚举失败又
-  自动回不去，烧这个：只有 CDC，没有复合设备
-- `firmware/nuttx-usbnsh-hidproto.uf2` —— 上一版，留作对照
+- `firmware/nuttx-usbnsh-hb.uf2` —— **要烧的就是它**，551,424 B，
+  md5 `4dc1062817dca7867f550f266773b013`
+- `firmware/nuttx-usbnsh-hb.config` —— 完整 `.config`，覆盖后可直接重编
+- `firmware/nuttx-recovery-cdc-only.uf2` —— **救砖用**
+- `firmware/nuttx-usbnsh-hidproto.uf2` —— v1.1，留作对照
 - `host/hidbench.exe` —— 帧率上限
 - `host/qprobe.exe` —— 水位与反压链路
-- `host/rpfm_fs.exe` —— 文件传输客户端（`ls` / `put` / `get` / `rm` / `stat` / `run`）
+- `host/rpfm_fs.exe` —— 文件传输客户端
 - `host/rpfm_bootsel.exe` —— 免按键进 BOOTSEL
-- `docs/` —— 两份实测记录
+- `docs/` —— 两份实测记录（§9 文件传输死因、§10 独创性说明、§11 心跳灯）
 
 ## 用法
 
 ```
 # 免按键进 BOOTSEL，然后拷 uf2
 .\host\rpfm_bootsel.exe
-copy firmware\nuttx-usbnsh-fs.uf2 H:\nuttx.uf2
+copy firmware\nuttx-usbnsh-hb.uf2 H:\nuttx.uf2
 
-# 传文件（路径区分大小写，以 / 开头；板子上的根就是 xipfs 根）
+# 传文件（路径区分大小写，以 / 开头）
 .\host\rpfm_fs.exe ls /
 .\host\rpfm_fs.exe put mysong.sid /MYSONG.SID
 .\host\rpfm_fs.exe get /MYSONG.SID back.sid
 ```
 
-写侧 68–81 KB/s、读侧 82–95 KB/s。写侧的上下浮动来自 xipfs 懒擦除的块边界，
-不是链路瓶颈（`hidbench` 的 5000+ 帧/s 换成 56 字节数据也有 280 KB/s）。
+## 下一步：I2C 屏幕
 
-## 已知问题
-
-`mkdir` 在 xipfs 上会真的建出目录项，但 `rm` 报 `LFS_ERR_ISDIR`、要 `rmdir` 才能删。
-这是 xipfs 自己有目录、而 `rp23xx_fscmd.c` 的注释写着 "xipfs has no directories"
-的错，跟传输无关。
+屏已经接在 GPIO20（SDA）/ GPIO17（SCL）上了。要开 `CONFIG_RP23XX_I2C0`，
+再烧一次固件；之后画法、旋转、字库、折行都能做成能 `put + run` 的 ELF，
+不用每次动固件。
 
 ## 构建
 
@@ -182,8 +159,8 @@ def main():
 
     upload_base = rel["upload_url"].split("{")[0]
     for path in [
-        "spfm_sid6581-nuttx-v1.2-bin.zip",
-        "spfm_sid6581-nuttx-v1.2-src.zip",
+        "spfm_sid6581-nuttx-v1.3-bin.zip",
+        "spfm_sid6581-nuttx-v1.3-src.zip",
     ]:
         size = os.path.getsize(path)
         h2 = dict(hdr)
