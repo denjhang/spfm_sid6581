@@ -1,0 +1,44 @@
+############################################################################
+# drivers/usbdev/Kconfig  --  appended block for the HID device class
+#
+# This file is applied by nuttx-build/apply_hiddev.sh, which inserts it just
+# before the final "endmenu"-free tail of drivers/usbdev/Kconfig.  Keeping it
+# as a separate fragment means the patch can be re-applied after a NuttX
+# upgrade without hand-editing a 1000-line Kconfig.
+############################################################################
+
+menuconfig USBHIDDEV
+	bool "USB HID device class"
+	default n
+	---help---
+		Enable a HID device class with one interrupt IN and one interrupt OUT
+		endpoint, both carrying opaque 64-byte reports.  The report
+		descriptor declares a vendor usage page, so the host needs no HID
+		report parser: it just writes and reads 64-byte frames.
+
+		This is the transport the RPFM protocol uses.  It is not a keyboard
+		or mouse implementation and does not provide a /dev node; reports
+		are delivered to the application through the callback table passed
+		to hiddev_register().
+
+if USBHIDDEV
+
+config USBHIDDEV_BUFSIZE
+	int "Report size (bytes)"
+	default 64
+	range 1 64
+	---help---
+		The size of one report in either direction.  The RPFM frame is 64
+		bytes, which is also the maximum for a full-speed interrupt endpoint.
+
+config USBHIDDEV_COMPOSITE
+	bool "HID is part of a composite device"
+	default n
+	---help---
+		Select this to have the HID class be one member of a composite
+		device (for example alongside CDC/ACM so the serial console stays
+		usable).  The board then provides the placement - interface numbers,
+		string base and endpoint numbers - through
+		board_composite_connect().
+
+endif # USBHIDDEV

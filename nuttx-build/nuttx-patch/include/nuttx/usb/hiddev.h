@@ -1,0 +1,158 @@
+/****************************************************************************
+ * include/nuttx/usb/hiddev.h
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.  The
+ * ASF licenses this file to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance with the
+ * License.  You may obtain a copy of the License at
+ *
+ *   http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the
+ * License for the specific language governing permissions and limitations
+ * under the License.
+ *
+ ****************************************************************************/
+
+#ifndef __INCLUDE_NUTTX_USB_HIDDEV_H
+#define __INCLUDE_NUTTX_USB_HIDDEV_H
+
+/****************************************************************************
+ * Included Files
+ ****************************************************************************/
+
+#include <nuttx/config.h>
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#include <nuttx/usb/usbdev.h>
+
+/****************************************************************************
+ * Pre-processor Definitions
+ ****************************************************************************/
+
+/* The maximum size of one report, in either direction.  A HID interrupt
+ * endpoint on a full-speed device tops out at 64 bytes, which is exactly the
+ * RPFM frame size.
+ */
+
+#ifndef CONFIG_USBHIDDEV_BUFSIZE
+#  define CONFIG_USBHIDDEV_BUFSIZE 64
+#endif
+
+/* Endpoint indices into struct usbdev_devinfo_s.epno[] */
+
+#define HIDDEV_EP_INTIN_IDX   0
+#define HIDDEV_EP_INTOUT_IDX  1
+#define HIDDEV_NENDPOINTS     2
+
+/* What this class contributes to a composite device */
+
+#define HIDDEV_NINTERFACES    1
+#define HIDDEV_NSTRIDS        1
+
+#define HIDDEV_CONFIGID       1
+#define HIDDEV_CONFIGIDNONE   0
+
+/****************************************************************************
+ * Public Types
+ ****************************************************************************/
+
+/* Application callbacks.  rxreport() runs in interrupt context, from the
+ * interrupt-OUT completion handler.  It must be short and must not block,
+ * allocate, or take a mutex; pushing into a lock-free ring is fine.
+ *
+ * getreport() runs in task context (EP0 SETUP handling) and may be slower.
+ */
+
+struct hiddev_ops_s
+{
+  /* A report arrived from the host on the interrupt OUT endpoint.  The
+   * driver has already stripped the report ID, if the host sent one, so
+   * buf holds the report payload itself.
+   */
+
+  CODE void (*rxreport)(FAR const uint8_t *buf, size_t len);
+
+  /* The host asked for an input report.  Fill buf with up to maxlen bytes
+   * and return the number written.  A negative return stalls the request.
+   */
+
+  CODE ssize_t (*getreport)(FAR uint8_t *buf, size_t maxlen);
+
+  /* The host configured or deconfigured the device.  Useful for resetting
+   * protocol state so a reconnect starts clean.  NULL is allowed.
+   */
+
+  CODE void (*configured)(bool on);
+};
+
+/****************************************************************************
+ * Public Function Prototypes
+ ****************************************************************************/
+
+#if defined(__cplusplus)
+extern "C"
+{
+#endif
+
+struct composite_devdesc_s;
+
+/* Install the application callbacks.  Must be called before the device is
+ * connected (that is, before hiddev_initialize() or before
+ * board_composite_connect() runs).
+ */
+
+int hiddev_register(FAR const struct hiddev_ops_s *ops);
+
+/* Descriptor helpers, used by the composite glue and by hiddev.c itself.
+ * They are declared here because the configuration descriptor of a composite
+ * member is assembled by the composite core.
+ */
+
+struct usb_epdesc_s;
+struct usb_strdesc_s;
+
+int  hiddev_copy_epdesc(bool in, FAR struct usb_epdesc_s *epdesc,
+                        FAR struct usbdev_devinfo_s *devinfo);
+int  hiddev_mkstrdesc(uint8_t id, FAR struct usb_strdesc_s *strdesc);
+int16_t hiddev_mkcfgdesc(FAR uint8_t *buf,
+                         FAR struct usbdev_devinfo_s *devinfo,
+                         uint8_t speed, uint8_t type);
+int  hiddev_getreportdesc(FAR const uint8_t **desc);
+
+#ifdef CONFIG_USBHIDDEV_COMPOSITE
+
+/* Fill in the composite-device template.  The board then overrides
+ * classobject / uninitialize / ifnobase / minor / strbase / epno[].
+ */
+
+void hiddev_get_composite_devdesc(FAR struct composite_devdesc_s *dev);
+
+int hiddev_classobject(int minor,
+                       FAR struct usbdev_devinfo_s *devinfo,
+                       FAR struct usbdevclass_driver_s **classdev);
+
+void hiddev_uninitialize(FAR struct usbdevclass_driver_s *classdev);
+
+#else
+
+/* Standalone, non-composite HID device. */
+
+int hiddev_initialize(int minor, FAR void **handle);
+
+#endif
+
+#if defined(__cplusplus)
+}
+#endif
+
+#endif /* __INCLUDE_NUTTX_USB_HIDDEV_H */
