@@ -2,8 +2,11 @@
 
 日期：2026-11-30
 板子：RP2350A（Pico 2，Boya 16 MB QSPI flash）
-固件：`nuttx-build/nuttx-usbnsh-elf.uf2`（619,008 B，md5 `d923c43c1769bf6966a6dc9ee1b0203d`）
+当前固件：**`nuttx-build/nuttx-usbnsh-hid.uf2`**（651,264 B，md5 `37755b66e5f1dd771ec1c67d4b1f2398`）
+上一版固件：`nuttx-build/nuttx-usbnsh-elf.uf2`（619,008 B，md5 `d923c43c…`，无防护网、无 rz、xipfs 只有 13.5 MB）
 串口：**COM6**，VID:PID `0525:A4A7`（NuttX CDC-ACM，不是原来的 `2E8A:1090`）
+
+> 想看"怎么用"，直接跳到 **§10 使用说明**；想看"哪些通了哪些没通"，看 **§0** 和 **§9.5**。
 
 ---
 
@@ -226,10 +229,12 @@ elf            # 看 "Hello, World!!"
 
 | 文件 | 说明 |
 |---|---|
-| `nuttx-build/nuttx-usbnsh-elf.uf2` | 本次固件（619,008 B） |
-| `nuttx-build/nuttx-usbnsh-xipfs.config` | 上一次（无 ELF）配置，留作对照 |
-| `nuttx-build/hello.hex.bin` | 测试模块（RELL 可重定位 ELF，2072 B） |
-| `nuttx-build/nsh.py` | 串口 nsh 客户端：发命令 / 传文件 |
+| `nuttx-build/nuttx-usbnsh-hid.uf2` | **当前固件**（651,264 B）——防护网、watchdog、rz/sz、15.5 MB xipfs |
+| `nuttx-build/nuttx-usbnsh-hid.config` | 当前完整 `.config`，可直接覆盖 `nuttx/.config` 重编 |
+| `nuttx-build/nuttx-usbnsh-elf.uf2` | 上一版固件（619,008 B），无防护网、xipfs 13.5 MB，留作对照 |
+| `nuttx-build/nuttx-usbnsh-xipfs.config` | 最早那版（无 ELF）配置 |
+| `nuttx-build/nsh.py` | 串口 nsh 客户端：`Nsh().cmd()` 发命令、`Nsh().upload()` 传文件 |
+| `nuttx-build/hello.hex.bin` | 测试模块（REL 可重定位 ELF，2072 B） |
 | `nuttx-build/upload.py` | 早期单文件上传脚本（保留） |
 | `nuttx-build/hello.hex` | 同一模块的 Intel HEX（hex2bin 路径用，板上未启用） |
 
@@ -339,3 +344,186 @@ dd if=/dev/console of=/mnt/xipfs/foo bs=<文件长度> count=1
 但 HID 只有 1 IN + 1 OUT + `GET_DESCRIPTOR(Report)`，估 800~1200 行，再挂到
 `composite.c`（1209 行）上和 CDC 共存。**这是必须一次烧录才能验证的改动**，
 而本次两把烧录已经用在防护网和分区修正上了。
+
+---
+
+## 10. 使用说明（照抄即可）
+
+### 10.1 连上板子
+
+- 串口 **COM6**，115200 8N1（`115200` 只是 CDC 的 line coding，不限制实际速度）
+- **必须拉 DTR 和 RTS**，否则只收到 `\r\n\r\n`，永远等不到 `nsh>`
+- Windows 上 VID:PID 是 `0525:A4A7`
+
+Python 一行开串口：
+
+```python
+import serial
+s = serial.Serial('COM6', 115200, timeout=1.0)
+s.dtr = True; s.rts = True
+```
+
+### 10.2 日常命令
+
+```
+nsh> ls /dev                 # console null rpflash ttyACM0 watchdog0 zero
+nsh> df -h                   # xipfs 15M / /proc
+nsh> ps                      # Idle_Task + nsh_main
+nsh> free                    # Umem 约 454 KB 可用
+nsh> mount
+  /mnt/xipfs type xipfs
+  /proc type procfs
+```
+
+### 10.3 传文件（当前唯一可用的方式）
+
+板端先摆好接收端，主机再把原始字节整块灌进去：
+
+```
+nsh> rm /mnt/xipfs/foo
+nsh> dd if=/dev/console of=/mnt/xipfs/foo bs=<字节数> count=1
+```
+
+**发完这条命令必须等 0.6~1.0 秒**，让 `dd` 真正打开 console 开始读，然后把文件当成
+一串裸字节 `write()` 进去。`dd` 读满 `bs*count` 自己退出并打印：
+
+```
+12345 bytes (1 blocks) copied, ... usec, ... KB/s
+```
+
+脚本已封装：`nuttx-build/nsh.py`
+
+```python
+from nsh import Nsh
+n = Nsh()                                   # 自动开 COM6、拉 DTR/RTS、同步提示符
+n.upload('hello.hex.bin', '/mnt/xipfs/hh')  # 自动 rm + dd + 灌字节
+print(n.cmd('ls -l /mnt/xipfs'))
+```
+
+实测吞吐量级：百 KB/s（115200 不是瓶颈，CDC 不限速；瓶颈在主机侧 Python 逐块 write）。
+
+### 10.4 跑 ELF 模块（当前唯一成功的路径）
+
+```
+nsh> mkdir /mnt/elf
+nsh> mkdir /mnt/elf/vfat
+nsh> mount -t xipfs /dev/rpflash /mnt/elf/vfat
+nsh> cp /mnt/xipfs/xxx /mnt/elf/vfat/hello
+nsh> elf
+```
+
+`elf` 是 NuttX 自带的示例程序，会依次尝试 `dirlist[]` 里的名字
+（`errno/hello/signal/struct/mutex/pthread/task`），命中 `hello` 就真正执行。
+其它名字报 `Unknown error 2`（文件不存在）是正常的。
+它开头那句 `mount(/dev/mmcsd0, vfat) failed: Unknown error 15` 也没有害处——
+板上没有 SD 卡，它挂不上就沿用了我们预挂的 xipfs。
+
+成功的样子：
+
+```
+* Executing hello
+Memory Usage after exec:
+  Before:    14504 After:    17832 Change:     3328
+Wait a bit for test completion
+Hello, world!
+```
+
+### 10.5 免按键烧录
+
+```
+nsh> reboot bootloader
+```
+
+板子自己掉线、以 `RPI-RP2` / `RP2350` 大容量盘重枚举（本机盘符 **H**），然后：
+
+```powershell
+cp nuttx-build\nuttx-usbnsh-hid.uf2 H:\nuttx.uf2
+```
+
+约 6~8 秒自动复位进新固件。**不需要按 BOOTSEL，也不需要拔插。**
+
+前提：`CONFIG_BOARDCTL_RESET=y`（已有）且 nsh 还活着。如果固件已经跑飞，
+这一招不管用，只能按键。
+
+### 10.6 出问题时
+
+- **板子没反应、但 USB 还在**：`CONFIG_BOARD_RESET_ON_ASSERT=1` 会在 assert 时自动
+  复位，所以能自己回来。如果连 USB 都掉了，才需要按键。
+- **`dd` 卡住不回提示符**：说明它没读满 `bs*count`。再灌同样多的垃圾字节就能救回来。
+- **文件传完但内容少几个字节**：`dd` 路径没有校验，重传。可靠传输要等 `lrzsz`。
+- **`rz` / `sz`**：已编进固件，但主机端还没装 `lrzsz`，暂时用不上。
+
+### 10.7 重新编译（WSL）
+
+```bash
+wsl -d Ubuntu-24.04
+cd /home/administrator/nuttx-ws/nuttx
+export PATH="/home/administrator/picotool/build:$PATH"   # 否则 uf2 生成会中断 make
+make -j8
+# 产物：nuttx.uf2
+```
+
+从 Git Bash 调 WSL 必须先：
+
+```bash
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+```
+
+配置文件：`nuttx-build/nuttx-usbnsh-hid.config`（直接覆盖 nuttx/.config 即可）。
+
+## 11. 关键配置速查
+
+| 配置 | 值 | 作用 |
+|---|---|---|
+| `CONFIG_RP23XX_FLASH_MTD_OFFSET` | `0x80000` | xipfs 起点 512 KB（原 `0x100000`） |
+| `CONFIG_RP23XX_FLASH_MTD_SIZE` | `0xf80000` | xipfs 15.5 MB（原 `0xf00000`，只到 14 MB） |
+| `CONFIG_BOARD_RESET_ON_ASSERT` | `1` | assert 自动复位（防护网） |
+| `CONFIG_BOARDCTL_RESET` | y | `reboot` / `reboot bootloader` |
+| `CONFIG_WATCHDOG` | y | `/dev/watchdog0` |
+| `CONFIG_ELF` + `CONFIG_LIBC_ELF_SYSTEM_SYMTAB` | y | ELF 装载 + 自动生成 `g_mod_symtab` |
+| `CONFIG_EXECFUNCS_HAVE_SYMTAB` | y | 让 `exec()` 用内核全量表 |
+| `CONFIG_NSH_FILE_APPS` + `CONFIG_LIBC_ENVPATH` | y | nsh 执行文件型程序 + PATH 搜索 |
+| `CONFIG_SYSTEM_ZMODEM` | y | `rz` / `sz` |
+| `CONFIG_DISABLE_POSIX_TIMERS` | **n** | zmodem 需要 `timer_create` |
+
+> `memmap_default.ld:48` 的 `FLASH LENGTH = 4096k` 是 **XIP 代码窗口**，不是芯片容量；
+> 芯片是不是 16 MB 由 MTD 分区决定，`make` 打印的 "4 MB" 只是那个窗口。
+
+## 12. 下一步（按优先级）
+
+### 12.1 修 nsh 直接执行任意 ELF（不用烧录就能查）
+
+`-ENOMEM`（error 8）的三个候选点，按嫌疑排序：
+
+1. `elf_load.c:994/1012` 的 `lib_memalign(textsize + segpad)` ——
+   XIP 段的 `textalign` 可能被写成整段大小而不是对齐值。
+2. `elf_load.c:1069/1094` 的 data/got 分配。
+3. `binfmt_execmodule.c:233` 的 TCB，但 `free` 显示还有 454 KB，嫌疑最小。
+
+排查手段：把 `CONFIG_DEBUG_BINFMT=y` 打开会走 `berr()` 打印具体行号；或者先把
+`LIBC_ELF_SYSTEM_SYMTAB` 关回去、单独验证 `NSH_FILE_APPS` 本身能不能工作，
+把"符号表"和"文件入口"两个变量分开。
+
+### 12.2 传输可靠性
+
+- 装 `lrzsz`（主机端 `sz`）+ 用板上已有的 `rz`：自带 CRC 和重传，比 `dd` 强。
+- 或开 `CONFIG_SYSTEM_MD5SUM`，传完先校验再执行。
+
+### 12.3 HID class driver（RPFM 协议必走这条）
+
+规模估算和参照物：
+
+| 部分 | 参照 | 行数 |
+|---|---|---|
+| HID class driver | `cdcacm.c` 的结构 | 800~1200（新写） |
+| 复合设备挂载 | `composite.c` | 直接用 |
+| Report descriptor | `rp2350/src/usb_descriptors.c` | 照抄 |
+| 控制器 | `rp23xx_usbdev.c` | **不用改**（16 端点、bulk/int 64 B 都支持） |
+
+风险控制：`CONFIG_BOARD_RESET_ON_ASSERT=1` 已经在这版固件里，写崩了会自己复位、
+自己重新枚举，不需要按键。**这是能做 HID 的前提**，先落地了。
+
+速度预期（修正之前的错误说法）：USB 全速 12 Mbps，HID interrupt 端点
+`bInterval=1` 时 64 B/ms = 64 KB/s 上限，`bInterval=5` 时 12.8 KB/s。
+RPFM 的命令通道（每帧 64 B、15 个事件）用 `bInterval=1` 足够；
+大文件传仍然更适合走 CDC 或 MSC。
