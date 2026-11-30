@@ -9,23 +9,23 @@
 
 ## 0. 结论（先看这段）
 
-**热加载最后一环已通**：一个 ELF 模块经串口传进 flash 上的 xipfs，再由 NuttX 的 ELF loader 从 flash 原地执行，输出 `Hello, World!!`，堆占用 +3320 B。
+**ELF 模块能从 flash 原地执行——证据是 elf 示例走 `g_elf_exports` 那条路成功过（堆 +3328 B，输出模块自己的字符串）。但"nsh 里直接跑任意 ELF"还没打通：接上完整内核符号表后变成 `ENOMEM`。** 详见 §5 与 §9。
 
 已验证的完整链路：
 
 ```
-主机(Windows, pyserial) --CDC-ACM--> nsh --dd--> /mnt/xipfs/hello.elf (littlefs-on-XIP 卷)
+主机(Windows, pyserial) --CDC-ACM--> nsh --dd--> /mnt/xipfs/xxx (xipfs 卷)
                                                       |
                                         cp 到示例挂载点 /mnt/elf/vfat/hello
                                                       |
-                                              elf 示例 exec()
+                                              elf 示例 exec() + g_elf_exports
                                                       |
                                     libelf_xipacquire() → XIPFSIOC_PIN
                                                       |
                                             .text 在 flash 原地取指
 ```
 
-即：**不再需要烧录**就能把程序放到板子上并跑起来。但触发方式目前不通用，见 §5。
+**免烧录进 BOOTSEL 已经实测可用**：`reboot bootloader` → 板子自己进 RPI-RP2 → 主机 `cp x.uf2 /h/` → 复位进新固件。全程没碰按键。
 
 ---
 
@@ -108,9 +108,15 @@ dd if=/dev/console of=/mnt/xipfs/hello.elf bs=2072 count=1
 | 2072 B 模块 | 文件大小 2072，与主机一字不差 |
 | 32768 B 随机数据 | 文件大小 32768 |
 | 23200 B 可打印数据 | 文件大小 23200，`dd` 报 "23200 bytes copied" |
-| 115200 8N1 理论线速 | 11.52 KB/s |
 
-> 本记录里那些 "37.8 KB/s"、"0.61 s" 的计时**不可信**——提示符探测提前返回导致计时偏短，超过 11.52 KB/s 的读数物理上不成立。按理论线速算，10 KB 约 0.9 s，100 KB 约 8.7 s。
+> **更正（重要）**：我最初把 115200 当成真实波特率，推出 11.52 KB/s 上限，这是**错的**。
+> CDC-ACM 不是 UART，`115200 8N1` 只是 CDC 的 line coding 参数，NuttX 的 `cdcacm.c`
+> 收到就丢进环形缓冲，**不按波特率限速**。实际瓶颈是 USB 全速 bulk 传输。
+>
+> 板端 `dd` 自报 23200 B / 1.05 s（含我发数据前故意等的 0.9 s），扣掉后**约 0.15 s，
+> 即 ~150 KB/s**。主机侧 Python 逐块 `write()` 才是真正的瓶颈。所以：
+> **这条链路的量级是百 KB/s，不是十几 KB/s。**
+
 
 ### 3.3 不成立的方法（都试过）
 
@@ -226,3 +232,110 @@ elf            # 看 "Hello, World!!"
 | `nuttx-build/nsh.py` | 串口 nsh 客户端：发命令 / 传文件 |
 | `nuttx-build/upload.py` | 早期单文件上传脚本（保留） |
 | `nuttx-build/hello.hex` | 同一模块的 Intel HEX（hex2bin 路径用，板上未启用） |
+
+---
+
+## 9. 第二轮：防护网 + 免按键烧录 + 16 MB 修正（2026-11-30 晚）
+
+### 9.1 新增配置（都是编译期开关）
+
+| 配置 | 值 | 为什么 |
+|---|---|---|
+| `CONFIG_BOARD_RESET_ON_ASSERT` | **1** | **防护网**：任何 assert/panic 直接 `board_reset()`，不会停在死循环等按键 |
+| `CONFIG_WATCHDOG` | y | 板载看门狗，`/dev/watchdog0` 已出现 |
+| `CONFIG_NSH_FILE_APPS` | y | 允许 nsh 执行文件型程序（`LIBC_EXECFUNCS` 的依赖） |
+| `CONFIG_LIBC_ENVPATH` | y | `PATH` 搜索 + `posix_spawnp` |
+| `CONFIG_SYSTEM_ZMODEM` | y | 提供 `rz` / `sz`（协议级块传输 + CRC + 重传） |
+| `CONFIG_DISABLE_POSIX_TIMERS` | **n** | zmodem 的 `zm_watchdog.c` 要 `timer_create/settime`，不开就链接失败 |
+| `CONFIG_EXECFUNCS_HAVE_SYMTAB` | y | 让 `exec()` 走内核全量符号表而不是调用者传的那张 |
+| `CONFIG_EXECFUNCS_SYMTAB_ARRAY` / `_NSYMBOLS_VAR` | `"g_mod_symtab"` / `"g_mod_nsymbols"` | 指到自动生成的表 |
+
+`EXECFUNCS_HAVE_SYMTAB` 的意义在 `libs/libc/unistd/Kconfig:57`：不选它，`exec()` 只能靠调用者传进来的
+`exports`（也就是 `elf` 示例那张 31 项的 `g_elf_exports`）；选了它，`exec_getsymtab()` 直接返回
+`g_mod_symtab`（`binfmt/binfmt_execsymtab.c:117`）。
+
+### 9.2 16 MB flash 只报 14 M 的原因（已修）
+
+`raspberrypi-pico-2/scripts/memmap_default.ld:48` 写的是 `FLASH LENGTH = 4096k`——**那是代码 XIP 窗口，
+不是芯片容量**，所以 `make` 总结里一直打印 "4 MB"。真正限制容量的是 MTD 分区：
+
+```
+CONFIG_RP23XX_FLASH_MTD_OFFSET=0x100000   # 1 MB 起
+CONFIG_RP23XX_FLASH_MTD_SIZE=0xf00000     # 15 MB
+```
+
+1 MB + 15 MB = 16 MB，看起来刚好，但固件本身只有 270~325 KB，1 MB 是纯浪费。
+改成 **OFFSET=0x80000 / SIZE=0xf80000** 之后，`df -h` 报 **15M**（15.5 MB 可用）。
+固件只要不超过 512 KB 就安全。
+
+**注意**：改 offset 等于换了分区起点，旧卷内容作废（本次 `df` 从 20K 归零，重新开始）。
+
+### 9.3 免按键烧录（实测两次成功）
+
+```
+nsh> reboot bootloader        # nsh_syscmds.c:147 的 flag → boardctl(BOARDIOC_RESET, 3)
+                              # → rp23xx_reset.c:68 → bootrom BOOTSEL 复位
+```
+
+板子自己掉线、以 `RPI-RP2`/`RP2350` 大容量盘重枚举（盘符 **H**），然后：
+
+```bash
+cp nuttx-build/nuttx-usbnsh-hid.uf2 /h/nuttx.uf2
+```
+
+约 6~8 秒后自动复位进新固件。**全程没碰板子上的任何按键**，也不用拔插。
+
+### 9.4 当前固件
+
+| 项 | 值 |
+|---|---|
+| uf2 | `nuttx-build/nuttx-usbnsh-hid.uf2` |
+| 大小 | 651,264 B |
+| md5 | `37755b66e5f1dd771ec1c67d4b1f2398` |
+| FLASH 占用 | 270,148 B（6.44%） |
+| RAM 占用 | 62,992 B（12.01%） |
+| xipfs | 15.5 MB（`df` 报 15M） |
+| 设备 | `/dev/{console,null,rpflash,ttyACM0,watchdog0,zero}` |
+| 新增命令 | `rz`、`sz` |
+
+### 9.5 还没打通：nsh 直接跑任意 ELF
+
+现在的真实状态，如实记录：
+
+| 尝试 | 结果 |
+|---|---|
+| `elf` 示例 + `g_elf_exports`（上一版固件） | ✅ 加载成功，堆 +3328 B，跑出模块自己的输出 |
+| 同一固件，`/mnt/elf/vfat/hello` 直接敲 | ✅ 也能跑（那次是 nsh 走 `nsh_fileapp`） |
+| 接上 `EXECFUNCS_HAVE_SYMTAB` 后，`elf` 示例 `exec(hello)` | ❌ `Unknown error 8`（ENOMEM） |
+| 接上之后，`/mnt/xipfs/hello.elf` 直接敲 | ❌ `command not found` |
+
+`error 8` 是 `-ENOMEM`，来源在 ELF 装载路径（`elf_load.c:994/1012/1069` 的 `lib_memalign` 或
+`binfmt_execmodule.c:233` 的 TCB 分配）。查过 `free`：Umem 还有 454 KB，**不是真的没内存**，
+更可能是 `memalign` 对 XIP 段的对齐请求过大，或 `exec` 到 `nsh_fileapp` 这条路上
+`binary_s` 的字段没被填（`binp->entrypt`/`stacksize` 校验）。
+
+还有一条硬证据：**直接敲路径时，`elf` 示例之外没有任何一次成功**，而示例内部成功过——所以
+问题在"通用入口"这一层，不在 loader 本身。
+
+### 9.6 传输：`dd` vs `rz`
+
+`rz` 已注册但主机端还没有 `sz`（`lrzsz` 没装）。眼下仍用 `dd`：
+
+```
+dd if=/dev/console of=/mnt/xipfs/foo bs=<文件长度> count=1
+（等 0.6~1.0 s，再把原始字节整块灌进去）
+```
+
+**注意**：`dd` 没有校验，实测有失败案例（36 字节 ASCII 传完 `cat` 读出 35 字节）。
+要可靠必须装 `lrzsz` 走 `rz`，或有 `md5sum` 可校验（当前固件没开）。
+
+### 9.7 为什么现在还不能上 HID
+
+`drivers/usbdev/` 里**没有 HID device 类**（只有 `usbhost/` 下的键盘鼠标 host 驱动）。
+我们早就有的那套 HID 是 `rp2350/` 目录下 TinyUSB 自己写的（`usb_descriptors.c`，VID 2E7A PID 1090，
+`CFG_TUD_HID_EP_BUFSIZE 64`，`bInterval 5`），跟 NuttX 无关。
+
+要在 NuttX 里跑 RPFM，必须自己写一个 class driver：参照 `cdcacm.c`（3722 行）的结构，
+但 HID 只有 1 IN + 1 OUT + `GET_DESCRIPTOR(Report)`，估 800~1200 行，再挂到
+`composite.c`（1209 行）上和 CDC 共存。**这是必须一次烧录才能验证的改动**，
+而本次两把烧录已经用在防护网和分区修正上了。
