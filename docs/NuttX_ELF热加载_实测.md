@@ -2,9 +2,13 @@
 
 日期：2026-11-30
 板子：RP2350A（Pico 2，Boya 16 MB QSPI flash）
-当前固件：**`nuttx-build/nuttx-usbnsh-hid.uf2`**（540,672 B，md5 `37755b66e5f1dd771ec1c67d4b1f2398`）
+当前固件：**`nuttx-build/nuttx-usbnsh-hidproto.uf2`**（547,328 B，md5 `d11101f8f49f452a4ef10bb76e7beab1`）
 上一版固件：`nuttx-build/nuttx-usbnsh-elf.uf2`（619,008 B，md5 `d923c43c…`，无防护网、无 rz、xipfs 只有 13.5 MB）
-串口：**COM6**，VID:PID `0525:A4A7`（NuttX CDC-ACM，不是原来的 `2E8A:1090`）
+串口：**COM7**，VID:PID `2E8A:1090`（复合设备：CDC = `MI_00`，HID = `MI_02`）
+
+> 本文写的是 v1.0（纯 CDC）那一轮。**v1.1 起是复合设备**，HID 已经跑通 RPFM，
+> 见 [`NuttX_USBHID_RPFM_实测.md`](NuttX_USBHID_RPFM_实测.md)。下面凡是提到
+> `0525:A4A7` / COM6 的地方，都是 v1.0 当时的状态。
 
 > 想看"怎么用"，直接跳到 **§10 使用说明**；想看"哪些通了哪些没通"，看 **§0** 和 **§9.5**。
 
@@ -229,8 +233,10 @@ elf            # 看 "Hello, World!!"
 
 | 文件 | 说明 |
 |---|---|
-| `nuttx-build/nuttx-usbnsh-hid.uf2` | **当前固件**（540,672 B）——防护网、watchdog、rz/sz、15.5 MB xipfs |
-| `nuttx-build/nuttx-usbnsh-hid.config` | 当前完整 `.config`，可直接覆盖 `nuttx/.config` 重编 |
+| `nuttx-build/nuttx-usbnsh-hidproto.uf2` | **当前固件**（547,328 B）——复合 HID+CDC、防护网、watchdog、15.5 MB xipfs |
+| `nuttx-build/nuttx-usbnsh-hidproto.config` | 当前完整 `.config`，可直接覆盖 `nuttx/.config` 重编 |
+| `nuttx-build/nuttx-usbnsh-hid.uf2` | v1.0 纯 CDC 固件（540,672 B），留作对照 |
+| `nuttx-build/nuttx-recovery-cdc-only.uf2` | **救砖用**：纯 CDC、无复合设备 |
 | `nuttx-build/nuttx-usbnsh-elf.uf2` | 上一版固件（619,008 B），无防护网、xipfs 13.5 MB，留作对照 |
 | `nuttx-build/nuttx-usbnsh-xipfs.config` | 最早那版（无 ELF）配置 |
 | `nuttx-build/nsh.py` | 串口 nsh 客户端：`Nsh().cmd()` 发命令、`Nsh().upload()` 传文件 |
@@ -294,11 +300,11 @@ cp nuttx-build/nuttx-usbnsh-hid.uf2 /h/nuttx.uf2
 
 | 项 | 值 |
 |---|---|
-| uf2 | `nuttx-build/nuttx-usbnsh-hid.uf2` |
-| 大小 | 540,672 B |
-| md5 | `37755b66e5f1dd771ec1c67d4b1f2398` |
-| FLASH 占用 | 270,148 B（6.44%） |
-| RAM 占用 | 62,992 B（12.01%） |
+| uf2 | `nuttx-build/nuttx-usbnsh-hidproto.uf2` |
+| 大小 | 547,328 B |
+| md5 | `d11101f8f49f452a4ef10bb76e7beab1` |
+| FLASH 占用 | 273,652 B（6.52%） |
+| RAM 占用 | 63,024 B（12.02%） |
 | xipfs | 15.5 MB（`df` 报 15M） |
 | 设备 | `/dev/{console,null,rpflash,ttyACM0,watchdog0,zero}` |
 | 新增命令 | `rz`、`sz` |
