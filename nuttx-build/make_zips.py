@@ -1,31 +1,35 @@
-"""打包 nuttx-v1.1 的 bin 与 src 两个 zip。
+"""打包 nuttx-v1.2 的 bin 与 src 两个 zip。
 
 沿用 rp2350/scripts/make_release.py 的做法：本仓库没有 zip.exe，
 用 Python 的 zipfile 直接写。
 
-nuttx-v1.1 相对 v1.0 的全部内容：
-  - USB HID 设备类（RPFM 协议），和 CDC 同时枚举
-  - CDC Union functional descriptor 在复合下补上
-  - rp23xx_usbguard.c：20 s 没枚举自动回 BOOTSEL + CMD_BOOTSEL
+nuttx-v1.2 相对 v1.1 的全部内容：
+  - HID 延迟应答（hiddev_deferredreply），文件传输真正通了
+  - 4 KB / 64 KB / 1 MB / 3 MB 往返 md5 全对，写 68-81 KB/s、读 82-95 KB/s
+  - usbguard 加 /dev/watchdog0（10 s），卡死能自愈
+  - rpfm_link.c 的 2 秒轮询删掉，退回 v1.9 的一次往返
 """
 import os
 import zipfile
 
 ROOT = r"E:\working\zcode-projects\spfm_sid6581"
-TAG = "nuttx-v1.1"
+TAG = "nuttx-v1.2"
 
 OUT_BIN = os.path.join(ROOT, f"spfm_sid6581-{TAG}-bin.zip")
 OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
 
 # 固件产物 + 上位机工具
 BIN_FILES = [
-    ("nuttx-build/nuttx-usbnsh-hidproto.uf2",  "firmware/nuttx-usbnsh-hidproto.uf2"),
-    ("nuttx-build/nuttx-usbnsh-hidproto.config", "firmware/nuttx-usbnsh-hidproto.config"),
+    ("nuttx-build/nuttx-usbnsh-fs.uf2",        "firmware/nuttx-usbnsh-fs.uf2"),
+    ("nuttx-build/nuttx-usbnsh-fs.config",     "firmware/nuttx-usbnsh-fs.config"),
+    # 救砖用的 CDC-only 固件：复合描述符再出问题时烧它
     ("nuttx-build/nuttx-recovery-cdc-only.uf2", "firmware/nuttx-recovery-cdc-only.uf2"),
-    ("nuttx-build/nuttx-usbnsh-elf.uf2",       "firmware/nuttx-usbnsh-elf.uf2"),
+    # 上一个版本，留作对照
+    ("nuttx-build/nuttx-usbnsh-hidproto.uf2",  "firmware/nuttx-usbnsh-hidproto.uf2"),
     ("build/hidbench.exe",                     "host/hidbench.exe"),
     ("build/qprobe.exe",                       "host/qprobe.exe"),
-    ("rp2350/tools/rpfm_bootsel.exe",          "host/rpfm_bootsel.exe"),
+    ("build/rpfm_fs.exe",                      "host/rpfm_fs.exe"),
+    ("build/rpfm_bootsel.exe",                 "host/rpfm_bootsel.exe"),
 ]
 
 # 源码：只要 NuttX 移植层与协议实现，不含 NuttX 本体（在 WSL 里）也不含 refs
@@ -38,6 +42,10 @@ SRC_FILES = [
     "nuttx-build/nsh.py",
     "nuttx-build/make_release_gh.py",
     "nuttx-build/make_zips.py",
+    "rp2350/tools/rpfm_link.c",
+    "rp2350/tools/rpfm_link.h",
+    "rp2350/tools/rpfm_fs.c",
+    "rp2350/tools/rpfm_bootsel.c",
 ]
 
 SKIP_EXT = {".o", ".obj", ".a", ".elf", ".uf2", ".bin", ".hex",

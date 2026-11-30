@@ -1,4 +1,4 @@
-"""建 nuttx-v1.1 的 GitHub release 并上传 bin/src 两个 zip。
+"""建 nuttx-v1.2 的 GitHub release 并上传 bin/src 两个 zip。
 
 没有 gh CLI，token 从 git credential 取（沿用 rp2350/scripts/make_release_gh.py 的做法）。
 坑：body 里的 Windows 反斜杠要写 \\，或者用 chr(92) 拼。
@@ -9,133 +9,126 @@ import subprocess
 import urllib.request
 
 REPO = "denjhang/spfm_sid6581"
-TAG = "nuttx-v1.1"
-NAME = "NuttX on RP2350 v1.1：USB HID 跑通 RPFM（6444 帧/s）+ 烧不坏"
+TAG = "nuttx-v1.2"
+NAME = "NuttX on RP2350 v1.2：文件传输真正通了（3 MB 往返 md5 全对）+ 卡死自愈"
 
-BODY = r"""RPFM 协议已经跑在 NuttX 的 USB HID 上了，和 CDC 串口同时枚举、同时可用。
-这一版最大的变化是：**USB 再也不会把板子搞成必须人手按键**。
+BODY = r"""上一版 HID 通了、但**传文件必死**——`put` 一发板子就整块停摆，HID 和 CDC
+同时不答应，只能拔线。这一版把它修好了，并且把"卡死"这件事本身也解决了。
 
 ## 一句话结论
 
-| 检查项 | 结果 |
+| 测试 | 结果 |
 |---|---|
-| Windows 枚举 | `USB\VID_2E8A&PID_1090`（Composite）+ `MI_00` CDC → COM7 + `MI_02` HID |
-| HID 设备名 | 「符合 HID 标准的供应商定义设备」（不是键鼠，Windows 不去抢） |
-| `hidbench.exe 2` | **6444 帧/s，fails=0** → 96,667 事件/s |
-| 每帧读回执 | 2989 帧/s → 44,836 事件/s |
-| `qprobe.exe` | 空闲 0 → 塞 2000 读到 2000 → 塞到溢出 → 8191（= 容量）→ reset 归零 |
-| NSH 控制台 | `uname -a` 正常，COM7 |
-| 免按键烧录 | `CMD_BOOTSEL` 一发就进 BOOTSEL 盘 |
+| `hidbench 0.3` | 5,619–6,245 帧/s，fails=0 |
+| `rpfm_fs ls /` | 12 个文件全对，连跑 3 次 |
+| 4 KB 上传 / 下载 | 75 ms / 41 ms，md5 **一致** |
+| 64 KB 往返 | 817 ms（78 KB/s）/ 779 ms，md5 **一致** |
+| 1 MB 往返 | 12.6 s（81 KB/s）/ 11.0 s（93 KB/s），md5 **一致** |
+| 3 MB 往返 | 45.1 s（68 KB/s）/ 32.3 s（95 KB/s），md5 **一致** |
+| 3 MB 之后 `free` | 19912 / 446408，和传之前完全相同 ⇒ **无泄漏** |
+| CDC 控制台 | 正常；`/dev` 里出现 `watchdog0` |
 
-对照裸机 v1.9 的 6230 帧/s，NuttX 这边还快 3%，而且 fails 是 0。
+固件 `nuttx-usbnsh-fs.uf2`，551,424 B，md5 `68b52c1ba568bf04766ecf23abbc5007`，
+FLASH 275,556 B / RAM 65,136 B。
 
-## v1.0 为什么炸，这一版怎么修的
+## 死因：主机的轮询撞上固件关中断擦 flash
 
-上一版三个地方同时错了，症状叠在一起，看起来像"复合设备写不出来"。
+xipfs 写不经过任何缓存，每个 56 字节的 `CMD_FS_WRITE` 都独立走一遍擦/写链。
+`arch/arm/src/rp23xx/rp23xx_flash_mtd.c:663` 的 `rp23xx_flash_run()` 用
+`enter_critical_section()` 包住整个擦写，而板子 `CONFIG_SMP` 没开 ⇒ **那段时间全中断关闭**。
 
-**1. HID 多了一个 interrupt OUT 端点。** 仓库自己的 v1.9 用的是 TinyUSB 的
-`TUD_HID_DESCRIPTOR` —— 9+9+7 = 25 字节，**只有 IN 端点**。下行一直走 EP0 的
-`SET_REPORT`（`rp2350/src/main.c:399` 的 `tud_hid_set_report_cb`）。主机
-`WriteFile()` 写一个没有 OUT 管道的 collection 时，Windows 自己把它转成
-SET_REPORT —— 实测 6230 帧/s，控制管道从来不是瓶颈。加了 OUT 端点，
-Windows 直接拒绝整块枚举（`VID_0000&PID_0002`，`CM_PROB_FAILED_POST_START`）。
+上一版的主机侧有一个 2 秒轮询循环，每秒上万次 EP0 控制传输打进来。中断关着，
+没人收，rp23xx 的 EP0 状态机就此永久坏掉——所以 HID 的 OUT 写入和 CDC 口打开
+**同时**死掉，症状是整个设备"还能枚举、但一句话不答"。
 
-**2. CDC 少了 Union functional descriptor。** NuttX 的 `cdcacm_desc.c:652` 把它藏在
-`OPTIONAL_UNION_FUNCTIONAL_DESCRIPTOR` 后面，而**全树没有一处定义这个宏**；
-TinyUSB 是无条件发的。缺了它 CDC 就是 `FAILED_START`。现在开
-`CONFIG_COMPOSITE_IAD` 时一并补上。
+两个对照事实把这个解释钉死了：
 
-**3. 描述符长度从来没算错。** 9（配置）+ 66（CDC）+ 25（HID）= 100，和 v1.9 一模一样。
-上一版文档里猜的 `iif` 字符串索引 / IAD `nifs` / 端点号越界三条全错。
+- `ls` 是纯读、零 flash 操作，所以**永远正常**；`put` 每个字都擦一次 flash，所以**永远死**。
+- 从 NSH 直接 `echo hello > /mnt/xipfs/zzz` 完全正常、不死机。
+  ⇒ xipfs、flash、VFS 全都没问题，唯一的问题就是主机在高频轮询。
 
-还有一个概念错误：**设备类是 EF/02/01 不等于每个功能都要 IAD**。IAD 只给
-"一个功能占多个接口"（CDC 那种）用，HID 只占一个接口，v1.9 也没给它。
+## 修法：延迟应答（抄 NuttX 自己的 usbmsc）
 
-## 烧不坏：两条免按键退路
+NuttX 树内本来就有这个机制——`drivers/usbdev/usbmsc.c` 的
+`usbmsc_deferredresponse()`：`SET_CONFIGURATION` / `SET_INTERFACE` /
+Bulk-Only Mass Storage Reset 都是"先不提交 EP0，等工作线程做完再提交"。
+同一个形状搬过来：
 
-v1.0 最大的代价不是炸，是**炸了之后只能人手按按键**。现在两条路都堵死了。
+- `hiddev_ops_s::rxreport()` 改成返回 `int`，返回 1 = **把这次控制传输挂住**
+- `hiddev_setup()` 见 1 就 `return 0`，**不调 `EP_SUBMIT`**：EP0 IN 不装填，
+  控制器一直 NAK 主机的 status stage，`WriteFile()` 不返回
+  ⇒ **主机物理上发不出第二条命令**
+- 新增 `hiddev_deferredreply()`，临界区里清标志并提交零长度状态阶段
+- `rp23xx_fscmd.c` 的 `fs_execute()` 在发布回执之后调它
+- `rpfm_link.c` 的 `rpfm_fs_send()` 退回 v1.9 写法，2 秒轮询整段删掉
 
-**开机 20 秒没枚举就自己复位。** 新加的 `rp23xx_usbguard.c` 起一个低优先级
-kthread（prio 90、栈 2 KB、500 ms 一睡），等 HID 类的 `configured(true)` 回调 ——
-它只在主机读完配置描述符、发过 `SET_CONFIGURATION` 之后才被调，也就是"枚举真的
-成功了"。超时就 `board_reset(3)`，走 ROM 的
-`REBOOT2_FLAG_REBOOT_TYPE_BOOTSEL`。
+于是时序回到裸机 v1.9 的形状：**一条命令一次往返、主机侧零轮询**，
+而 flash 擦写仍然在工作线程里、不在中断里。
 
-**一帧 HID 就能进 BOOTSEL。** `CMD_BOOTSEL` 置标志，同一个线程 500 ms 后复位 ——
-**不能在中断里直接复位**，那样 USB 会在回执发出前断掉，主机看到死管道。
+## 另外：硬件看门狗，卡死能自愈
 
-```
-$ ./rpfm_bootsel.exe
-BOOTSEL command sent.
-（约 1 s 后 H: 出现，卷标 RP2350）
-cp nuttx-usbnsh-hidproto.uf2 /h/nuttx.uf2
-```
+卡死的症状是"还能枚举、但一句话不答"，从线上看不出来。现在 `rp23xx_usbguard.c`
+打开 `/dev/watchdog0`（超时 10 s、每 1 s 喂一次）。这个线程一旦不跑——驱动死锁、
+中断卡死、工作线程死循环——芯片自己复位。
 
-本版两次烧录全部走这条路，一次按键都没按。
+10 s 的取值依据：合法的最长中断关闭时间是单块 4 KB 扇区擦除的几十毫秒，
+离 10 s 有两个数量级。
 
-## 上行是"拉"不是"推"
+## 这套东西有多少是独创的
 
-HID 只声明了 Input 报表，但设备**从不主动往 IN 端点推**。上行全部由主机
-`GET_REPORT(Input)` 拉 —— 就是 `rpfm_link.c` 里 `HidD_GetInputReport()` 一直在做的事。
-好处是主机永远不用猜"现在有没有传输挂着"。
+说实话分两半。
 
-回执 64 字节，前 16 字节和裸机完全一致：
+**上游没有的那一半是真的从零写的。** apache/nuttx 的 `drivers/usbdev/` 里今天仍然
+没有 HID device 类——列目录只有 `adb.c` `cdcacm.c` `cdcecm.c` `composite.c` `dfu.c`
+`mtp.c` `pl2303.c` `rndis.c` `usbmsc.c` 这些，`hiddev.c` 和 `include/nuttx/usb/hiddev.h`
+在上游都是 404。2017 年 nuttx 邮件列表里就有人确认过"没有 USB HID device 实现"。
+所以 `hiddev.c`（约 700 行）、`hiddev_desc.c`、`hiddev.h`、以及板级的
+`rp23xx_hidrpfm.c` / `rp23xx_fscmd.c` / `rp23xx_usbguard.c` 都是这个项目自己写的。
 
-```
-[0]     ACK seq
-[1]     status
-[2..3]  buf_level（LE16）
-[4..7]  tick（LE32）
-[8..11] 已接受的寄存器写入数（诊断）
-[12..15] 丢弃事件数（诊断）
-```
+**但机制不是发明出来的。** 延迟应答是从 `usbmsc_deferredresponse()` 原样搬的，
+复合描述符的补丁是把 TinyUSB 无条件发的 CDC Union 描述符补上，
+HID 描述符的形状（9+9+7=25 字节、只有 IN 端点、下行全走 `SET_REPORT`）
+是照仓库里裸机 v1.9 的 `TUD_HID_DESCRIPTOR` 抄的。
 
-`qprobe.exe` 读的就是 `buf_level`：实测读到 2000、饱和在 8191、reset 后归零 ——
-主机的反压链路（`wait_for_queue_room()`）在 NuttX 上是**真的起作用**，不是空转。
-
-## 端点分配
-
-| 端点 | 用途 |
-|---|---|
-| EP0 | 控制（CDC 的 line coding + **HID 的全部下行 SET_REPORT**） |
-| EP3 IN | CDC 中断通知 |
-| EP4 IN / EP5 OUT | CDC 批量 |
-| EP9 IN | HID 中断（**配好了但从不 arm**，上行走 EP0） |
-
-EP10 是 v1.0 给 interrupt OUT 留的，**现在空着**。别再加回去。
-
-## 还没做的：寄存器写还没到 SID 总线
-
-| 环节 | 状态 |
-|---|---|
-| HID 传输 + RPFM 帧解析 + CRC + seq 回显 | ✅ |
-| 事件环 + 水位反压 + reset | ✅ |
-| `CMD_SID_WRITE` / `CMD_SID_EVENTS` 解析进环 | ✅（`g_writes` / `g_dropped` 可读） |
-| Core 1 定时消费事件 → PIO → 11 根总线 | ❌（NuttX 没有 PIO 驱动） |
-
-所以现在跑 `spfmplayer`，帧能进来、能计数、能看水位，但**SID 芯片不会响**。
-下一步是把 `rp2350/src/` 的 `sid_hw.c` + `bus_sink.c` + `phi2.pio` 搬成 NuttX 的
-PIO 驱动。
-
-## v1.0 的四件核心能力仍在
-
-- **flash 全部 15.5 MB 都能用**（`CONFIG_RP23XX_FLASH_MTD_OFFSET=0x80000`）
-- **ELF 模块从 xipfs 原地取指**（`libelf_xipacquire()` → `XIPFSIOC_PIN`）
-- **防护网**：`CONFIG_BOARD_RESET_ON_ASSERT=1` + `/dev/watchdog0`
-- **免按键烧录**：`nsh> reboot bootloader`
+**真正的判断**——也就是那四个小时该花在哪——是"上游没有 HID 类，所以只能自己写；
+但一旦自己写，时序语义必须照抄它自己树内现成的延迟应答，而不是自己发明一套轮询"。
+前一句是事实，后一句是这次踩出来的。
 
 ## 包里有什么
 
-- `firmware/nuttx-usbnsh-hidproto.uf2` —— **要烧的就是它**，547,328 B，
-  md5 `d11101f8f49f452a4ef10bb76e7beab1`
-- `firmware/nuttx-usbnsh-hidproto.config` —— 完整 `.config`，覆盖后可直接重编
+- `firmware/nuttx-usbnsh-fs.uf2` —— **要烧的就是它**，551,424 B，
+  md5 `68b52c1ba568bf04766ecf23abbc5007`
+- `firmware/nuttx-usbnsh-fs.config` —— 完整 `.config`，覆盖后可直接重编
 - `firmware/nuttx-recovery-cdc-only.uf2` —— **救砖用**。万一新固件枚举失败又
-  自动回不去，烧这个：只有 CDC，没有复合设备，540,672 B
-- `firmware/nuttx-usbnsh-elf.uf2` —— v1.0 的固件，留作对照
+  自动回不去，烧这个：只有 CDC，没有复合设备
+- `firmware/nuttx-usbnsh-hidproto.uf2` —— 上一版，留作对照
 - `host/hidbench.exe` —— 帧率上限
 - `host/qprobe.exe` —— 水位与反压链路
+- `host/rpfm_fs.exe` —— 文件传输客户端（`ls` / `put` / `get` / `rm` / `stat` / `run`）
 - `host/rpfm_bootsel.exe` —— 免按键进 BOOTSEL
 - `docs/` —— 两份实测记录
+
+## 用法
+
+```
+# 免按键进 BOOTSEL，然后拷 uf2
+.\host\rpfm_bootsel.exe
+copy firmware\nuttx-usbnsh-fs.uf2 H:\nuttx.uf2
+
+# 传文件（路径区分大小写，以 / 开头；板子上的根就是 xipfs 根）
+.\host\rpfm_fs.exe ls /
+.\host\rpfm_fs.exe put mysong.sid /MYSONG.SID
+.\host\rpfm_fs.exe get /MYSONG.SID back.sid
+```
+
+写侧 68–81 KB/s、读侧 82–95 KB/s。写侧的上下浮动来自 xipfs 懒擦除的块边界，
+不是链路瓶颈（`hidbench` 的 5000+ 帧/s 换成 56 字节数据也有 280 KB/s）。
+
+## 已知问题
+
+`mkdir` 在 xipfs 上会真的建出目录项，但 `rm` 报 `LFS_ERR_ISDIR`、要 `rmdir` 才能删。
+这是 xipfs 自己有目录、而 `rp23xx_fscmd.c` 的注释写着 "xipfs has no directories"
+的错，跟传输无关。
 
 ## 构建
 
@@ -189,8 +182,8 @@ def main():
 
     upload_base = rel["upload_url"].split("{")[0]
     for path in [
-        "spfm_sid6581-nuttx-v1.1-bin.zip",
-        "spfm_sid6581-nuttx-v1.1-src.zip",
+        "spfm_sid6581-nuttx-v1.2-bin.zip",
+        "spfm_sid6581-nuttx-v1.2-src.zip",
     ]:
         size = os.path.getsize(path)
         h2 = dict(hdr)
