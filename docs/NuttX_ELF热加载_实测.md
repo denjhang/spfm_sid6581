@@ -2,7 +2,7 @@
 
 日期：2026-11-30
 板子：RP2350A（Pico 2，Boya 16 MB QSPI flash）
-当前固件：**`nuttx-build/nuttx-usbnsh-hid.uf2`**（651,264 B，md5 `37755b66e5f1dd771ec1c67d4b1f2398`）
+当前固件：**`nuttx-build/nuttx-usbnsh-hid.uf2`**（540,672 B，md5 `37755b66e5f1dd771ec1c67d4b1f2398`）
 上一版固件：`nuttx-build/nuttx-usbnsh-elf.uf2`（619,008 B，md5 `d923c43c…`，无防护网、无 rz、xipfs 只有 13.5 MB）
 串口：**COM6**，VID:PID `0525:A4A7`（NuttX CDC-ACM，不是原来的 `2E8A:1090`）
 
@@ -229,7 +229,7 @@ elf            # 看 "Hello, World!!"
 
 | 文件 | 说明 |
 |---|---|
-| `nuttx-build/nuttx-usbnsh-hid.uf2` | **当前固件**（651,264 B）——防护网、watchdog、rz/sz、15.5 MB xipfs |
+| `nuttx-build/nuttx-usbnsh-hid.uf2` | **当前固件**（540,672 B）——防护网、watchdog、rz/sz、15.5 MB xipfs |
 | `nuttx-build/nuttx-usbnsh-hid.config` | 当前完整 `.config`，可直接覆盖 `nuttx/.config` 重编 |
 | `nuttx-build/nuttx-usbnsh-elf.uf2` | 上一版固件（619,008 B），无防护网、xipfs 13.5 MB，留作对照 |
 | `nuttx-build/nuttx-usbnsh-xipfs.config` | 最早那版（无 ELF）配置 |
@@ -295,7 +295,7 @@ cp nuttx-build/nuttx-usbnsh-hid.uf2 /h/nuttx.uf2
 | 项 | 值 |
 |---|---|
 | uf2 | `nuttx-build/nuttx-usbnsh-hid.uf2` |
-| 大小 | 651,264 B |
+| 大小 | 540,672 B |
 | md5 | `37755b66e5f1dd771ec1c67d4b1f2398` |
 | FLASH 占用 | 270,148 B（6.44%） |
 | RAM 占用 | 62,992 B（12.01%） |
