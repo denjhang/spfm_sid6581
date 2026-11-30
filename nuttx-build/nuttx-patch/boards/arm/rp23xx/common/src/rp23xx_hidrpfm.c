@@ -97,6 +97,18 @@ struct rpfm_event_s
 extern void rp23xx_usbguard_enumerated(void);
 extern void rp23xx_usbguard_request_bootsel(void);
 
+/* Provided by rp23xx_fscmd.c.  File transfer is queued here and executed on
+ * that module's worker thread; see the comment on rp23xx_fscmd.c for why it
+ * cannot run in this interrupt.
+ */
+
+extern bool     rp23xx_fscmd_is_fs(uint8_t cmd);
+extern int      rp23xx_fscmd_submit(uint8_t cmd, uint8_t seq,
+                                    FAR const uint8_t *payload, uint8_t len);
+extern uint32_t rp23xx_fscmd_fill_reply(FAR uint8_t *buffer, size_t maxlen,
+                                        FAR uint8_t *seq);
+extern void     rp23xx_fscmd_reset(void);
+
 /****************************************************************************
  * Private Data
  ****************************************************************************/
@@ -179,7 +191,7 @@ static void rpfm_push(uint8_t addr, uint8_t data, uint32_t due)
  *
  ****************************************************************************/
 
-static void rpfm_rxreport(FAR const uint8_t *buf, size_t len)
+static int rpfm_rxreport(FAR const uint8_t *buf, size_t len)
 {
   uint8_t cmd;
   uint8_t seq;
@@ -188,7 +200,7 @@ static void rpfm_rxreport(FAR const uint8_t *buf, size_t len)
 
   if (len < 4)
     {
-      return;
+      return 0;
     }
 
   cmd  = buf[0];
@@ -198,7 +210,7 @@ static void rpfm_rxreport(FAR const uint8_t *buf, size_t len)
   if (plen > 60 || len < (size_t)(3 + plen + 1))
     {
       g_status |= STATUS_ERROR;
-      return;
+      return 0;
     }
 
   /* CRC covers CMD..payload, i.e. the first 63 bytes.  A short read means the
@@ -207,13 +219,13 @@ static void rpfm_rxreport(FAR const uint8_t *buf, size_t len)
 
   if (len < RPFM_FRAME_SIZE)
     {
-      return;
+      return 0;
     }
 
   if (rpfm_crc8(buf, 63) != buf[63])
     {
       g_status |= STATUS_ERROR;
-      return;
+      return 0;
     }
 
   g_last_seq = seq;
@@ -291,9 +303,25 @@ static void rpfm_rxreport(FAR const uint8_t *buf, size_t len)
         break;
 
       default:
+        /* File transfer runs on a worker thread: the VFS takes sleeping
+         * locks and an xipfs write erases a flash block, neither of which may
+         * happen in this interrupt.  Ask the class driver to hold this
+         * control transfer open; the worker closes it with
+         * hiddev_deferredreply() when the command has actually finished, so
+         * the host's WriteFile() does not return in the meantime.  The host
+         * therefore sends exactly one command at a time and never polls.
+         */
+
+        if (rp23xx_fscmd_is_fs(cmd))
+          {
+            return rp23xx_fscmd_submit(cmd, seq, buf + 3, plen) == 0 ? 1 : 0;
+          }
+
         g_status |= STATUS_ERROR;
         break;
     }
+
+  return 0;
 }
 
 /****************************************************************************
@@ -335,19 +363,44 @@ static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
   buf[6] = (uint8_t)((g_tick >> 16) & 0xff);
   buf[7] = (uint8_t)((g_tick >> 24) & 0xff);
 
-  /* Diagnostics, so a host with no scope can still see progress:
-   * [8..11] accepted writes, [12..15] dropped events.
+  /* Bytes 8 on are shared: a pending file-transfer reply owns them as
+   * [8]'F' [9]'S' [10]version [11]status [12..15]value [16..19]aux
+   * [20..63]payload.  When nothing is pending, bytes 8..11 must not be left
+   * holding something that happens to look like the magic - the host treats
+   * 0xF1,0xF2 at 8..9 as "this reply is mine".  So the diagnostic counters
+   * move to 12..19 and 8..11 are cleared.
    */
 
-  buf[8]  = (uint8_t)(g_writes & 0xff);
-  buf[9]  = (uint8_t)((g_writes >> 8) & 0xff);
-  buf[10] = (uint8_t)((g_writes >> 16) & 0xff);
-  buf[11] = (uint8_t)((g_writes >> 24) & 0xff);
+  uint8_t rseq;
 
-  buf[12] = (uint8_t)(g_dropped & 0xff);
-  buf[13] = (uint8_t)((g_dropped >> 8) & 0xff);
-  buf[14] = (uint8_t)((g_dropped >> 16) & 0xff);
-  buf[15] = (uint8_t)((g_dropped >> 24) & 0xff);
+  if (rp23xx_fscmd_fill_reply(buf + 8, RPFM_FRAME_SIZE - 8, &rseq) == 0)
+    {
+      buf[8]  = 0;
+      buf[9]  = 0;
+      buf[10] = 0;
+      buf[11] = 0;
+
+      buf[12] = (uint8_t)(g_writes & 0xff);
+      buf[13] = (uint8_t)((g_writes >> 8) & 0xff);
+      buf[14] = (uint8_t)((g_writes >> 16) & 0xff);
+      buf[15] = (uint8_t)((g_writes >> 24) & 0xff);
+
+      buf[16] = (uint8_t)(g_dropped & 0xff);
+      buf[17] = (uint8_t)((g_dropped >> 8) & 0xff);
+      buf[18] = (uint8_t)((g_dropped >> 16) & 0xff);
+      buf[19] = (uint8_t)((g_dropped >> 24) & 0xff);
+    }
+
+  else
+    {
+      /* The FS reply belongs to its own request, which is not necessarily
+       * the last frame received (a SID batch can arrive while the worker is
+       * still writing a block).  Echo that request's seq so the host's
+       * seq check identifies the reply correctly.
+       */
+
+      buf[0] = rseq;
+    }
 
   return RPFM_FRAME_SIZE;
 }
@@ -374,12 +427,14 @@ static void rpfm_configured(bool on)
   if (!on)
     {
       /* Host went away: drop queued events but keep the counters, so a
-       * reconnect can still tell whether anything was ever received.
+       * reconnect can still tell whether anything was ever received.  Any
+       * file left open is closed and any pending reply dropped.
        */
 
       g_head   = 0;
       g_tail   = 0;
       g_status = 0;
+      rp23xx_fscmd_reset();
     }
 }
 
@@ -410,6 +465,7 @@ int rp23xx_hidrpfm_initialize(void)
   g_tick      = 0;
   g_configured = false;
 
+  rp23xx_fscmd_reset();
   return hiddev_register(&ops);
 }
 

@@ -74,7 +74,7 @@
 
 /* Application callbacks.  rxreport() runs in the EP0 SETUP path (an
  * interrupt handler), from SET_REPORT.  It must be short and must not block,
- * allocate, or take a mutex; pushing into a lock-free ring is fine.
+ * allocate, or take a mutex.
  *
  * getreport() runs in the same context, serving GET_REPORT(Input).
  */
@@ -83,9 +83,23 @@ struct hiddev_ops_s
 {
   /* One downlink report arrived.  The driver has already stripped the report
    * ID byte if the host sent one, so buf holds the report payload itself.
+   *
+   * Return 0 to finish the control transfer immediately, or 1 to hold its
+   * status stage.  A held transfer is released by hiddev_deferredreply();
+   * until then the host's HidD_SetOutputReport()/WriteFile() has not
+   * returned, so it cannot issue a second transfer.  A command that takes
+   * an unbounded time - a flash erase, a file write - therefore looks atomic
+   * from the host's side, which is exactly how the polled bare-metal
+   * firmware behaved.
+   *
+   * This is the deferral usbmsc_setup() performs for Bulk-Only Mass Storage
+   * Reset; usbmsc_deferredresponse() in drivers/usbdev/usbmsc.c is the
+   * reference implementation, and the reason is the same there: the work
+   * happens on a worker thread and blocking the EP0 interrupt would
+   * deadlock the kernel.
    */
 
-  CODE void (*rxreport)(FAR const uint8_t *buf, size_t len);
+  CODE int (*rxreport)(FAR const uint8_t *buf, size_t len);
 
   /* The host asked for an input report.  Fill buf with up to maxlen bytes
    * and return the number written.  A negative return stalls the request.
@@ -117,6 +131,17 @@ struct composite_devdesc_s;
  */
 
 int hiddev_register(FAR const struct hiddev_ops_s *ops);
+
+/* Complete a SET_REPORT whose rxreport() returned 1.  Task context.
+ *
+ * Clears the held flag and submits the zero-length status stage under a
+ * critical section, so it cannot race a SETUP that EP0 was not accepting
+ * anyway.  Returns OK, -EINVAL when nothing is waiting (the host reset or
+ * re-enumerated while the worker was busy - a normal race, not an error),
+ * or -ENODEV before the device is bound.
+ */
+
+int hiddev_deferredreply(void);
 
 /* Descriptor helpers, used by the composite glue and by hiddev.c itself.
  * They are declared here because the configuration descriptor of a composite

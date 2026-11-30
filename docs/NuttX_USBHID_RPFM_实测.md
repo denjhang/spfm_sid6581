@@ -332,3 +332,83 @@ EP10 是上一版给 interrupt OUT 留的，**现在空着**。别再加回去�
 | 无 IAD：HID 好，CDC `FAILED_START` | CDC 端点数不对 | **CDC 少了 Union 描述符** |
 | 开 IAD：整块 `VID_0000&PID_0002` | IAD 长度/字符串索引/端点号 | **HID 多了一个 OUT 端点** |
 | 开 IAD 后 30 s 完全没有 `2E8A` | 板子死了 | 板子活着，只是没枚举；**现在有 20 s 自动回 BOOTSEL** |
+
+---
+
+## 9. 文件传输：v1.9 顺畅的真正原因与延迟应答（2026-11-30 晚）
+
+### 9.1 v1.9 为什么顺畅
+
+裸机版整条链路是**同步、单栈**的：`tud_hid_set_report_cb()` 在 `tud_task()` 的
+上下文里**直接**调 `rpfm_fs_handle()`，littlefs 当场跑完，结果当场写进 `s_reply`；
+紧接着 `tud_hid_get_report_cb()` 把它拷走。主机的 `rpfm_link_send_raw()` 发一帧、
+读一次回执，seq 不对就重发一次再报错。
+
+**所以主机在等到回执之前，手上永远没有第二个请求。** 这不是优化，是协议形状。
+
+### 9.2 NuttX 版一开始错在哪
+
+第一版加了四层 v1.9 没有的东西：32 深命令队列、`fscmd` 工作线程、回带 seq、
+以及主机侧 2 秒轮询循环。`ls` 最后能跑通是因为把这四层修对了，`put` 仍然必死。
+
+**真正的死因**：xipfs 写不经过任何缓存，每个 56 字节的 `CMD_FS_WRITE` 都走一遍
+独立的擦/写链；`arch/arm/src/rp23xx/rp23xx_flash_mtd.c:663` 的 `rp23xx_flash_run()`
+用 `enter_critical_section()` 包住整个擦写，而板子 `CONFIG_SMP` 没开 ⇒ **那段时间全中断关闭**。
+主机那 2 秒轮询期间每秒上万次 EP0 控制传输打进来，rp23xx 的 EP0 状态机没有软件收，
+之后再也恢复不了：HID 的 OUT 写入和 CDC 口打开**同时**死掉，整块固件停摆。
+
+`ls` 是纯读、零 flash 操作，所以永远正常；`put` 每个字都擦一次 flash，所以永远死。
+症状和解释严格对上。
+
+同样成立的旁证：从 NSH 直接 `echo hello > /mnt/xipfs/zzz` 完全正常、不死机
+（测量的 Umem 从 19744 涨到 19912，之后不再增长）。xipfs、flash、VFS 都没问题，
+**唯一的问题就是主机在高频轮询撞上关中断窗口。**
+
+### 9.3 修法：延迟应答（照 NuttX 自己的 usbmsc 抄）
+
+NuttX 树内已有这个机制——`drivers/usbdev/usbmsc.c` 的 `usbmsc_deferredresponse()`：
+`SET_CONFIGURATION`／`SET_INTERFACE`／Bulk-Only Mass Storage Reset 都是"先不提交
+EP0，等工作线程做完再提交"。这里照抄同一形状：
+
+* `hiddev_ops_s::rxreport()` 改成返回 `int`。返回 1 表示**把这次控制传输挂住**。
+* `hiddev_setup()` 见 1 就直接 `return 0`，**不调 EP_SUBMIT**：EP0 IN 不装填，
+  控制器就一直 NAK 主机的 status stage，`WriteFile()` 不返回 ⇒ **主机物理上发不出第二条命令**。
+* 新增 `hiddev_deferredreply()`，在临界区里清标志并提交零长度状态阶段。
+* `rp23xx_fscmd.c` 的 `fs_execute()` 在发布回执之后调它。
+
+于是时序回到 v1.9 的形状：**一条命令一次往返，主机侧零轮询**，而 flash 擦写仍然在
+工作线程里、不在中断里。
+
+`rp2350/tools/rpfm_link.c` 的 `rpfm_fs_send()` 同时退回 v1.9 的写法（发一帧、读一次），
+2 秒轮询整段删掉，并在注释里写明为什么不能再加回来。
+
+### 9.4 另外加了硬件看门狗（10 s）
+
+卡死的症状是"还能枚举、但一句话不答"，走线看不出来。现在 `rp23xx_usbguard.c` 打开
+`/dev/watchdog0`（超时 10 s，每 1 s 喂一次）。这个线程一旦不跑——驱动死锁、中断卡死、
+工作线程死循环——芯片自己复位。合法的最长中断关闭时间是单块 4 KB 扇区擦除的几十毫秒，
+离 10 s 有两个数量级。
+
+### 9.5 实测（2026-11-30 21:0x，固件 `nuttx-usbnsh-fsdefer.uf2`）
+
+`551,424 B`，md5 `68b52c1ba568bf04766ecf23abbc5007`，FLASH 275,556 B / RAM 65,136 B。
+
+| 测试 | 结果 |
+|---|---|
+| `hidbench 0.3` | 5,619–5,738 帧/s，fails=0 |
+| `rpfm_fs ls /` | 12 个文件全对，连跑 3 次都正常 |
+| 4 KB 上传+下载 | 75 ms / 41 ms，md5 `2640f9eb…` **一致** |
+| 64 KB 往返 | 817 ms（78 KB/s）/ 779 ms，md5 `31c42462…` **一致** |
+| 1 MB 往返 | 12.6 s（81 KB/s）/ 11.0 s（93 KB/s），md5 `2bdc11c4…` **一致** |
+| 3 MB 往返 | 45.1 s（68 KB/s）/ 32.3 s（95 KB/s），md5 `279aa198…` **一致** |
+| 3 MB 之后 `free` | 19912 / 446408，和传之前一模一样 ⇒ 无泄漏 |
+| CDC 控制台 | `free` 正常；`ls /dev` 有 `watchdog0` |
+
+写侧 68–81 KB/s、读侧 82–95 KB/s。写侧上下浮动来自 xipfs 懒擦除的块边界，
+不是链路瓶颈（`hidbench` 的 5000+ 帧/s 相当于每帧 56 B 数据也要 280 KB/s）。
+
+### 9.6 这次的教训
+
+`put` 死掉之后我追了两轮"序号对不上""回执非原子"，两个都是真 bug 但都不是死因，
+而真正的实验（`echo hello > /mnt/xipfs/zzz`）十分钟就能做完。
+**先跑那个能把问题切开的实验，再改代码。**

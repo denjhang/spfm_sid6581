@@ -55,9 +55,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <nuttx/kthread.h>
 #include <nuttx/board.h>
 #include <nuttx/debug.h>
+#include <nuttx/timers/watchdog.h>
 
 #if defined(CONFIG_USBHIDDEV_COMPOSITE) && defined(CONFIG_BOARDCTL_RESET)
 
@@ -73,6 +76,21 @@
 
 #define USBGUARD_TIMEOUT_S   20
 #define USBGUARD_POLL_MS     500
+
+/* Hardware watchdog.  A deadlocked USB stack is indistinguishable from a
+ * working one over the wire - the device still enumerates, it simply stops
+ * answering - so the only way the board recovers on its own is to notice that
+ * this thread stopped running.
+ *
+ * Ten seconds is chosen against the longest legitimate interrupt blackout:
+ * rp23xx_flash_mtd.c disables interrupts around one 4 KB sector erase, which
+ * is a few tens of milliseconds.  Anything within two orders of magnitude of
+ * that is still safe, so the value is about how fast a hang should be fixed,
+ * not about margins.
+ */
+
+#define USBGUARD_WDT_TIMEOUT_MS  10000
+#define USBGUARD_WDT_KICK_MS     1000
 
 /* board_reset(3) is the BOOTSEL request in rp23xx_reset.c */
 
@@ -92,6 +110,35 @@ static volatile bool g_usbguard_bootsel;
 static int rp23xx_usbguard_thread(int argc, FAR char *argv[])
 {
   int waited_ms = 0;
+  int wdtfd = -1;
+
+  /* Arm the hardware watchdog.  If this thread ever stops running - a
+   * deadlocked driver, a wedged interrupt, an infinite loop in a worker -
+   * the chip resets on its own instead of sitting there enumerated but mute.
+   * That is the difference between "unplug and reflash" and "wait ten
+   * seconds".
+   */
+
+#ifdef CONFIG_WATCHDOG
+  wdtfd = open(CONFIG_WATCHDOG_DEVPATH, O_RDONLY);
+  if (wdtfd < 0)
+    {
+      _err("usbguard: no %s, running without a watchdog\n",
+           CONFIG_WATCHDOG_DEVPATH);
+    }
+  else
+    {
+      int timeout = USBGUARD_WDT_TIMEOUT_MS;
+
+      if (ioctl(wdtfd, WDIOC_SETTIMEOUT, (unsigned long)timeout) < 0 ||
+          ioctl(wdtfd, WDIOC_START, 0) < 0)
+        {
+          _err("usbguard: watchdog setup failed, closing it\n");
+          close(wdtfd);
+          wdtfd = -1;
+        }
+    }
+#endif
 
   for (; ; )
     {
@@ -114,6 +161,13 @@ static int rp23xx_usbguard_thread(int argc, FAR char *argv[])
 
       usleep(USBGUARD_POLL_MS * 1000);
       waited_ms += USBGUARD_POLL_MS;
+
+#ifdef CONFIG_WATCHDOG
+      if (wdtfd >= 0 && (waited_ms % USBGUARD_WDT_KICK_MS) < USBGUARD_POLL_MS)
+        {
+          ioctl(wdtfd, WDIOC_KEEPALIVE, 0);
+        }
+#endif
     }
 
   return 0;

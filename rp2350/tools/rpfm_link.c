@@ -280,6 +280,18 @@ int64_t rpfm_now_us(void)
     return (int64_t)((double)c.QuadPart * 1000000.0 / (double)s_qpc_freq.QuadPart);
 }
 
+/* File-transfer replies are synchronous, exactly as on the bare-metal
+ * firmware: the firmware holds the SET_REPORT status stage open until the
+ * command has actually run, so by the time WriteFile() returns the reply is
+ * already published and the very next GET_REPORT carries it.
+ *
+ * Do not add a polling loop here.  An earlier version did, because the NuttX
+ * port once answered "not ready" and expected the host to ask again; while a
+ * flash erase held interrupts off, those repeated control transfers piled up
+ * and the rp23xx EP0 state machine never recovered - the whole device
+ * stopped answering, CDC included.  One request, one reply.
+ */
+
 bool rpfm_fs_send(uint8_t cmd, const uint8_t *payload, uint8_t plen,
                   rpfm_fs_reply_t *out)
 {

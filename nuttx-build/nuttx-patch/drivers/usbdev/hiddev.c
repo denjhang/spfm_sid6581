@@ -109,9 +109,19 @@ struct hiddev_dev_s
   struct usbdev_devinfo_s     devinfo;
 
   FAR struct usbdev_s        *usbdev;
+  FAR struct usbdevclass_driver_s *driver;
   FAR struct usbdev_ep_s     *epintin;
   FAR struct usbdev_req_s    *ctrlreq;
   FAR uint8_t                *ctrlbuf;
+
+  /* Set while a SET_REPORT is held open because rxreport() asked for it.
+   * EP0 is not submitted, so the controller NAKs the host's status stage and
+   * no further SETUP can arrive.  Cleared under the same critical section
+   * that submits the answer in hiddev_deferredreply(), so a stale reply can
+   * never land in a newer transfer.
+   */
+
+  volatile bool               deferred;
 
   uint8_t                     config;
   uint8_t                     idle;
@@ -149,6 +159,13 @@ static void hiddev_ep0incomplete(FAR struct usbdev_ep_s *ep,
  ****************************************************************************/
 
 static FAR const struct hiddev_ops_s *g_hiddev_ops;
+
+/* The bound instance.  hiddev_deferredreply() is called from the
+ * application's worker thread rather than through the class driver table, so
+ * it needs its own route to the control request.
+ */
+
+static FAR struct hiddev_dev_s *g_hiddev_priv;
 
 static const struct usbdevclass_driverops_s g_driverops =
 {
@@ -274,6 +291,7 @@ static int hiddev_bind(FAR struct usbdevclass_driver_s *driver,
     ((FAR struct hiddev_driver_s *)driver)->dev;
 
   priv->usbdev = dev;
+  priv->driver = driver;
 
 #ifndef CONFIG_USBHIDDEV_COMPOSITE
   dev->ep0->priv = priv;
@@ -306,6 +324,7 @@ static int hiddev_bind(FAR struct usbdevclass_driver_s *driver,
     }
 
   priv->epintin->priv = priv;
+  g_hiddev_priv       = priv;
   return OK;
 }
 
@@ -334,6 +353,9 @@ static void hiddev_unbind(FAR struct usbdevclass_driver_s *driver,
     }
 
   priv->usbdev = NULL;
+  priv->driver = NULL;
+  priv->deferred = false;
+  g_hiddev_priv = NULL;
 }
 
 /****************************************************************************
@@ -516,10 +538,40 @@ static int hiddev_setup(FAR struct usbdevclass_driver_s *driver,
                       off = 1;
                     }
 
+                  /* The flag goes up before the class sees the report, and
+                   * only hiddev_deferredreply() takes it down.  If the class
+                   * already answered from inside rxreport(), the flag is
+                   * clear here and this branch does nothing - which is what
+                   * stops the status stage from being submitted twice.
+                   */
+
+                  priv->deferred = true;
+
                   if (g_hiddev_ops != NULL && g_hiddev_ops->rxreport != NULL)
                     {
-                      g_hiddev_ops->rxreport(dataout + off, outlen - off);
+                      if (g_hiddev_ops->rxreport(dataout + off,
+                                                 outlen - off) > 0)
+                        {
+                          /* Held.  EP0 IN stays unarmed, so the host's status
+                           * stage is NAKed and its WriteFile() has not
+                           * returned - it cannot send anything else until the
+                           * command has actually run.  Same one-in-one-out
+                           * ordering the polled bare-metal firmware had, with
+                           * no host-side polling.
+                           */
+
+                          return 0;
+                        }
                     }
+
+                  if (!priv->deferred)
+                    {
+                      /* The class answered synchronously. */
+
+                      return 0;
+                    }
+
+                  priv->deferred = false;
                 }
 
               /* Zero-length status stage.  Carrying data here would make the
@@ -595,6 +647,70 @@ int hiddev_register(FAR const struct hiddev_ops_s *ops)
 {
   g_hiddev_ops = ops;
   return OK;
+}
+
+/****************************************************************************
+ * Name: hiddev_deferredreply
+ *
+ * Description:
+ *   Complete a SET_REPORT whose rxreport() asked to be held.  Task context.
+ *
+ *   The submission happens under a critical section so that it cannot race a
+ *   fresh SETUP arriving on EP0: the controller is NAKing the host precisely
+ *   because this transfer is unfinished, so once the flag is cleared and EP0
+ *   is submitted, the next thing the host sees is its own answer.
+ *
+ *   Returns -EINVAL when there is nothing waiting, which happens if the host
+ *   reset or re-enumerated while the worker was busy.  That is a normal race,
+ *   not an error the caller has to handle beyond not retrying.
+ *
+ ****************************************************************************/
+
+int hiddev_deferredreply(void)
+{
+  FAR struct hiddev_dev_s *priv = g_hiddev_priv;
+  FAR struct usbdev_req_s *ctrlreq;
+  irqstate_t flags;
+  int ret;
+
+  if (priv == NULL || priv->usbdev == NULL || priv->ctrlreq == NULL)
+    {
+      return -ENODEV;
+    }
+
+  flags = enter_critical_section();
+
+  if (!priv->deferred)
+    {
+      leave_critical_section(flags);
+      return -EINVAL;
+    }
+
+  priv->deferred = false;
+  ctrlreq        = priv->ctrlreq;
+
+  /* Zero-length status stage: the data stage of SET_REPORT already happened
+   * in the OUT direction, so completing the control transfer is an IN ZLP.
+   */
+
+  ctrlreq->len   = 0;
+  ctrlreq->flags = USBDEV_REQFLAGS_NULLPKT;
+
+  /* EP_SUBMIT directly rather than composite_ep0submit(): that helper only
+   * special-cases SET_CONFIGURATION, which this is not.
+   */
+
+  ret = EP_SUBMIT(priv->usbdev->ep0, ctrlreq);
+
+  leave_critical_section(flags);
+
+  if (ret < 0)
+    {
+      ctrlreq->result = OK;
+      hiddev_ep0incomplete(priv->usbdev->ep0, ctrlreq);
+    }
+
+  return ret;
 }
 
 #ifdef CONFIG_USBHIDDEV_COMPOSITE
