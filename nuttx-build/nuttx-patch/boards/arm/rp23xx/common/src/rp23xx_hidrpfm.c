@@ -92,6 +92,11 @@ struct rpfm_event_s
   uint8_t  data;
 };
 
+/* Provided by rp23xx_usbguard.c */
+
+extern void rp23xx_usbguard_enumerated(void);
+extern void rp23xx_usbguard_request_bootsel(void);
+
 /****************************************************************************
  * Private Data
  ****************************************************************************/
@@ -230,10 +235,12 @@ static void rpfm_rxreport(FAR const uint8_t *buf, size_t len)
         break;
 
       case CMD_BOOTSEL:
-        /* Deliberately not implemented here: BOOTSEL from inside a USB
-         * callback would tear down the bus mid-reply.  The NuttX equivalent
-         * is `reboot bootloader` on the NSH console.
+        /* Ask for a reset into BOOTSEL.  The guard thread performs it half a
+         * second later, after this control transfer has been answered, so
+         * the host sees its reply instead of a dead pipe.
          */
+
+        rp23xx_usbguard_request_bootsel();
         break;
 
       case CMD_PHI2:
@@ -352,6 +359,17 @@ static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
 static void rpfm_configured(bool on)
 {
   g_configured = on;
+
+  if (on)
+    {
+      /* SET_CONFIGURATION just completed, which only happens after the host
+       * has read our descriptors and accepted them.  That is the signal the
+       * boot-time USB guard waits for before it gives up and reboots to
+       * BOOTSEL.
+       */
+
+      rp23xx_usbguard_enumerated();
+    }
 
   if (!on)
     {

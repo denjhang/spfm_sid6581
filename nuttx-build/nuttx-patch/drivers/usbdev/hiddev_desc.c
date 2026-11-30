@@ -20,16 +20,32 @@
  *
  ****************************************************************************/
 
-/* Descriptors for the HID device class.  The report descriptor is a vendor
- * usage page with one 64-byte Input and one 64-byte Output report - the shape
- * of an RPFM frame, and byte-for-byte the same as TinyUSB's
- * TUD_HID_REPORT_DESC_GENERIC_INOUT(64) so the host-side code that already
- * talks to the TinyUSB firmware keeps working unchanged.
+/* Descriptors for the HID device class.
  *
- * There is deliberately no Report ID item.  Windows then uses the "report ID
- * 0" convention: WriteFile() carries a 65-byte buffer whose first byte is 0
- * and is stripped before it reaches the endpoint, so the device sees exactly
- * the 64-byte frame.
+ * These are a byte-for-byte copy of what the bare-metal RP2350 firmware ships
+ * through TinyUSB (rp2350/src/usb_descriptors.c), which is the combination
+ * Windows has enumerated on this exact board for a year:
+ *
+ *   TUD_HID_DESCRIPTOR(ITF_NUM_HID, 0, HID_ITF_PROTOCOL_NONE,
+ *                      sizeof(desc_hid_report), 0x83,
+ *                      CFG_TUD_HID_EP_BUFSIZE, 5)
+ *
+ *   => one interface, iInterface = 0, subclass/protocol 0,
+ *      HID 1.11 descriptor, and exactly ONE interrupt IN endpoint with
+ *      bInterval = 5.
+ *
+ * There is no interrupt OUT endpoint, and that is deliberate - adding one is
+ * how the first NuttX attempt broke enumeration.  Output reports reach the
+ * device through the control pipe (SET_REPORT on EP0), which is what the host
+ * side has always done; it is the same path TinyUSB's
+ * hidd_control_xfer_cb() -> tud_hid_set_report_cb() takes.
+ *
+ * The report descriptor is TinyUSB's TUD_HID_REPORT_DESC_GENERIC_INOUT(64):
+ * a vendor usage page with one 64-byte Input and one 64-byte Output report,
+ * which is exactly the shape of an RPFM frame.  There is deliberately no
+ * Report ID item, so Windows uses the "report ID 0" convention: the 65-byte
+ * buffer it passes starts with a zero byte that the HID class driver strips
+ * before the 64-byte frame reaches the endpoint.
  */
 
 /****************************************************************************
@@ -53,7 +69,9 @@
 
 #define HIDDEV_REPORTDESC_LEN  34
 
-/* Descriptor lengths for the configuration blob this class emits */
+/* Configuration descriptor pieces this class emits.  One interface, one HID
+ * descriptor, one interrupt IN endpoint - no more, matching TinyUSB.
+ */
 
 #define HIDDEV_IFDESC_LEN    USB_SIZEOF_IFDESC
 #define HIDDEV_HIDDESC_LEN   9
@@ -62,15 +80,20 @@
 
 #define HIDDEV_CLASSID          USB_CLASS_HID
 
-/* HID class specification release 1.11 */
+/* HID class specification release 1.11, and the polling interval TinyUSB
+ * uses (bInterval = 5, i.e. 5 ms at full speed).
+ */
 
 #define HIDDEV_VERSION          0x0111
+#define HIDDEV_BINTERVAL        5
 
 /****************************************************************************
  * Private Data
  ****************************************************************************/
 
-/* Vendor page, 64-byte input, 64-byte output */
+/* Vendor page, 64-byte input, 64-byte output - identical to
+ * TUD_HID_REPORT_DESC_GENERIC_INOUT(64).
+ */
 
 static const uint8_t g_reportdesc[HIDDEV_REPORTDESC_LEN] =
 {
@@ -107,9 +130,9 @@ static const char *g_ifname[1] =
  * Name: hiddev_copy_epdesc
  *
  * Description:
- *   Fill in an endpoint descriptor for this class.  Returns the descriptor
- *   length whether or not a buffer was given (the size probe idiom used by
- *   the rest of the USB device layer).
+ *   Fill in the interrupt IN endpoint descriptor.  There is only one
+ *   endpoint in this class, so the `in` argument exists purely to mirror the
+ *   cdcacm_copy_epdesc() signature the composite code expects.
  *
  ****************************************************************************/
 
@@ -123,14 +146,16 @@ int hiddev_copy_epdesc(bool in, FAR struct usb_epdesc_s *epdesc,
       return len;
     }
 
-  epdesc->len           = USB_SIZEOF_EPDESC;
-  epdesc->type          = USB_DESC_TYPE_ENDPOINT;
-  epdesc->addr          = in ? (USB_DIR_IN | devinfo->epno[HIDDEV_EP_INTIN_IDX])
-                             : (USB_DIR_OUT | devinfo->epno[HIDDEV_EP_INTOUT_IDX]);
-  epdesc->attr          = USB_EP_ATTR_XFER_INT;
+  epdesc->len             = USB_SIZEOF_EPDESC;
+  epdesc->type            = USB_DESC_TYPE_ENDPOINT;
+  epdesc->addr            = (uint8_t)(USB_DIR_IN |
+                              devinfo->epno[HIDDEV_EP_INTIN_IDX]);
+  epdesc->attr            = USB_EP_ATTR_XFER_INT;
   epdesc->mxpacketsize[0] = LSBYTE(CONFIG_USBHIDDEV_BUFSIZE);
   epdesc->mxpacketsize[1] = MSBYTE(CONFIG_USBHIDDEV_BUFSIZE);
-  epdesc->interval      = 1;
+  epdesc->interval        = HIDDEV_BINTERVAL;
+
+  UNUSED(in);
 
   return len;
 }
@@ -181,9 +206,9 @@ int hiddev_mkstrdesc(uint8_t id, FAR struct usb_strdesc_s *strdesc)
  *
  * Description:
  *   Emit this class' contribution to the configuration descriptor: one
- *   interface, one HID descriptor, one interrupt IN and one interrupt OUT
- *   endpoint.  In a composite device the outer configuration descriptor is
- *   supplied by the composite logic, so only the members below are written.
+ *   interface, one HID descriptor and one interrupt IN endpoint.  In a
+ *   composite device the outer configuration descriptor is supplied by the
+ *   composite logic, so only the members below are written.
  *
  ****************************************************************************/
 
@@ -193,21 +218,25 @@ int16_t hiddev_mkcfgdesc(FAR uint8_t *buf,
 {
   FAR struct usb_ifdesc_s  *ifdesc;
   FAR struct usbhid_descriptor_s *hid;
-  int16_t len = 0;
+  int16_t len;
+
+  UNUSED(speed);
 
   if (type == USB_DESC_TYPE_OTHERSPEEDCONFIG)
     {
       /* Full speed only; nothing to vary */
     }
 
-  len = HIDDEV_IFDESC_LEN + 9 + 2 * USB_SIZEOF_EPDESC;
+  len = HIDDEV_IFDESC_LEN + HIDDEV_HIDDESC_LEN + USB_SIZEOF_EPDESC;
 
   if (buf == NULL || devinfo == NULL)
     {
       return len;
     }
 
-  /* Interface descriptor */
+  /* Interface descriptor.  iif is 0, exactly like the TinyUSB build: the
+   * interface has no string of its own, and Windows is happy with that.
+   */
 
   ifdesc              = (FAR struct usb_ifdesc_s *)buf;
   ifdesc->len         = USB_SIZEOF_IFDESC;
@@ -218,13 +247,13 @@ int16_t hiddev_mkcfgdesc(FAR uint8_t *buf,
   ifdesc->classid     = HIDDEV_CLASSID;
   ifdesc->subclass    = USBHID_SUBCLASS_NONE;
   ifdesc->protocol    = USBHID_PROTOCOL_NONE;
-  ifdesc->iif         = (uint8_t)(devinfo->strbase + 1);
+  ifdesc->iif         = 0;
   buf                += USB_SIZEOF_IFDESC;
 
   /* HID descriptor */
 
   hid                 = (FAR struct usbhid_descriptor_s *)buf;
-  hid->len            = 9;
+  hid->len            = HIDDEV_HIDDESC_LEN;
   hid->type           = USBHID_DESCTYPE_HID;
   hid->hid[0]         = LSBYTE(HIDDEV_VERSION);
   hid->hid[1]         = MSBYTE(HIDDEV_VERSION);
@@ -233,12 +262,11 @@ int16_t hiddev_mkcfgdesc(FAR uint8_t *buf,
   hid->classdesc      = USBHID_DESCTYPE_REPORT;
   hid->desclen[0]     = LSBYTE(HIDDEV_REPORTDESC_LEN);
   hid->desclen[1]     = MSBYTE(HIDDEV_REPORTDESC_LEN);
-  buf                += 9;
+  buf                += HIDDEV_HIDDESC_LEN;
 
-  /* Interrupt IN, then interrupt OUT */
+  /* Interrupt IN endpoint */
 
   buf += hiddev_copy_epdesc(true, (FAR struct usb_epdesc_s *)buf, devinfo);
-  buf += hiddev_copy_epdesc(false, (FAR struct usb_epdesc_s *)buf, devinfo);
 
   return len;
 }

@@ -48,11 +48,17 @@
 #  define CONFIG_USBHIDDEV_BUFSIZE 64
 #endif
 
-/* Endpoint indices into struct usbdev_devinfo_s.epno[] */
+/* Endpoint indices into struct usbdev_devinfo_s.epno[].
+ *
+ * One endpoint only.  This mirrors the bare-metal firmware, which ships
+ * TinyUSB's TUD_HID_DESCRIPTOR(): one interrupt IN endpoint and nothing else.
+ * Output reports arrive as SET_REPORT control transfers on EP0, which is the
+ * path TinyUSB serves from tud_hid_set_report_cb().  A second (interrupt OUT)
+ * endpoint is what made the first NuttX attempt fail to enumerate.
+ */
 
 #define HIDDEV_EP_INTIN_IDX   0
-#define HIDDEV_EP_INTOUT_IDX  1
-#define HIDDEV_NENDPOINTS     2
+#define HIDDEV_NENDPOINTS     1
 
 /* What this class contributes to a composite device */
 
@@ -66,18 +72,17 @@
  * Public Types
  ****************************************************************************/
 
-/* Application callbacks.  rxreport() runs in interrupt context, from the
- * interrupt-OUT completion handler.  It must be short and must not block,
+/* Application callbacks.  rxreport() runs in the EP0 SETUP path (an
+ * interrupt handler), from SET_REPORT.  It must be short and must not block,
  * allocate, or take a mutex; pushing into a lock-free ring is fine.
  *
- * getreport() runs in task context (EP0 SETUP handling) and may be slower.
+ * getreport() runs in the same context, serving GET_REPORT(Input).
  */
 
 struct hiddev_ops_s
 {
-  /* A report arrived from the host on the interrupt OUT endpoint.  The
-   * driver has already stripped the report ID, if the host sent one, so
-   * buf holds the report payload itself.
+  /* One downlink report arrived.  The driver has already stripped the report
+   * ID byte if the host sent one, so buf holds the report payload itself.
    */
 
   CODE void (*rxreport)(FAR const uint8_t *buf, size_t len);

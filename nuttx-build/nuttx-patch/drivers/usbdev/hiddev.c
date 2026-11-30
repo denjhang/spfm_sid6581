@@ -20,25 +20,33 @@
  *
  ****************************************************************************/
 
-/* USB HID device class: one interrupt IN and one interrupt OUT endpoint, both
- * carrying opaque 64-byte reports.  The report descriptor declares a vendor
- * usage page with one 64-byte Input and one 64-byte Output report.
+/* USB HID device class, shaped exactly like the TinyUSB HID interface the
+ * bare-metal RP2350 firmware has shipped since v1.4:
+ *
+ *   - one interrupt IN endpoint, no interrupt OUT endpoint
+ *   - output reports arrive as SET_REPORT control transfers on EP0
+ *   - input reports are read with GET_REPORT(Input)
+ *
+ * That is not a simplification, it is the working configuration.  The host
+ * program (rp2350/tools/rpfm_link.c) depends on it: WriteFile() on a HID
+ * collection with no interrupt OUT pipe makes Windows turn the report into
+ * SET_REPORT, and HidD_GetInputReport() reads the uplink.  Measured on
+ * hardware that path does 6230 frames/s, so the control pipe is not the
+ * bottleneck.  An earlier version of this driver added an interrupt OUT
+ * endpoint and the composite device stopped enumerating.
  *
  * Deliberately not a generic HID implementation: no report parser, no boot
- * protocol, no idle-rate emulation beyond storing the value.  What it does
- * implement is what a host actually exercises when it opens the device and
+ * protocol, no idle-rate emulation beyond storing the value.  What is
+ * implemented is what a host actually exercises when it opens the device and
  * starts sending frames:
  *
- *   GET_DESCRIPTOR(Device/Config/String/HID/Report)
+ *   GET_DESCRIPTOR(Config/String/HID/Report)
  *   SET_CONFIGURATION, GET_CONFIGURATION, SET_INTERFACE, GET_INTERFACE
  *   GET_REPORT(Input), SET_REPORT(Output), GET_IDLE, SET_IDLE,
  *   GET_PROTOCOL, SET_PROTOCOL
- *   interrupt OUT transfers, resubmitted from the completion callback
  *
- * The uplink is pulled rather than pushed: the host reads it with
- * GET_REPORT(Input) on EP0, which is exactly what the existing host code does
- * (HidD_GetInputReport).  That keeps the IN endpoint idle and, more to the
- * point, keeps the uplink free of "who owns the IN pipeline" state.
+ * The interrupt IN endpoint is configured but never armed: nothing is pushed,
+ * so the host never has to guess whether a transfer is outstanding.
  */
 
 /****************************************************************************
@@ -74,8 +82,15 @@
 
 #define HIDDEV_BUFSIZE   CONFIG_USBHIDDEV_BUFSIZE
 
-#define HIDDEV_MKEPINTIN(d)  (USB_DIR_IN  | (d)->epno[HIDDEV_EP_INTIN_IDX])
-#define HIDDEV_MKEPINTOUT(d) (USB_DIR_OUT | (d)->epno[HIDDEV_EP_INTOUT_IDX])
+#define HIDDEV_MKEPINTIN(d)  (USB_DIR_IN | (d)->epno[HIDDEV_EP_INTIN_IDX])
+
+/* Room for one report plus, defensively, a report-ID byte.  The report
+ * descriptor declares no Report ID item, so Windows hands the device exactly
+ * HIDDEV_BUFSIZE bytes in both directions; the extra byte costs nothing and
+ * keeps a host that always prefixes the ID working.
+ */
+
+#define HIDDEV_MAXREPORT (HIDDEV_BUFSIZE + 1)
 
 /****************************************************************************
  * Private Types
@@ -95,18 +110,12 @@ struct hiddev_dev_s
 
   FAR struct usbdev_s        *usbdev;
   FAR struct usbdev_ep_s     *epintin;
-  FAR struct usbdev_ep_s     *epintout;
   FAR struct usbdev_req_s    *ctrlreq;
   FAR uint8_t                *ctrlbuf;
 
-  FAR struct usbdev_req_s    *outreq;
-  FAR uint8_t                *outbuf;
-
-  spinlock_t                  lock;
   uint8_t                     config;
   uint8_t                     idle;
   uint8_t                     protocol;
-  volatile bool               outpending;
 };
 
 struct hiddev_alloc_s
@@ -134,9 +143,6 @@ static int  hiddev_setconfig(FAR struct hiddev_dev_s *priv, uint8_t config);
 static void hiddev_resetconfig(FAR struct hiddev_dev_s *priv);
 static void hiddev_ep0incomplete(FAR struct usbdev_ep_s *ep,
                                  FAR struct usbdev_req_s *req);
-static void hiddev_outcomplete(FAR struct usbdev_ep_s *ep,
-                               FAR struct usbdev_req_s *req);
-static int  hiddev_submit_out(FAR struct hiddev_dev_s *priv);
 
 /****************************************************************************
  * Private Data
@@ -173,96 +179,10 @@ static void hiddev_ep0incomplete(FAR struct usbdev_ep_s *ep,
 }
 
 /****************************************************************************
- * Name: hiddev_submit_out
- *
- * Description:
- *   Arm the next interrupt OUT read.  Called from the completion handler and
- *   from setconfig, so it runs in interrupt context and must not block.
- *
- ****************************************************************************/
-
-static int hiddev_submit_out(FAR struct hiddev_dev_s *priv)
-{
-  int ret;
-
-  if (priv->outreq == NULL || priv->outpending)
-    {
-      return OK;
-    }
-
-  priv->outreq->len      = HIDDEV_BUFSIZE;
-  priv->outreq->flags    = 0;
-  priv->outreq->priv     = priv;
-  priv->outreq->callback = hiddev_outcomplete;
-  priv->outpending       = true;
-
-  ret = EP_SUBMIT(priv->epintout, priv->outreq);
-  if (ret < 0)
-    {
-      priv->outpending = false;
-      uerr("ERROR: EP_SUBMIT failed: %d\n", ret);
-    }
-
-  return ret;
-}
-
-/****************************************************************************
- * Name: hiddev_outcomplete
- *
- * Description:
- *   A report arrived on the interrupt OUT endpoint.  Hand it to the
- *   application and immediately re-arm.
- *
- ****************************************************************************/
-
-static void hiddev_outcomplete(FAR struct usbdev_ep_s *ep,
-                               FAR struct usbdev_req_s *req)
-{
-  FAR struct hiddev_dev_s *priv = (FAR struct hiddev_dev_s *)req->priv;
-
-  priv->outpending = false;
-
-  if (req->result == OK && req->xfrd > 0)
-    {
-      FAR const uint8_t *buf = req->buf;
-      size_t len = req->xfrd;
-
-      /* If the host sent a report ID it is the first byte.  This descriptor
-       * has no Report ID item, so Windows prepends a zero and strips nothing
-       * on the way back; drop it here so the application always sees the
-       * frame starting at the command byte.
-       */
-
-      if (priv->outreq->xfrd == HIDDEV_BUFSIZE + 1 || buf[0] == 0x00)
-        {
-          /* Only strip when the length says there is an extra byte */
-
-          if (priv->outreq->xfrd == HIDDEV_BUFSIZE + 1)
-            {
-              buf++;
-              len--;
-            }
-        }
-
-      if (g_hiddev_ops != NULL && g_hiddev_ops->rxreport != NULL)
-        {
-          g_hiddev_ops->rxreport(buf, len);
-        }
-    }
-
-  /* Re-arm.  A short read (zero length) is not an error: the host may have
-   * aborted the transfer, and we simply listen again.
-   */
-
-  hiddev_submit_out(priv);
-}
-
-/****************************************************************************
  * Name: hiddev_epconfigure
  ****************************************************************************/
 
-static int hiddev_epconfigure(FAR struct usbdev_ep_s *ep, bool in,
-                              bool last)
+static int hiddev_epconfigure(FAR struct usbdev_ep_s *ep)
 {
   struct usb_epdesc_s epdesc;
 
@@ -271,17 +191,15 @@ static int hiddev_epconfigure(FAR struct usbdev_ep_s *ep, bool in,
       return -EINVAL;
     }
 
-  epdesc.len            = USB_SIZEOF_EPDESC;
-  epdesc.type           = USB_DESC_TYPE_ENDPOINT;
-  epdesc.addr           = (uint8_t)ep->eplog;
-  epdesc.attr           = USB_EP_ATTR_XFER_INT;
+  epdesc.len             = USB_SIZEOF_EPDESC;
+  epdesc.type            = USB_DESC_TYPE_ENDPOINT;
+  epdesc.addr            = (uint8_t)ep->eplog;
+  epdesc.attr            = USB_EP_ATTR_XFER_INT;
   epdesc.mxpacketsize[0] = LSBYTE(HIDDEV_BUFSIZE);
   epdesc.mxpacketsize[1] = MSBYTE(HIDDEV_BUFSIZE);
-  epdesc.interval       = 1;
+  epdesc.interval        = 5;
 
-  UNUSED(in);
-
-  return EP_CONFIGURE(ep, &epdesc, last);
+  return EP_CONFIGURE(ep, &epdesc, true);
 }
 
 /****************************************************************************
@@ -293,17 +211,6 @@ static void hiddev_resetconfig(FAR struct hiddev_dev_s *priv)
   if (priv->epintin != NULL)
     {
       EP_DISABLE(priv->epintin);
-    }
-
-  if (priv->epintout != NULL)
-    {
-      if (priv->outpending && priv->outreq != NULL)
-        {
-          EP_CANCEL(priv->epintout, priv->outreq);
-          priv->outpending = false;
-        }
-
-      EP_DISABLE(priv->epintout);
     }
 
   priv->config = HIDDEV_CONFIGIDNONE;
@@ -339,14 +246,7 @@ static int hiddev_setconfig(FAR struct hiddev_dev_s *priv, uint8_t config)
       return -EINVAL;
     }
 
-  ret = hiddev_epconfigure(priv->epintout, false, false);
-  if (ret < 0)
-    {
-      uerr("ERROR: OUT endpoint configure failed: %d\n", ret);
-      return ret;
-    }
-
-  ret = hiddev_epconfigure(priv->epintin, true, true);
+  ret = hiddev_epconfigure(priv->epintin);
   if (ret < 0)
     {
       uerr("ERROR: IN endpoint configure failed: %d\n", ret);
@@ -354,16 +254,6 @@ static int hiddev_setconfig(FAR struct hiddev_dev_s *priv, uint8_t config)
     }
 
   priv->config = config;
-
-  /* Arm the first OUT read.  Before this the host's first report would be
-   * NAKed forever with nothing listening.
-   */
-
-  ret = hiddev_submit_out(priv);
-  if (ret < 0)
-    {
-      return ret;
-    }
 
   if (g_hiddev_ops != NULL && g_hiddev_ops->configured != NULL)
     {
@@ -382,7 +272,6 @@ static int hiddev_bind(FAR struct usbdevclass_driver_s *driver,
 {
   FAR struct hiddev_dev_s *priv =
     ((FAR struct hiddev_driver_s *)driver)->dev;
-  int ret;
 
   priv->usbdev = dev;
 
@@ -390,9 +279,11 @@ static int hiddev_bind(FAR struct usbdevclass_driver_s *driver,
   dev->ep0->priv = priv;
 #endif
 
-  /* Control request, reused for every EP0 response */
+  /* Control request, reused for every EP0 response.  It has to hold the
+   * largest response this class ever emits, which is one input report.
+   */
 
-  priv->ctrlreq = usbdev_allocreq(dev->ep0, HIDDEV_BUFSIZE);
+  priv->ctrlreq = usbdev_allocreq(dev->ep0, HIDDEV_MAXREPORT);
   if (priv->ctrlreq == NULL)
     {
       uerr("ERROR: Failed to allocate control request\n");
@@ -402,60 +293,20 @@ static int hiddev_bind(FAR struct usbdevclass_driver_s *driver,
   priv->ctrlreq->callback = hiddev_ep0incomplete;
   priv->ctrlbuf           = priv->ctrlreq->buf;
 
-  /* Both endpoints are allocated here but stay unconfigured and disabled
-   * until SET_CONFIGURATION.  Allocation happens in bind because the setup
-   * handler must not allocate.
-   */
-
-  priv->epintout = DEV_ALLOCEP(dev, HIDDEV_MKEPINTOUT(&priv->devinfo),
-                               false, USB_EP_ATTR_XFER_INT);
-  if (priv->epintout == NULL)
-    {
-      uerr("ERROR: Failed to allocate interrupt OUT endpoint\n");
-      ret = -ENODEV;
-      goto errout_with_ctrlreq;
-    }
+  /* The one endpoint.  Allocated here, configured at SET_CONFIGURATION. */
 
   priv->epintin = DEV_ALLOCEP(dev, HIDDEV_MKEPINTIN(&priv->devinfo),
                               true, USB_EP_ATTR_XFER_INT);
   if (priv->epintin == NULL)
     {
       uerr("ERROR: Failed to allocate interrupt IN endpoint\n");
-      ret = -ENODEV;
-      goto errout_with_epout;
+      usbdev_freereq(dev->ep0, priv->ctrlreq);
+      priv->ctrlreq = NULL;
+      return -ENODEV;
     }
 
-  priv->epintout->priv = priv;
-  priv->epintin->priv  = priv;
-
-  /* The OUT read request and its buffer.  One buffer is enough because only
-   * one OUT transfer is ever in flight.
-   */
-
-  priv->outreq = usbdev_allocreq(priv->epintout, HIDDEV_BUFSIZE);
-  if (priv->outreq == NULL)
-    {
-      uerr("ERROR: Failed to allocate OUT request\n");
-      ret = -ENOMEM;
-      goto errout_with_epin;
-    }
-
-  priv->outbuf           = priv->outreq->buf;
-  priv->outreq->callback = hiddev_outcomplete;
-  priv->outreq->priv     = priv;
-
+  priv->epintin->priv = priv;
   return OK;
-
-errout_with_epin:
-  DEV_FREEEP(dev, priv->epintin);
-  priv->epintin = NULL;
-errout_with_epout:
-  DEV_FREEEP(dev, priv->epintout);
-  priv->epintout = NULL;
-errout_with_ctrlreq:
-  usbdev_freereq(dev->ep0, priv->ctrlreq);
-  priv->ctrlreq = NULL;
-  return ret;
 }
 
 /****************************************************************************
@@ -470,22 +321,10 @@ static void hiddev_unbind(FAR struct usbdevclass_driver_s *driver,
 
   hiddev_resetconfig(priv);
 
-  if (priv->outreq != NULL)
-    {
-      usbdev_freereq(priv->epintout, priv->outreq);
-      priv->outreq = NULL;
-    }
-
   if (priv->epintin != NULL)
     {
       DEV_FREEEP(dev, priv->epintin);
       priv->epintin = NULL;
-    }
-
-  if (priv->epintout != NULL)
-    {
-      DEV_FREEEP(dev, priv->epintout);
-      priv->epintout = NULL;
     }
 
   if (priv->ctrlreq != NULL)
@@ -514,9 +353,10 @@ static void hiddev_disconnect(FAR struct usbdevclass_driver_s *driver,
  * Name: hiddev_setup
  *
  * Description:
- *   Handle EP0 SETUP.  `dataout`/`outlen` are only meaningful for requests
- *   with an OUT data stage (SET_REPORT), which the composite core has already
- *   buffered for us.
+ *   Handle EP0 SETUP.  `dataout`/`outlen` carry the OUT data stage, which is
+ *   where every downlink report arrives (SET_REPORT).  The controller driver
+ *   has already buffered it before calling us, exactly as it does for
+ *   CDC/ACM's SET_LINE_CODING.
  *
  ****************************************************************************/
 
@@ -611,7 +451,7 @@ static int hiddev_setup(FAR struct usbdevclass_driver_s *driver,
             {
               if (ctrl->type == USB_REQ_RECIPIENT_INTERFACE)
                 {
-                  ret = OK;
+                  ret = 0;
                 }
             }
             break;
@@ -636,10 +476,9 @@ static int hiddev_setup(FAR struct usbdevclass_driver_s *driver,
         {
           case USBHID_REQUEST_GETREPORT:
             {
-              uint8_t rpttype = ctrl->value[1];
               ssize_t n;
 
-              if (rpttype != USBHID_REPORTTYPE_INPUT)
+              if (ctrl->value[1] != USBHID_REPORTTYPE_INPUT)
                 {
                   break;
                 }
@@ -657,22 +496,37 @@ static int hiddev_setup(FAR struct usbdevclass_driver_s *driver,
                   break;
                 }
 
-              ret = (int)n;
+              ret = (int)MIN(n, (ssize_t)HIDDEV_BUFSIZE);
             }
             break;
 
           case USBHID_REQUEST_SETREPORT:
             {
-              uint8_t rpttype = ctrl->value[1];
+              /* This is the downlink: every RPFM frame the host sends lands
+               * here, because the collection has no interrupt OUT pipe.
+               */
 
-              if (rpttype == USBHID_REPORTTYPE_OUTPUT && dataout != NULL &&
-                  outlen > 0 && g_hiddev_ops != NULL &&
-                  g_hiddev_ops->rxreport != NULL)
+              if (ctrl->value[1] == USBHID_REPORTTYPE_OUTPUT &&
+                  dataout != NULL && outlen > 0)
                 {
-                  g_hiddev_ops->rxreport(dataout, outlen);
+                  size_t off = 0;
+
+                  if (outlen == HIDDEV_BUFSIZE + 1 && dataout[0] == 0)
+                    {
+                      off = 1;
+                    }
+
+                  if (g_hiddev_ops != NULL && g_hiddev_ops->rxreport != NULL)
+                    {
+                      g_hiddev_ops->rxreport(dataout + off, outlen - off);
+                    }
                 }
 
-              ret = OK;
+              /* Zero-length status stage.  Carrying data here would make the
+               * host's next SET_REPORT show up late.
+               */
+
+              ret = 0;
             }
             break;
 
@@ -686,7 +540,7 @@ static int hiddev_setup(FAR struct usbdevclass_driver_s *driver,
           case USBHID_REQUEST_SETIDLE:
             {
               priv->idle = ctrl->value[0];
-              ret = OK;
+              ret = 0;
             }
             break;
 
@@ -700,7 +554,7 @@ static int hiddev_setup(FAR struct usbdevclass_driver_s *driver,
           case USBHID_REQUEST_SETPROTOCOL:
             {
               priv->protocol = ctrl->value[0];
-              ret = OK;
+              ret = 0;
             }
             break;
 
@@ -753,11 +607,11 @@ void hiddev_get_composite_devdesc(FAR struct composite_devdesc_s *dev)
 {
   memset(dev, 0, sizeof(struct composite_devdesc_s));
 
-  dev->mkconfdesc        = hiddev_mkcfgdesc;
-  dev->mkstrdesc         = hiddev_mkstrdesc;
-  dev->nconfigs          = 1;
-  dev->configid          = HIDDEV_CONFIGID;
-  dev->cfgdescsize       = hiddev_mkcfgdesc(NULL, NULL, USB_SPEED_UNKNOWN, 0);
+  dev->mkconfdesc          = hiddev_mkcfgdesc;
+  dev->mkstrdesc           = hiddev_mkstrdesc;
+  dev->nconfigs            = 1;
+  dev->configid            = HIDDEV_CONFIGID;
+  dev->cfgdescsize         = hiddev_mkcfgdesc(NULL, NULL, USB_SPEED_UNKNOWN, 0);
   dev->devinfo.ninterfaces = HIDDEV_NINTERFACES;
   dev->devinfo.nstrings    = HIDDEV_NSTRIDS;
   dev->devinfo.nendpoints  = HIDDEV_NENDPOINTS;
@@ -775,7 +629,7 @@ int hiddev_classobject(int minor,
   FAR struct hiddev_dev_s *priv;
   FAR struct hiddev_driver_s *drvr;
 
-  alloc = (FAR struct hiddev_alloc_s *)kmm_zalloc(sizeof(struct hiddev_alloc_s));
+  alloc = kmm_zalloc(sizeof(struct hiddev_alloc_s));
   if (alloc == NULL)
     {
       return -ENOMEM;
@@ -789,15 +643,11 @@ int hiddev_classobject(int minor,
       memcpy(&priv->devinfo, devinfo, sizeof(struct usbdev_devinfo_s));
     }
 
-  spin_lock_init(&priv->lock);
-
   priv->config   = HIDDEV_CONFIGIDNONE;
-  priv->idle     = 0;
-  priv->protocol = USBHID_PROTOCOL_NONE;
+  priv->protocol = 1;                      /* report protocol, per HID spec */
 
-  drvr->drvr.ops   = &g_driverops;
-  drvr->drvr.speed = USB_SPEED_FULL;
-  drvr->dev        = priv;
+  drvr->drvr.ops = &g_driverops;
+  drvr->dev      = priv;
 
   *classdev = &drvr->drvr;
   return OK;
@@ -809,60 +659,10 @@ int hiddev_classobject(int minor,
 
 void hiddev_uninitialize(FAR struct usbdevclass_driver_s *classdev)
 {
-  if (classdev == NULL)
-    {
-      return;
-    }
+  FAR struct hiddev_driver_s *drvr =
+    (FAR struct hiddev_driver_s *)classdev;
 
-  kmm_free(classdev);
-}
-
-#else /* CONFIG_USBHIDDEV_COMPOSITE */
-
-/****************************************************************************
- * Name: hiddev_initialize
- ****************************************************************************/
-
-int hiddev_initialize(int minor, FAR void **handle)
-{
-  FAR struct hiddev_alloc_s *alloc;
-  FAR struct hiddev_dev_s *priv;
-  FAR struct hiddev_driver_s *drvr;
-  int ret;
-
-  UNUSED(minor);
-
-  alloc = (FAR struct hiddev_alloc_s *)kmm_zalloc(sizeof(struct hiddev_alloc_s));
-  if (alloc == NULL)
-    {
-      return -ENOMEM;
-    }
-
-  priv = &alloc->dev;
-  drvr = &alloc->drvr;
-
-  spin_lock_init(&priv->lock);
-  priv->config   = HIDDEV_CONFIGIDNONE;
-  priv->protocol = USBHID_PROTOCOL_NONE;
-
-  drvr->drvr.ops   = &g_driverops;
-  drvr->drvr.speed = USB_SPEED_FULL;
-  drvr->dev        = priv;
-
-  ret = usbdev_register(&drvr->drvr);
-  if (ret < 0)
-    {
-      uerr("ERROR: usbdev_register failed: %d\n", ret);
-      kmm_free(alloc);
-      return ret;
-    }
-
-  if (handle != NULL)
-    {
-      *handle = alloc;
-    }
-
-  return OK;
+  kmm_free(drvr->dev);
 }
 
 #endif /* CONFIG_USBHIDDEV_COMPOSITE */

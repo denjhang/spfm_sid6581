@@ -2,221 +2,333 @@
 
 日期：2026-11-30
 板子：RP2350A（Pico 2，16 MB flash）
-相关提交：`4d8aebd`
+固件：`nuttx-build/nuttx-usbnsh-hidproto.uf2`（547,328 B，md5 `d11101f8f49f452a4ef10bb76e7beab1`）
+串口：**COM7**，VID:PID `2E8A:1090`
 
 ---
 
-## 0. 一句话现状
+## 0. 结论（先看这段）
 
-**HID 类驱动写完了，能编译，也真的枚举成过 HID 设备（Windows 认成"符合 HID 标准的供应商定义设备"，VID/PID `2E8A:1090`）。但把它和 CDC 放进同一个复合设备时，配置描述符对不上，整块枚举失败，板子现在**不响应**，需要按一次 BOOTSEL 才能恢复。**
+**RPFM 协议已经跑在 NuttX 的 USB HID 上了，和 CDC 串口同时枚举、同时可用。**
+
+| 检查项 | 结果 |
+|---|---|
+| Windows 枚举 | `USB\VID_2E8A&PID_1090`（Composite）+ `MI_00` CDC → COM7 + `MI_02` HID |
+| HID 设备名 | 「符合 HID 标准的供应商定义设备」（不是键鼠，Windows 不去抢） |
+| `hidbench.exe 2` | **6444 帧/s，fails=0** → 96,667 事件/s |
+| 每帧读回执 | 2989 帧/s → 44,836 事件/s |
+| `qprobe.exe` | 空闲 0 → 塞 2000 读到 2000 → 塞到溢出 → 8191（= 容量）→ reset 归零 |
+| NSH 控制台 | `uname -a` 正常 |
+| 免按键烧录 | `CMD_BOOTSEL` 一发就进 BOOTSEL 盘，全程没碰按键 |
+
+对照裸机 v1.9 的 6230 帧/s，**NuttX 这边还快 3%**，而且 fails 是 0。
+
+一句话总账：**上一版"开 IAD 就整块枚举失败、必须按键恢复"的坑填了，并且把"失败了
+也自己回 BOOTSEL"的网兜做进去了。**
 
 ---
 
-## 1. 为什么必须自己写
+## 1. 上一版为什么炸，这一版怎么修的
 
-NuttX 的 `drivers/usbdev/` 里**没有 HID device 类**：
+上一版三个地方同时错了，症状叠在一起，看起来像"复合设备写不出来"。
+
+### 1.1 HID 多了一个 interrupt OUT 端点
+
+上一版照字面理解"下行要快，所以走中断 OUT"，给 HID 配了 2 个端点（EP9 IN + EP10 OUT）：
+`neps=2`、两个端点描述符、`rxreport` 挂在中断 OUT 的完成回调上。
+
+**这是错的，而且不是"慢一点"，是整块枚举失败。** 证据在仓库自己的历史里：
 
 ```
-adb.c  cdcacm.c  cdcecm.c  cdcncm.c  composite.c  dfu.c  mtp.c
-pl2303.c  rndis.c  usbmsc.c  uvc.c
+rp2350/src/usb_descriptors.c   （v1.4 起一直用到现在，在板子上跑了一年）
+    TUD_HID_DESCRIPTOR(ITF_NUM_HID, 0, HID_ITF_PROTOCOL_NONE,
+                       sizeof(desc_hid_report), EPNUM_HID,
+                       CFG_TUD_HID_EP_BUFSIZE, 5)
 ```
 
-`drivers/usbhost/` 下只有 `usbhost_hidkbd.c` / `usbhost_hidmouse.c`，那是**主机侧**。
-"自带 HID"这个说法是错的——我们原来那套 HID 在 `rp2350/src/usb_descriptors.c` 里，
-是 TinyUSB 自带的，跟 NuttX 无关。
+`TUD_HID_DESCRIPTOR`（`pico-sdk-2.2.0/lib/tinyusb/src/device/usbd.h:302`）就是
+**9+9+7 = 25 字节，一个 IN 端点**。`TUD_HID_INOUT_DESCRIPTOR` 才是两个端点，
+而我们的工程**从来没用过它**。
+
+那"下行走哪"？走 **EP0 的 SET_REPORT**：
+
+```
+rp2350/src/main.c:399
+void tud_hid_set_report_cb(uint8_t instance, uint8_t report_id,
+                           hid_report_type_t report_type,
+                           uint8_t const *buffer, uint16_t bufsize)
+```
+
+TinyUSB 的 `hidd_control_xfer_cb()`（`hid_device.c:315`）在 control 阶段收完数据后调它。
+主机侧 `rpfm_link.c` 用的就是 `WriteFile()` 写一个没有 OUT 管道的 HID collection ——
+Windows 自己把它变成 SET_REPORT。**实测 6230 帧/s，控制管道根本不是瓶颈。**
+
+这一版：`hiddev_desc.c` 按 `TUD_HID_DESCRIPTOR` 逐字节重写，`HIDDEV_NENDPOINTS = 1`，
+下行全部走 `hiddev_setup()` 里的 `USBHID_REQUEST_SETREPORT`。
+
+### 1.2 CDC 少了 Union functional descriptor
+
+NuttX 的 `cdcacm_desc.c:652` 把 Union 描述符藏在 `#ifdef OPTIONAL_UNION_FUNCTIONAL_DESCRIPTOR`
+后面，而**全树没有任何地方定义这个宏**（`grep -rn` 只命中那一行）。TinyUSB 的
+`TUD_CDC_DESCRIPTOR` 是无条件发的：
+
+```c
+  /* CDC Union */\
+  5, TUSB_DESC_CS_INTERFACE, CDC_FUNC_DESC_UNION, _itfnum, (uint8_t)((_itfnum) + 1),\
+```
+
+一个 NuttX 的 CDC 复合设备就是这样缺了这个描述符 —— 上一版"CDC `FAILED_START`"是它。
+
+这一版：`#if defined(OPTIONAL_UNION_FUNCTIONAL_DESCRIPTOR) || defined(CONFIG_COMPOSITE_IAD)`，
+开 IAD 时补上。
+
+### 1.3 上一版把这两个错误当成"描述符长度算错"
+
+上一版文档里猜的三条（`iif` 字符串索引、IAD `nifs` 不匹配、端点号 9/10 越界）**都不对**。
+真正的长度是：
+
+| 部分 | 字节 |
+|---|---|
+| Configuration | 9 |
+| CDC（IAD 8 + IF 9 + Header 5 + ACM 4 + Union 5 + CallMgmt 5 + EPint 7 + IFdata 9 + EPout 7 + EPin 7） | 66 |
+| HID（IF 9 + HID 9 + EP IN 7） | 25 |
+| **合计** | **100** |
+
+和 v1.9 的 `9 + 66 + 25 = 100` 完全一致。**长度从来没算错。**
+
+### 1.4 现在这套和 v1.9 的逐项对照
+
+| 项 | v1.9（TinyUSB） | 现在（NuttX） |
+|---|---|---|
+| 设备类 | EF / 02 / 01（IAD composite） | 同 |
+| CDC IAD | 有 | 有（`CONFIG_COMPOSITE_IAD`） |
+| CDC Union | 有 | **这一版补上** |
+| HID IAD | **没有** | **没有**（和 v1.9 一致） |
+| HID 接口 iInterface | 0 | 0 |
+| HID 端点 | EP IN，bInterval 5 | EP IN，bInterval 5 |
+| 报表描述符 | `GENERIC_INOUT(64)` 34 B | 逐字节相同 |
+| bcdHID | 0x0111 | 0x0111 |
+
+**HID 没有 IAD 是对的**：IAD 是给"一个功能占多个接口"（CDC 那种）用的，HID 只占一个接口。
+上一版以为"设备类是 EF 就必须每个功能都有 IAD"，正好反了。
 
 ---
 
-## 2. 新增的三个文件
+## 2. 防呆：失败了自己回 BOOTSEL
 
-都是照 `cdcacm.c` 的结构写的（那是同类里最完整的样例，3722 行）。
+上一版最大的代价不是炸，是**炸了之后只能人手按按键**。这一版加了 `rp23xx_usbguard.c`。
+
+### 2.1 开机 20 秒没枚举就自己复位
+
+```c
+/* rp23xx_usbguard.c */
+static int rp23xx_usbguard_thread(int argc, FAR char *argv[])
+{
+  for (; ; )
+    {
+      if (g_usbguard_bootsel) board_reset(3);          /* 线路请求 */
+      if (!g_usbguard_enumerated &&
+          waited_ms >= USBGUARD_TIMEOUT_S * 1000)       /* 20 s 超时 */
+        board_reset(3);
+      usleep(USBGUARD_POLL_MS * 1000);
+    }
+}
+```
+
+判据是 **HID 类的 `configured(true)` 回调** —— 它只在主机读完配置描述符、发过
+`SET_CONFIGURATION` 之后才会被调，也就是"枚举真的成功了"。CDC 断了不影响它，
+因为 CDC 和 HID 是两个独立 class object，各自 `CLASS_SETUP`。
+
+`board_reset(3)` → `rp23xx_reset.c:68` → ROM 的 `REBOOT2_FLAG_REBOOT_TYPE_BOOTSEL`。
+
+整个控制台就是 USB（`CONFIG_CDCACM_CONSOLE` + `CONFIG_NSH_USBCONSOLE`），
+所以"枚举失败"等于"完全失联"—— 这层网兜就是为这种情况准备的。
+
+### 2.2 `CMD_BOOTSEL` 走 HID，完全不依赖 CDC
+
+`rp2350/tools/rpfm_bootsel.exe` 发一帧 `CMD_BOOTSEL` 即可：
+
+```
+$ ./rp2350/tools/rpfm_bootsel.exe
+BOOTSEL command sent.
+（约 1 s 后 H: 出现，卷标 RP2350）
+```
+
+实现上**不是在中断里直接复位** —— 那样 USB 会在回执发出前断掉，主机看到一个死管道。
+实际是 `rp23xx_usbguard_request_bootsel()` 置标志，线程 500 ms 后再复位，
+中间这段足够控制传输完成。
+
+**本次两次烧录全部走这条路，一次按键都没按。**
+
+---
+
+## 3. 新增/改动的文件
 
 | 文件 | 行数 | 职责 |
 |---|---|---|
-| `include/nuttx/usb/hiddev.h` | ~150 | 回调表 + 复合设备模板声明 |
-| `drivers/usbdev/hiddev.c` | ~740 | 端点分配、EP0 SETUP、OUT 重装、上下行 |
-| `drivers/usbdev/hiddev_desc.c` | ~230 | 接口 / HID / 端点 / 报表描述符 |
-| `boards/arm/rp23xx/common/src/rp23xx_hidrpfm.c` | ~330 | RPFM 帧处理 |
+| `include/nuttx/usb/hiddev.h` | ~150 | 回调表 + 复合模板 |
+| `drivers/usbdev/hiddev.c` | ~640 | 端点、EP0 SETUP、下行走 SET_REPORT |
+| `drivers/usbdev/hiddev_desc.c` | ~230 | 接口/HID/端点/报表描述符 |
+| `drivers/usbdev/Kconfig.hiddev` | ~30 | `USBHIDDEV` / `BUFSIZE` / `COMPOSITE` |
+| `boards/.../src/rp23xx_hidrpfm.c` | ~350 | RPFM 帧处理（CRC/SEQ/STATUS/TICK/事件环） |
+| `boards/.../src/rp23xx_usbguard.c` | ~160 | 20 s 超时 + `CMD_BOOTSEL` 两条退路 |
 
-### 2.1 报表描述符
+`nuttx-build/apply_hiddev.sh --build` 一把打进去（幂等，重复跑不重复插）。
 
-34 字节，和 TinyUSB 的 `TUD_HID_REPORT_DESC_GENERIC_INOUT(64)` **逐字节一致**
-（`pico-sdk/lib/tinyusb/src/class/hid/hid_device.h:465`）：
+### 3.1 上行是"拉"不是"推"
 
-```
-06 00 ff   Usage Page (Vendor 0xFF00)
-09 01      Usage (0x01)
-a1 01      Collection (Application)
-09 02  15 00  26 ff 00  75 08  95 40  81 02    Input  64×8bit
-09 03  15 00  26 ff 00  75 08  95 40  91 02    Output 64×8bit
-c0         End Collection
-```
+HID 只声明了 Input 报表，但设备**从不主动往 IN 端点推**。上行全部由主机
+`GET_REPORT(Input)` 拉 —— 就是 `rpfm_link.c` 里 `HidD_GetInputReport()` 一直在做的事。
+好处是主机永远不用猜"现在有没有传输挂着"，也就没有"谁拥有 IN 管道"的状态机。
 
-**故意不带 Report ID**。这样 Windows 按 "report ID 0" 约定处理：`WriteFile`
-送 65 字节、首字节 0 被剥掉，设备正好收到 64 字节帧。主机侧 `rpfm_link.c`
-一行都不用改。
-
-### 2.2 上行是"拉"不是"推"
-
-主机用 `GET_REPORT(Input)` 走 EP0 取回复（`HidD_GetInputReport`），
-中断 IN 端点保持空闲。好处是不存在"IN 管道被谁占着"的状态，
-`hiddev.c` 里就没有第二条并发路径。
-
-### 2.3 RPFM 帧处理（`rp23xx_hidrpfm.c`）
-
-和 `rp2350/src/protocol.h` 完全同一套帧格式：
+回执 64 字节，前 16 字节和裸机完全一致：
 
 ```
-下行  [CMD, SEQ, LEN, payload..(60), CRC8]    64 字节
-上行  [ACK, STATUS, BUF_LVL(2), TICK(4), ...] 64 字节
+[0]     ACK seq
+[1]     status
+[2..3]  buf_level（LE16）
+[4..7]  tick（LE32）
+[8..11] 已接受的寄存器写入数（诊断）
+[12..15] 丢弃事件数（诊断）
 ```
 
-已实现：CRC8 校验（Dallas/Maxim 0x31，和固件同表）、SEQ 回显、
-STATUS/BUF_LVL/TICK 上行、8192 条事件环、`CMD_SID_WRITE` / `CMD_SID_EVENTS`
-解析、`CMD_PHI2` / `CMD_RESET` / `CMD_SID_START` / `CMD_SID_STOP` 状态机。
-
-上行额外带两个诊断字（偏移 8..15）：**已接受的写次数**、**丢弃的事件数**，
-这样没有示波器也能看出链路通没通。
-
-**还没做的**：`bus_sink` / `sid_hw` 那套 11 根并行总线的 PIO 驱动。
-NuttX 目前没有等价物，所以寄存器写只入队、计数、上报，不真的打到 SID 上。
+`qprobe.exe` 读的就是 `buf_level`：实测读到 2000、饱和在 8191、reset 后归零 ——
+主机的反压链路（`wait_for_queue_room()`）在 NuttX 上是**真的起作用**，不是空转。
 
 ---
 
-## 3. 实测过程（两次烧录）
+## 4. 实测数据
 
-### 3.1 第一次：不开 IAD
-
-配置：`USBDEV_COMPOSITE` + `CDCACM_COMPOSITE` + `USBHIDDEV_COMPOSITE`，
-`COMPOSITE_IAD` **关**。
-
-结果：**HID 成功**。
+### 4.1 枚举
 
 ```
-OK    | USB 输入设备                          | USB\VID_2E8A&PID_1090&MI_02
-OK    | 符合 HID 标准的供应商定义设备          | HID\VID_2E8A&PID_1090&MI_02
-OK    | USB Composite Device                  | USB\VID_2E8A&PID_1090
-Error | USB 串行设备 (COM7)   FAILED_START    | USB\VID_2E8A&PID_1090&MI_00
-Error | RPFM SPFM Controller  FAILED_INSTALL  | USB\VID_2E8A&PID_1090&MI_01
+USB\VID_2E8A&PID_1090\0101                  USB Composite Device      OK
+USB\VID_2E8A&PID_1090&MI_00                 USB 串行设备 (COM7)        OK
+USB\VID_2E8A&PID_1090&MI_02                 HID 供应商定义设备          OK
 ```
 
-**这是 NuttX 的已知要求**：CDC 在复合设备里是**两个**接口（控制 + 数据），
-不配 IAD，Windows 会把它们当成两个无关设备，`usbser` 绑不上，
-控制接口 `FAILED_START`、数据接口（类 0x0A）`FAILED_INSTALL`。
+两把烧录（含从 BOOTSEL 回来）都是这个结果，没有一次失败。
 
-**含义很重要**：HID 这一半是通的——描述符、端点、枚举全对。
-坏的只是 CDC 那一半的 IAD。
+### 4.2 吞吐
 
-### 3.2 第二次：开 IAD
+```
+$ ./build/hidbench.exe 2
+frames=12889 fails=0  time=2.000 s
+  6444 frames/s  ->  96667 events/s (15/frame)  96667 writes/s
+with GetInputReport on every frame: 2989 frames/s -> 44836 writes/s
+```
 
-加 `CONFIG_COMPOSITE_IAD=y` 重编重烧。
+对照 v1.9（同板、同主机、同工具）：6230 帧/s。
+**NuttX 的实现反而快 3%，而且是 fails=0。**
 
-结果：**整块枚举失败**，Windows 只见一个
-`未知 USB 设备(设备描述符请求失败)`（`VID_0000&PID_0002`，`CM_PROB_FAILED_POST_START`），
-之后 30 秒内没有任何 `2E8A` 设备再出现。板子不再响应 COM 口。
+这个数同时否掉了"走 EP0 的 SET_REPORT 会不会太慢"这个担心：
+一帧 64 B，全速 12 Mbps，控制传输的额外开销在 6444 帧/s 的密度下根本没显形。
+
+### 4.3 反压链路
+
+```
+$ ./build/qprobe.exe
+level when idle: 0
+level after 2000 queued: 2000     （×6，一直是 2000）
+level after +12000 queued: 8191  (capacity is 8191)
+level after reset: 0
+```
+
+事件环 8192 项，`(g_head+1)%8192 == g_tail` 判满，所以可用 8191。
+数字全对，`rp23xx_hidrpfm.c` 的 push/used/reset 三条路径都是通的。
+
+### 4.4 免按键进出
+
+```
+nsh> reboot bootloader          →  H: 出现（卷标 RP2350）
+cp x.uf2 /h/nuttx.uf2           →  约 15 s 后新固件枚举
+./rp2350/tools/rpfm_bootsel.exe →  同样效果，且不需要 NSH
+```
 
 ---
 
-## 4. 我判断的原因（未验证）
+## 5. 还没做的
 
-`COMPOSITE_IAD` 会让 `cdcacm_mkcfgdesc()` 在 CDC 段前面插一个 8 字节 IAD
-（`cdcacm_desc.c:566`），并且 `length += sizeof(struct usb_iaddesc_s)` 也算进去了
-（`:584`）。`composite_initialize()` 用
-`devobj->compdesc.cfgdescsize` 累加出 `priv->cfgdescsize`（`composite.c:1072`），
-而 `cfgdescsize` 来自 `cdcacm_mkcfgdesc(NULL, NULL, ...)` 的返回值——**理论上自洽**。
+**HID 通了，但寄存器写还没到 SID 总线。** 现在的状态是：
 
-所以嫌疑按顺序：
+| 环节 | 状态 |
+|---|---|
+| HID 传输 + RPFM 帧解析 + CRC + seq 回显 | ✅ 通 |
+| 事件环 + 水位反压 + reset | ✅ 通 |
+| `CMD_SID_WRITE` / `CMD_SID_EVENTS` 解析进环 | ✅ 通（`g_writes` / `g_dropped` 可读） |
+| Core 1 定时消费事件 → PIO → 11 根总线 | ❌ 没有（NuttX 没有 PIO 驱动） |
 
-1. **`devinfo->ninterfaces` 与 IAD 的 `nifs` 不一致**。CDC 报 2，HID 报 1，
-   合计 3，配置描述符 `bNumInterfaces=3`。若 IAD 的 `nifs` 写成别的值，主机直接拒。
-2. **HID 接口的 `iif`**。我写的是 `devinfo->strbase + 1`，而
-   `composite_mkstrdesc()` 的匹配条件是 `id > strbase && id <= strbase + nstrings`
-   （`composite.c:408`）。`nstrings = 1` 时刚好命中，但只要 CDC 的 `nstrings`
-   把 `strbase` 推错一位，这个字符串索引就指向一个不存在的串，主机在
-   `GET_DESCRIPTOR(String)` 阶段失败 → 整体枚举失败。
-3. **端点号 9 / 10**。CDC 用 3/4/5，我放在 9/10。rp23xx 支持到 EP15，
-   DPSRAM 也够（7 个 64 字节缓冲 = 448 B，池是 4 KB），但仍应确认
-   `rp23xx_allocep()` 对 EP≥9 的 `used` 位图没有暗坑。
+所以现在跑 `spfmplayer`，帧能进来、能计数、能看水位，但**SID 芯片不会响**。
+下一件事是把裸机那套 `sid_hw.c` + `bus_sink.c` + `phi2.pio` 搬成 NuttX 的 PIO 驱动。
+它在 `rp2350/src/` 里是完整可用的，并且和三核契约（Core 1 独占硬件）绑在一起。
 
-**最省事的验证办法**：把 HID 的 `iif` 临时改成 0（"没有接口名字符串"），
-再烧一次。如果这样就枚举成功，原因就是第 2 条。
+顺带记一条：**NuttX 的 USB 现在没有失败代价了**（20 s 自动回 BOOTSEL + `CMD_BOOTSEL`），
+所以接下来搬 PIO 驱动时，哪怕再把枚举搞坏，也不会有"必须按键"的风险。
 
 ---
 
-## 5. 现在的板子状态与恢复
-
-**板子现在不枚举，必须按一次 BOOTSEL 键**（RPI-RP2 盘出现后）：
-
-```powershell
-cp nuttx-build\nuttx-recovery-cdc-only.uf2 H:\nuttx.uf2
-```
-
-或者回到上一个已发布的可用固件：
-
-```powershell
-cp nuttx-build\nuttx-usbnsh-hid.uf2 H:\nuttx.uf2
-```
-
-`nuttx-recovery-cdc-only.uf2` 是刚从同一个 NuttX 树编出来的纯 CDC 版本
-（540,672 B，md5 `5b121c26cf33903c4a5be44f5fbe2e37`），
-`CONFIG_USBDEV_COMPOSITE` / `CDCACM_COMPOSITE` / `USBHIDDEV*` / `COMPOSITE_IAD` 全关，
-行为和 v1.0 那版一样。
-
-**为什么这次免按键烧录不管用**：`reboot bootloader` 要靠 NSH 活着。
-枚举失败意味着 CDC 控制台从来没起来，主机也就无从发送命令。
-这是复合设备开发阶段的固有风险，不是 `reboot bootloader` 本身的问题。
-
-> 教训：以后改 USB 描述符，先用"只有 HID、没有 CDC"的配置验证描述符本身，
-> 再往复合设备里塞。单类设备坏了还有 HID 或 CDC 一条活路，复合设备坏了就是全黑。
-
----
-
-## 6. 补丁怎么打
-
-驱动不在仓库里（NuttX 树在 WSL 的 `/home/administrator/nuttx-ws`），
-所以放了一套幂等的补丁脚本：
-
-```
-nuttx-build/nuttx-patch/
-  include/nuttx/usb/hiddev.h
-  drivers/usbdev/hiddev.c
-  drivers/usbdev/hiddev_desc.c
-  drivers/usbdev/Kconfig.hiddev
-  boards/arm/rp23xx/common/src/rp23xx_hidrpfm.c
-
-nuttx-build/apply_hiddev.sh        # 复制 + 注册 Make.defs/Kconfig + 挂 bringup
-```
+## 6. 构建
 
 ```bash
-# 只打补丁
-wsl -d Ubuntu-24.04 bash /mnt/e/.../nuttx-build/apply_hiddev.sh
-
-# 打补丁并编译
-wsl -d Ubuntu-24.04 bash /mnt/e/.../nuttx-build/apply_hiddev.sh --build
+# Windows 侧（Git Bash），推补丁进 WSL 的 NuttX 树
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+wsl -d Ubuntu-24.04 -- bash /mnt/e/.../nuttx-build/tmp/apply.sh
+wsl -d Ubuntu-24.04 -- bash /mnt/e/.../nuttx-build/tmp/build.sh
 ```
 
-脚本对每一步都先 `grep` 再改，重复执行安全。
+`build.sh` 里的 `export PATH=/home/administrator/picotool/build:...` 不能省：
+`tools/Unix.mk:584` 在没有 picotool 时是 `***` 致命错误（退出码 2），不是警告。
+而且 **PATH 里不能带括号**，否则 WSL 的 bash 会报
+`syntax error near unexpected token '('` —— 所以 PATH 必须写死在脚本里，不能从 Windows 传进去。
+
+### 6.1 配置项
+
+| 配置 | 值 |
+|---|---|
+| `CONFIG_USBDEV_COMPOSITE` | y |
+| `CONFIG_COMPOSITE_IAD` | y |
+| `CONFIG_COMPOSITE_DEVICES` | 8 |
+| `CONFIG_CDCACM_COMPOSITE` | y |
+| `CONFIG_USBHIDDEV` | y |
+| `CONFIG_USBHIDDEV_BUFSIZE` | 64 |
+| `CONFIG_USBHIDDEV_COMPOSITE` | y |
+| `CONFIG_BOARDCTL_RESET` | y（`board_reset`） |
+| `CONFIG_BOARD_RESET_ON_ASSERT` | y（assert → 复位，不是卡死） |
+
+### 6.2 端点分配
+
+| 端点 | 用途 |
+|---|---|
+| EP0 | 控制（CDC 的 line coding + **HID 的全部下行 SET_REPORT**） |
+| EP3 IN | CDC 中断通知 |
+| EP4 IN / EP5 OUT | CDC 批量 |
+| EP9 IN | HID 中断（**配好了但从不 arm**，上行走 EP0） |
+
+EP10 是上一版给 interrupt OUT 留的，**现在空着**。别再加回去。
 
 ---
 
-## 7. 编译期踩到的两个坑
+## 7. 主机工具
 
-1. **`HIDDEV_IFDESC_LEN` 未定义**——我把宏写在 `hiddev_desc.c` 里但漏了定义，
-   编译器落在"未声明标识符"而不是"缺头文件"，容易误判成 include 问题。
-2. **`MIN` 未定义**——`nuttx/clock.h` 里只有 `MIN_PER_HOUR`，真正的 `MIN`
-   在 `sys/param.h`。`cdcacm.c` 能用是因为它间接包含了 `<sys/param.h>`。
+| 工具 | 用途 |
+|---|---|
+| `build/hidbench.exe [秒]` | 帧率上限 |
+| `build/qprobe.exe` | 水位/反压链路 |
+| `rp2350/tools/rpfm_bootsel.exe` | 免按键进 BOOTSEL |
+| `build/rpfm_fs.exe` | 文件传输（NuttX 上还没有对应的 FS 命令处理，会超时） |
+
+**注意**：Windows 允许几个进程同时打开同一个 HID collection，
+`HidD_GetInputReport()` 会把回执给先问的那个，所以不要并发跑两个工具。
+`rpfm_link.c` 用 seq 对不上来识别这种情况并明确报错，而不是把别人的数据当真。
 
 ---
 
-## 8. 下一步（按顺序）
+## 8. 三次"看起来像同一个问题"的排查记录
 
-1. **恢复板子**：按 BOOTSEL，写 `nuttx-recovery-cdc-only.uf2`。
-2. **单独验证 HID**：只开 `USBHIDDEV`（`USBDEV_COMPOSITE` 关），
-   确认 Windows 里 HID 设备正常、`hidbench.exe` 能打开它。
-   这一步不需要 CDC，也就没有 IAD 问题。
-3. **再复合**：把 HID 的 `iif` 设为 0 重试；成功就说明是字符串索引，
-   失败就往端点号 / IAD 长度上查。
-4. **接 SID 总线**：把 `rp2350/src/sid_hw.c` + `bus_sink.c` + `phi2.pio` 移植成
-   NuttX 的 PIO 驱动（`rp23xx_pio.c` 已存在，但要加 PIO 程序的装载接口），
-   然后把 `rp23xx_hidrpfm.c` 里的入队改成真正的总线写。
-5. **跑 `hidbench.exe`**：目标是接近裸机那套的 6846 帧/s。
+留着，免得下次再从同一个坑里掉进去。
+
+| 现象 | 当时的猜测 | 真相 |
+|---|---|---|
+| 无 IAD：HID 好，CDC `FAILED_START` | CDC 端点数不对 | **CDC 少了 Union 描述符** |
+| 开 IAD：整块 `VID_0000&PID_0002` | IAD 长度/字符串索引/端点号 | **HID 多了一个 OUT 端点** |
+| 开 IAD 后 30 s 完全没有 `2E8A` | 板子死了 | 板子活着，只是没枚举；**现在有 20 s 自动回 BOOTSEL** |
