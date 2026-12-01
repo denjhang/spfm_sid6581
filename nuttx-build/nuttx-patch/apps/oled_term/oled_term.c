@@ -160,72 +160,34 @@ static void compose(void)
     }
 }
 
-/* 只推变化的列段。
+/* 只推变化的页。
  *
- * 按页比对（memcmp 整页）已经能省掉大部分，但一页里只有一个字符变了
- * 也会重写 128 字节 = 130 次 I2C 事务。每次事务都让面板的驱动电流抖
- * 一下，连着发就是耳朵贴上去听到的那阵"咔"声。
+ * 曾经试过再细一层：扫到列级，只写连续变化的列段（一个字符 6 列），
+ * 想把事务数从 130 降到 8。**上板后出现裂开的不完整的字，已退回。**
+ * 原因不能确定，最可能是页地址模式的自动递增列在这些模块上不可靠：
+ * 先定一页一次写满 128 字节是对的（参考代码一直是这么做的），
+ * 但把一个页拆成几段、每段重新定列，段与段之间的落点会错位，
+ * 表现就是文字被横向切开。
  *
- * 所以扫到列级：找出连续变化的列段，每段只定位一次、只写这几个字节。
- * 打一个字符通常就是 6 列（一个 6x8 格子）；光标闪烁是 8 字节。
- * 没有任何列变化时一个字节都不发 —— 静止画面完全不产生 I2C 流量。
+ * 所以这里保持整页写：只跳过完全没变的页，变了的页整页重写。
  */
 
 static int push_diff(void)
 {
   uint8_t page;
-  int ntxn = 0;
+  int npushed = 0;
 
   for (page = 0; page < OT_OLED_PAGE_NUMBER; page++)
     {
-      int col = 0;
-
-      if (memcmp(s_shadow[page], s_fb[page], OT_OLED_COLUMN_NUMBER) == 0)
+      if (memcmp(s_shadow[page], s_fb[page], OT_OLED_COLUMN_NUMBER) != 0)
         {
-          continue;
-        }
-
-      while (col < OT_OLED_COLUMN_NUMBER)
-        {
-          int start;
-          int end;
-
-          /* 跳过相同的列 */
-
-          while (col < OT_OLED_COLUMN_NUMBER &&
-                 s_shadow[page][col] == s_fb[page][col])
-            {
-              col++;
-            }
-
-          if (col >= OT_OLED_COLUMN_NUMBER)
-            {
-              break;
-            }
-
-          start = col;
-
-          /* 吃掉这一段连续不同的列 */
-
-          while (col < OT_OLED_COLUMN_NUMBER &&
-                 s_shadow[page][col] != s_fb[page][col])
-            {
-              col++;
-            }
-
-          end = col - 1;
-
-          ot_oled_page_range(page, s_fb[page],
-                             (uint8_t)start, (uint8_t)end);
-
-          memcpy(&s_shadow[page][start], &s_fb[page][start],
-                 (size_t)(end - start + 1));
-
-          ntxn += 2 + (end - start + 1);   /* 2 条定位 + 数据 */
+          ot_oled_page(page, s_fb[page]);
+          memcpy(s_shadow[page], s_fb[page], OT_OLED_COLUMN_NUMBER);
+          npushed++;
         }
     }
 
-  return ntxn;
+  return npushed;
 }
 
 static void flush(void)
@@ -558,6 +520,19 @@ int main(int argc, char **argv)
   signal(SIGINT, term_signal);
   signal(SIGTERM, term_signal);
   signal(SIGHUP, term_signal);
+
+  /* 起手必须真清一次面板。
+   *
+   * 只靠 flush() 是不够的：清屏后 s_fb 和 s_shadow 都是全 0，
+   * 差异刷新会认为"没有任何变化"，一个字节都不发。于是上电后 GRAM 里的
+   * 随机内容、或者上一个 app（oled_console / 上一个 oled_term）留下的
+   * 字，会和新的文字叠在一起 —— 屏幕上就是"裂开的不完整的字"。
+   *
+   * ot_oled_clear() 是整屏 16 页全写 0，一次 2000 多个事务（约 50 ms），
+   * 只在启动时做一次；之后靠整页差异刷新。 */
+
+  ot_oled_clear();
+  memset(s_shadow, 0, sizeof(s_shadow));
 
   clear_screen();
   flush();
