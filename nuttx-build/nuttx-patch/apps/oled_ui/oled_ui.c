@@ -933,48 +933,44 @@ static uint32_t port_millis(void *ctx)
   return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
 
-/* 编码器转一格 = 把对应逻辑键按住 40 ms。
+static int s_enc_dbg;
+
+/* 编码器转格直接投事件，不走 read_keys 的掩码。
  *
- * LUMEN 的按键 FSM 要求一个掩码保持超过 LM_KEY_DEBOUNCE_MS(12 ms) 才认，
- * 只在一帧里闪一下会被当成抖动丢掉 —— 这就是上一版"旋钮完全没用"的原因。
- * SW 直接透传，3 键布局会自己按按住时长分辨 OK / BACK / 回主页。
+ * 掩码那条路要求"按住超过 12 ms 才算一次"，一圈 40 格就至少 480 ms，
+ * 快转时手上的格数被这个去抖窗口吃掉一大半 —— 这就是"灵敏度不高"。
+ *
+ * 四状态表本身已经把抖动滤掉了（只认合法的一步 + 累计两格才算一格），
+ * 所以这里没有理由再套一层 12 ms 去抖。直接 lm_ui_post 一格一个事件，
+ * 队列 16 深，一帧内连转三四格也不会丢。
  */
-
-static uint8_t  s_key_hold;
-static uint32_t s_key_until;
-static int      s_enc_dbg;
-
-static uint8_t port_keys(void *ctx)
+static void pump_encoder(void)
 {
-  uint32_t now = port_millis(ctx);
-  int step = enc_poll();
+  int step;
 
-  if (step != 0)
+  while ((step = enc_step_pop()) != 0)
     {
       if (s_enc_dbg)
         {
           printf("enc: step %d\n", step);
         }
 
-      s_key_hold  = (uint8_t)LM_KEYBIT(step > 0 ? LM_KEY_DOWN : LM_KEY_UP);
-      s_key_until = now + 60;
+      lm_ui_post(&s_ui, step > 0 ? LM_KEY_NEXT : LM_KEY_PREV, LM_PRESS);
     }
+}
 
-  if (s_key_hold != 0 && now >= s_key_until)
-    {
-      s_key_hold = 0;
-    }
+/* read_keys 只负责 SW：3 键布局按按住时长分辨 OK / BACK / 回主页。 */
+
+static uint8_t port_keys(void *ctx)
+{
+  (void)ctx;
 
   if (enc_sw_pressed())
     {
-      s_key_hold |= (uint8_t)LM_KEYBIT(LM_KEY_ENTER);
-    }
-  else
-    {
-      s_key_hold &= (uint8_t)~LM_KEYBIT(LM_KEY_ENTER);
+      return (uint8_t)LM_KEYBIT(LM_KEY_ENTER);
     }
 
-  return s_key_hold;
+  return 0;
 }
 
 static void port_flush(void *ctx, const uint8_t *fb, uint8_t pages)
@@ -992,7 +988,10 @@ static void port_contrast(void *ctx, uint8_t level)
 static void port_power(void *ctx, bool on)
 {
   (void)ctx;
-  (void)on;
+
+  /* 必须真的发 0xAE/0xAF：LUMEN 长按回主页会调 lm_sleep() 关面板，
+   * 不发命令的话屏停在最后一帧，看起来就和"卡死"一样。 */
+  sh1107_display(on ? 1 : 0);
 }
 
 /****************************************************************************
@@ -1102,7 +1101,7 @@ int main(int argc, char **argv)
     }
   else
     {
-      printf("oled_ui: encoder ready\n");
+      printf("oled_ui: encoder ready (sampled during I2C)\n");
     }
 
   memset(&port, 0, sizeof(port));
@@ -1123,11 +1122,14 @@ int main(int argc, char **argv)
 
     while (!s_quit)
       {
-        /* 5 ms 一帧：编码器是机械触点，一次转动只有几毫秒的边沿，
-         * 20 ms 轮询会把快速转动整个漏掉（旋钮"完全没用"就是这个原因）。
-         * 帧率提高后 LUMEN 的按键去抖仍然按 12 ms 判断，不受影响。 */
+        /* 编码器采样点有两处：刷屏时挂在 I2C 段之间（sh1107_page 里），
+         * 画面静止时靠下面这段忙采样。系统 tick 是 10 ms，usleep 拿不到
+         * 亚毫秒粒度，只能这么干；长度压在 500 µs，既能采到慢转的每个
+         * 中间态，又不至于把 CPU 全吃掉（那会饿死 USB 那几个工作线程）。 */
+        enc_burst_us(500);
+        pump_encoder();
+
         lm_ui_tick(&s_ui);
-        usleep(5 * 1000);
 
         if (s_dump && ++tick >= 50)
           {

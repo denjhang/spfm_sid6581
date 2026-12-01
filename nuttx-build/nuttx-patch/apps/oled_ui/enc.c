@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
+#include <time.h>
 #include <sys/ioctl.h>
 
 #include <nuttx/ioexpander/gpio.h>
@@ -229,4 +230,87 @@ int enc_poll(void)
 int enc_sw_pressed(void)
 {
   return read_pin(s_fd[2]) == 0;
+}
+
+/****************************************************************************
+ * 采样点：挂在刷屏的空隙里
+ *
+ * 为什么不能靠 sleep 做定时：这颗固件的系统 tick 是 10 ms
+ * （CONFIG_USEC_PER_TICK=10000），nxsched_usleep() 实际是
+ * ticksleep(USEC2TICK(usec))，所以 usleep(500) 被取整成 **0 个 tick**，
+ * 立刻返回；usleep(5000) 也是 1 个 tick = 10 ms。也就是说在这个系统上
+ * 根本拿不到亚毫秒的睡眠粒度，起一个"500 µs 采样线程"只会变成空转，
+ * 而单核情况下空转就是在偷 UI 的时间。
+ *
+ * 真正的空隙在刷屏里：一页 16 段 I2C，每段 200 µs 左右，段与段之间
+ * 刚好是采样点。所以 sh1107_page.c 每发一段之前调一次 enc_pump_hw()，
+ * 采样率自然变成 ~5 kHz，而且完全不占额外 CPU。
+ *
+ * 转得快时一格只有几百微秒的边沿，这个采样率的余量是十几倍。
+ ****************************************************************************/
+
+#define ENC_Q_LEN 32
+
+static int s_q[ENC_Q_LEN];
+static int s_q_head;      /* 生产者写 */
+static int s_q_tail;      /* 消费者写 */
+
+void enc_pump_hw(void)
+{
+  int step = enc_poll();
+
+  if (step == 0)
+    {
+      return;
+    }
+
+  int h = s_q_head;
+  int n = (h + 1) % ENC_Q_LEN;
+
+  if (n != s_q_tail)      /* 队列满就丢新的，绝不阻塞刷屏路径 */
+    {
+      s_q[h] = step;
+      s_q_head = n;
+    }
+}
+
+int enc_step_pop(void)
+{
+  int t = s_q_tail;
+  int v;
+
+  if (t == s_q_head)
+    {
+      return 0;
+    }
+
+  v = s_q[t];
+  s_q_tail = (t + 1) % ENC_Q_LEN;
+  return v > 0 ? 1 : -1;
+}
+
+/* 画面完全静止时没有刷屏，也就没有采样点，却恰恰是"慢慢转一格"的时候。
+ * 这段用 clock_gettime 做忙采样，长度由调用方给（主循环给 500 µs）。
+ *
+ * 循环里**不能**用 usleep 让出 CPU：这颗固件的 tick 是 10 ms，
+ * USEC2TICK 向上取整，usleep(50) 也会变成 1 个 tick = 10 ms，
+ * 一个"500 µs 采样窗"就膨胀成 10 ms，把主循环拖到 100 Hz。 */
+void enc_burst_us(int us)
+{
+  struct timespec ts;
+  int64_t end;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  end = (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000 + us;
+
+  for (;;)
+    {
+      enc_pump_hw();
+
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+      if ((int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000 >= end)
+        {
+          break;
+        }
+    }
 }

@@ -18,6 +18,7 @@
 
 #include <nuttx/i2c/i2c_master.h>
 
+#include "enc.h"
 #include "sh1107_page.h"
 
 #define OLED_ADDR   0x3c
@@ -25,6 +26,7 @@
 #define OLED_PAGES  16
 
 static int s_fd = -1;
+static int s_errors;
 
 static void txn2(uint8_t ctrl, uint8_t byte)
 {
@@ -79,6 +81,94 @@ static void cmd3(uint8_t a, uint8_t b)
   xfer.msgc = 1;
 
   ioctl(s_fd, I2CIOC_TRANSFER, (unsigned long)&xfer);
+}
+
+/* 一页 128 字节，分 16 段每次 8 个数据字节灌进去。
+ *
+ * 为什么不是一条 129 字节的大消息：rp23xx_i2c_send() 填 FIFO 时是
+ *
+ *     for (i = 0; i < msg->length - 1; i++)
+ *       while (!(i2c_reg_read(...STATUS) & TFNF)) ;
+ *
+ * 这个 while **没有超时**，看门狗只在写最后一个字节前才启动。硬件 FIFO 深度
+ * 是 16，只要消息长度 ≥ 18 就必须等硬件腾位置；从机一旦把 SCL 拉住，循环
+ * 永远不退出，应用直接挂死 —— 这就是"操作几次之后卡死"。
+ *
+ * 取 8 个数据字节（消息长 9）就永远填不满 FIFO，那条自旋一次都不会执行，
+ * 每一段都只走"启动看门狗 → 写最后一字节 → 等信号量"这条有超时的路径。
+ * 代价是一页 16 次 ioctl，仍比逐字节的 130 次少一个数量级。
+ */
+#define PAGE_CHUNK 8
+
+static void page_burst(uint8_t page, const uint8_t *src)
+{
+  struct i2c_msg_s msg;
+  struct i2c_transfer_s xfer;
+  uint8_t cmd[4];
+  uint8_t buf[1 + PAGE_CHUNK];
+  int off;
+
+  if (s_fd < 0)
+    {
+      return;
+    }
+
+  memset(&msg, 0, sizeof(msg));
+  msg.addr      = OLED_ADDR;
+  msg.frequency = 400000;
+  msg.flags     = 0;
+  xfer.msgv     = &msg;
+  xfer.msgc     = 1;
+
+  /* 页号 + 列地址 0，一条控制字节串搞定 */
+  cmd[0] = 0x00;
+  cmd[1] = (uint8_t)(0xb0 | page);
+  cmd[2] = 0x10;
+  cmd[3] = 0x00;
+
+  msg.buffer = cmd;
+  msg.length = 4;
+  if (ioctl(s_fd, I2CIOC_TRANSFER, (unsigned long)&xfer) < 0)
+    {
+      /* 总线这一轮已经不健康了，剩下的段不必再试 */
+      s_errors++;
+      return;
+    }
+
+  /* 数据按 16 字节一段；页地址模式会自动递增列 */
+  for (off = 0; off < OLED_COLS; off += PAGE_CHUNK)
+    {
+      int n = OLED_COLS - off;
+      int i;
+
+      if (n > PAGE_CHUNK)
+        {
+          n = PAGE_CHUNK;
+        }
+
+      buf[0] = 0x40;
+      for (i = 0; i < n; i++)
+        {
+          buf[1 + i] = src ? src[off + i] : 0x00;
+        }
+
+      /* 段与段之间就是采样点：此刻 CPU 在等 I2C，读两个 SIO 位不要钱。
+       * 一页 16 段 → 5 kHz 上下的采样率，转多快都不会漏格。 */
+      enc_pump_hw();
+
+      msg.buffer = buf;
+      msg.length = 1 + n;
+      if (ioctl(s_fd, I2CIOC_TRANSFER, (unsigned long)&xfer) < 0)
+        {
+          s_errors++;
+          return;
+        }
+    }
+}
+
+int sh1107_errors(void)
+{
+  return s_errors;
 }
 
 /* 参考代码的 25 条初始化命令，顺序一致 */
@@ -140,53 +230,51 @@ void sh1107_contrast(uint8_t v)
   cmd3(0x81, v);
 }
 
+/* 0xAE = 面板休眠（保持 GRAM），0xAF = 点亮。
+ * LUMEN 在"长按回主页"和自动休眠时会把 panel_power 关掉，如果不真的发
+ * 这条命令，屏会停在最后一帧不动 —— 看上去和卡死一模一样。 */
+void sh1107_display(int on)
+{
+  txn2(0x00, on ? 0xaf : 0xae);
+}
+
 void sh1107_clear(void)
 {
   uint8_t page;
-  uint8_t col;
 
   for (page = 0; page < OLED_PAGES; page++)
     {
-      txn2(0x00, (uint8_t)(0xb0 | page));
-      txn2(0x00, 0x10);
-      txn2(0x00, 0x00);
-
-      for (col = 0; col < OLED_COLS; col++)
-        {
-          txn2(0x40, 0x00);
-        }
+      page_burst(page, NULL);
     }
 }
 
-/* 只写 pages 位掩码里点到的页。整页 128 字节写满，一次定位。 */
+/* 只写 pages 位掩码里点到的页。整页 128 字节写满，一次定位。
+ *
+ * 连续失败 3 次就干脆停发：I2C 一旦进入"每笔都等满 20 ms 看门狗"的状态，
+ * 一页 16 笔 × 20 ms = 320 ms，整屏 16 页 5 秒，看上去就是应用死了，
+ * 而实际上主循环还在转。停发之后 app 保持响应，硬件修好再重启即可。 */
 void sh1107_flush_pages(const uint8_t *fb, uint8_t pages)
 {
   uint8_t p;
 
-  if (s_fd < 0)
+  if (s_fd < 0 || s_errors >= 3)
     {
       return;
     }
 
   for (p = 0; p < OLED_PAGES; p++)
     {
-      uint8_t col;
-      const uint8_t *src;
-
       if ((pages & (1u << p)) == 0)
         {
           continue;
         }
 
-      src = fb + (size_t)p * OLED_COLS;
+      page_burst(p, fb + (size_t)p * OLED_COLS);
 
-      txn2(0x00, (uint8_t)(0xb0 | p));
-      txn2(0x00, 0x10);
-      txn2(0x00, 0x00);
-
-      for (col = 0; col < OLED_COLS; col++)
+      if (s_errors >= 3)
         {
-          txn2(0x40, src[col]);
+          printf("sh1107: %d i2c errors, panel writes suspended\n", s_errors);
+          return;
         }
     }
 }
