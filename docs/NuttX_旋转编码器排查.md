@@ -227,3 +227,93 @@ bash nuttx-build/tmp/mkapp.sh encscan
 
 `rpfm_fs put` 的远端路径写成 `oled_ui`（不带 `/`）会返回 `LFS_ERR_INVAL`，
 必须写 `/oled_ui`。
+
+---
+
+## 9. 第二轮：有反应之后的"灵敏度低"和"动几次就卡死"
+
+第一轮修完之后旋钮能用了，但用户报了两个新症状。两个都不是编码器本身的问题。
+
+### 9.1 "要转得很快才有反应"
+
+三个原因叠在一起：
+
+**a. 采样点太少。** 主循环 `usleep(5*1000)` 想跑 200 Hz，但刷一页屏要 2 ms、
+一帧全刷要 30 ms，真实循环只有十几到几十赫兹。一格机械定位的边沿只持续
+几百微秒，10 ms 一次轮询中间三四个边沿整个丢掉。
+
+**b. 想用线程补采样，但补不了。** `CONFIG_USEC_PER_TICK=10000`，
+`nxsched_usleep()` 实际是 `nxsched_ticksleep(USEC2TICK(usec))`，而
+`USEC2TICK` 是**向上取整**：
+
+```c
+#define USEC2TICK(usec)  div_const_roundup(usec, USEC_PER_TICK)
+```
+
+所以 `usleep(500)` = 1 tick = **10 ms**。起一个"500 µs 采样线程"在单核上
+就是纯空转，只是偷 UI 的时间。
+
+**c. 12 ms 去抖窗口。** 事件走 `read_keys` 掩码时，LUMEN 的 FSM 要求掩码
+保持超过 `LM_KEY_DEBOUNCE_MS`(12 ms) 才认一次。一圈 40 格至少 480 ms。
+
+修法：
+
+- 采样点塞进刷屏路径 —— `sh1107_page.c` 每发一段 I2C 之前调 `enc_pump_hw()`。
+  一页 16 段 → **~5 kHz** 采样，而且不占额外 CPU（CPU 本来就在等 I2C）。
+- 画面静止时没有 I2C，用 `enc_burst_us(500)` 忙采样补上。
+  **循环里不能放 `usleep`**，理由同上：`usleep(50)` 也是 10 ms。
+- 编码器事件直接 `lm_ui_post(&s_ui, LM_KEY_NEXT/PREV, LM_PRESS)`，
+  绕开掩码那条 12 ms 去抖。四状态表本身就只认合法的一步、累计两格才算一格，
+  已经够稳，没必要再套一层时间窗。
+
+### 9.2 "操作几次之后卡死"
+
+真凶在 `rp23xx_i2c_send()`：
+
+```c
+for (i = 0; i < msg->length - 1; i++)
+  {
+    while (!(i2c_reg_read(priv, RP23XX_I2C_IC_STATUS_OFFSET)
+             & RP23XX_I2C_IC_STATUS_TFNF))
+      ;
+    ...
+  }
+
+/* 只有最后一个字节之前才启动看门狗 */
+wd_start(&priv->timeout, I2C_TIMEOUT, rp23xx_i2c_timeout, ...);
+```
+
+这个 `while` **没有超时**，看门狗在它之后才启动。硬件 FIFO 深度是
+`I2C_FIFO_MAX_SIZE 16`，所以：
+
+- 消息长度 ≥ 18 → 必然要等硬件腾位置 → 一旦从机拉住 SCL（屏掉电、总线毛刺、
+  某次 ACK 丢失），循环永不退出，**应用永久挂住**；
+- 逐字节的 `txn2()`（消息长 2）安全但太慢：一页 130 次 ioctl。
+
+折中：**每段 8 个数据字节**（消息长 9），永远填不满 FIFO，那条自旋一次都
+不执行，每段都有独立看门狗。一页 130 次 ioctl 降到 16 次，一帧全刷从
+2080 次降到 256 次。
+
+再加一道闸：连续 3 次 I2C 失败就停发面板写入。否则"每笔都等满 20 ms
+看门狗"会让一页 320 ms、整屏 5 秒，看着和死机一样，而主循环其实还在转。
+
+### 9.3 还有一个"看着像卡死"的假象
+
+`port_power()` 原来是个空函数。LUMEN 在长按回主页（`LM_KEY_BACK` +
+`LM_LONG`）时会 `lm_sleep()` 把面板关掉，因为我们没真的发 `0xAE`，
+屏幕就**停在最后一帧不动**，和卡死一模一样。现在真的发 `0xAF`/`0xAE`。
+
+### 9.4 验收
+
+```
+nsh> /mnt/xipfs/oled_ui --enc &
+enc: CLK=1 DT=0 SW=1
+oled_ui: encoder ready (sampled during I2C)
+oled_ui: 128x128 LUMEN, 5 carousel pages
+```
+
+- 慢转一格就动一格（不用快转）；
+- 连续转几十格不卡；
+- 长按回主页之后屏熄、短按能唤醒。
+
+上一轮那个 `--enc` 打印 `enc: step ±1` 的调试输出仍然保留，方便核对格数。
