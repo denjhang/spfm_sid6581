@@ -13,7 +13,7 @@ DEST=$APPS/examples/elf/tests/$NAME
 [ -d "$SRC" ] || { echo "no such app: $SRC"; exit 1; }
 
 mkdir -p "$DEST"
-cp "$SRC"/* "$DEST/"
+cp -a "$SRC"/. "$DEST"/
 
 # 每个 app 目录都要有自己的 Kconfig，否则 kconfig 生成 depend 规则时找不到
 # 目标，报 `No rule to make target 'depend'`。内容可以只有版权头。
