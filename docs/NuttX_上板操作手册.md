@@ -4,8 +4,11 @@
 > 所有数字都是 2026-12-01 在真板子上量到的，不是推测。
 >
 > 板子：RP2350A / Pico 2 / 16 MB Boya BY25Q128AS
-> 当前固件：`nuttx-build/nuttx-usbnsh-nohb.uf2`（551,424 B，
-> md5 `37d2c51e8b1813b60a5573a1024eb052`，编于 `Dec 1 2026 01:31:54`）
+> 当前固件：`nuttx-build/nuttx-usbnsh-all.uf2`（640,512 B，
+> md5 `9bda20a6dac66afef371fa1ee440a4e8`，全外设版，53 个设备节点）
+>
+> **传文件只走 HID（`build\rpfm_fs.exe`），禁止用串口 `dd`。**
+> 串口只发命令、看打印；拿它灌二进制会把控制台写死，只能重新烧录恢复。
 
 ---
 
@@ -221,8 +224,8 @@ nsh> nuttx-xipfs -n /mnt/xipfs
 
 | 文件 | md5 | 有什么 |
 |---|---|---|
-| `nuttx-build/nuttx-usbnsh-all.uf2` | `7be8ed4c…` | **现行**：GPIO/I2C/WS2812/ELF 全开，无心跳灯 |
-| `nuttx-build/nuttx-usbnsh-nohb.uf2` | `37d2c51e…` | 上一版，板子上曾跑过这个，无 GPIO 设备 |
+| `nuttx-build/nuttx-usbnsh-all.uf2` | `9bda20a6…` | **现行**：53 个设备节点全开，无心跳灯 |
+| `nuttx-build/nuttx-usbnsh-nohb.uf2` | `37d2c51e…` | 上一版，只有 GPIO/I2C/WS2812/ELF，12 个节点 |
 | `backup/uf2/nuttx-v1.3-heartbeat.uf2` | `4dc10628…` | 有心跳灯，无 GPIO 设备 |
 | `backup/uf2/rp2350-baremetal-v1.9.uf2` | — | 裸机，能播 SID，不能热加载 |
 

@@ -90,9 +90,25 @@ undefined: exit, get_environ_ptr, printf, puts
 
 ---
 
-## 3. 传输：走 CDC-ACM 裸字节，不是 XMODEM
+## 3. 传输：**用 HID，不要用串口**
 
-### 3.1 可用方法（唯一实测通过）
+> **2026-12-01 起这是硬规定：禁止用串口（`dd if=/dev/console`）传文件。**
+> 一次没传够字节，`dd` 就永远等不满，NSH 被挂住，所有命令只剩本地回显，
+> 看起来跟板子死了一样（实测发生过，只能重新烧录恢复）。
+>
+> 正确工具是 `build/rpfm_fs.exe`，走 HID 通道，和 COM7 完全无关：
+>
+> ```
+> rpfm_fs put <本地> <远程>
+> rpfm_fs run <远程 ELF>
+> rpfm_fs ls /   get   rm   mkdir   stat
+> ```
+>
+> 详见 [`NuttX_屏幕应用_使用说明.md`](NuttX_屏幕应用_使用说明.md) §1。
+>
+> 下面 §3.1 的 `dd` 流程是 HID 文件通道做出来之前的历史记录，**只作踩坑档案保留，不要再执行**。
+
+### 3.1 历史方法（已弃用，勿用）
 
 板端：
 
@@ -381,9 +397,22 @@ nsh> mount
   /proc type procfs
 ```
 
-### 10.3 传文件（当前唯一可用的方式）
+### 10.3 传文件（**禁止串口，用 HID**）
 
-板端先摆好接收端，主机再把原始字节整块灌进去：
+> **2026-12-01 起：禁止用 `dd if=/dev/console` 传文件。**
+> 传不够字节时 `dd` 会永远挂住，把整个 NSH 控制台写死，只能重新烧录恢复。
+>
+> 唯一正确姿势：
+>
+> ```powershell
+> .\build\rpfm_fs.exe put .\xxx.elf /xxx
+> .\build\rpfm_fs.exe run /xxx
+> ```
+>
+> 详见 [`NuttX_屏幕应用_使用说明.md`](NuttX_屏幕应用_使用说明.md) §1。
+> 下面的 `dd` 流程是历史记录，**不要再执行**。
+
+历史方法（已弃用）：板端先摆好接收端，主机再把原始字节整块灌进去：
 
 ```
 nsh> rm /mnt/xipfs/foo

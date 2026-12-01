@@ -1,19 +1,17 @@
 /****************************************************************************
- * oled_console.c - SH1107 128x128 text console, as a hot-loaded ELF app
+ * oled_console.c - SH1107 128x128 文本控制台（热加载 ELF app）
  *
- * Everything the screen does lives in this file.  Nothing here needs a
- * firmware reflash: change the font, the line width, the scroll direction or
- * the rotation and you rebuild this 4 KB module, put it on the board and run
- * it.  The firmware only provides /dev/i2c0.
+ * 显示驱动在 sh1107.c，那是参考代码的逐行移植：每次 I2C 事务只发一个
+ * 数据字节，和 C51 / STM32 / Arduino 三份参考完全一致。
  *
- * Usage:
+ * 这个文件只负责：把文本按 21 列折行、只显示最后 16 行、把字写进
+ * 16 个页缓冲，然后整页整页地推给面板。
  *
- *   oled_console                      built-in demo text, rotation 0
- *   oled_console <file>               display a file, rotation 0
- *   oled_console <file> <rot>         rotation 0 / 90 / 180 / 270
- *
- * Rotation is a runtime argument on purpose.  It is the thing you change
- * most often while mounting a panel, and it must not cost a rebuild.
+ * 用法：
+ *   oled_console                  内置示例文本，旋转 0
+ *   oled_console <file>           显示文件，旋转 0
+ *   oled_console <file> <rot>     旋转 0 / 90 / 180 / 270
+ *   oled_console --test           自检图案：每页一条横线 + 页号
  ****************************************************************************/
 
 #include <stdio.h>
@@ -22,92 +20,31 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
-#include <sys/ioctl.h>
 
-#include <nuttx/i2c/i2c_master.h>
-
+#include "sh1107.h"
 #include "oled_font.h"
 
 /****************************************************************************
- * Geometry
+ * 几何：5x7 字形放在 6x8 的格子里
  ****************************************************************************/
-
-#define OLED_ADDR    0x3c
-#define OLED_W       128
-#define OLED_PAGES   16
-#define OLED_FB_LEN  (OLED_PAGES * OLED_W)
-
-/* 5x7 glyph in a 6x8 cell: 128/6 = 21 columns, 128/8 = 16 rows. */
 
 #define CELL_W       6
 #define CELL_H       8
-#define COLS         (OLED_W / CELL_W)      /* 21 */
-#define ROWS         (OLED_W / CELL_H)      /* 16 */
-
-/* Scrollback: enough history that a long log keeps its last screenful. */
+#define COLS         (OLED_COLUMN_NUMBER / CELL_W)   /* 21 */
+#define ROWS         (OLED_LINE_NUMBER / CELL_H)     /* 16 */
 
 #define MAX_LINES    64
 #define LINE_LEN     40
 
-/****************************************************************************
- * State (static: the ELF task stack is 2 KB)
- ****************************************************************************/
-
-static int      s_fd = -1;
-static int      s_rot;                      /* 0 / 90 / 180 / 270 */
-static uint8_t  s_fb[OLED_FB_LEN];
-static uint8_t  s_shadow[OLED_FB_LEN];
+static int      s_rot;
+static uint8_t  s_fb[OLED_PAGE_NUMBER][OLED_COLUMN_NUMBER];
 static char     s_lines[MAX_LINES][LINE_LEN];
 static int      s_nlines;
 
 /****************************************************************************
- * Transport
- ****************************************************************************/
-
-static int oled_write(const uint8_t *buf, size_t len)
-{
-  struct i2c_msg_s msg;
-  struct i2c_transfer_s xfer;
-
-  memset(&msg, 0, sizeof(msg));
-
-  msg.addr      = OLED_ADDR;
-  msg.frequency = 400000;    /* must be non-zero, see the baseline doc */
-  msg.flags     = 0;
-  msg.buffer    = (uint8_t *)buf;
-  msg.length    = len;
-
-  xfer.msgv = &msg;
-  xfer.msgc = 1;
-
-  return ioctl(s_fd, I2CIOC_TRANSFER, (unsigned long)&xfer);
-}
-
-static int oled_cmd(uint8_t c)
-{
-  uint8_t b[2] = { 0x00, c };
-  return oled_write(b, 2);
-}
-
-static int oled_page(uint8_t page, const uint8_t *d)
-{
-  static uint8_t buf[1 + OLED_W];
-
-  oled_cmd((uint8_t)(0xb0 | page));
-  oled_cmd((uint8_t)(0x10 | 0));
-  oled_cmd((uint8_t)(0x00 | 0));
-
-  buf[0] = 0x40;
-  memcpy(buf + 1, d, OLED_W);
-  return oled_write(buf, 1 + OLED_W);
-}
-
-/****************************************************************************
- * Drawing: logical (x,y) -> physical (page,col,bit)
+ * 逻辑坐标 -> 物理 (page, col, bit)
  *
- * The logical canvas is always 128x128 with text running left to right.  The
- * rotation maps that onto the panel, so mounting the panel in another
- * orientation is a command-line argument rather than a code change.
+ * 逻辑画布永远是 128x128、文字从左到右。旋转只影响落点，不改排版。
  ****************************************************************************/
 
 static void set_pixel(int x, int y)
@@ -116,7 +53,7 @@ static void set_pixel(int x, int y)
   int col;
   int bit;
 
-  if (x < 0 || x >= OLED_W || y < 0 || y >= OLED_W)
+  if (x < 0 || x >= OLED_COLUMN_NUMBER || y < 0 || y >= OLED_LINE_NUMBER)
     {
       return;
     }
@@ -125,20 +62,20 @@ static void set_pixel(int x, int y)
     {
       case 90:
         page = x >> 3;
-        col  = OLED_W - 1 - y;
+        col  = OLED_COLUMN_NUMBER - 1 - y;
         bit  = x & 7;
         break;
 
       case 180:
-        page = (OLED_W - 1 - y) >> 3;
-        col  = OLED_W - 1 - x;
-        bit  = (OLED_W - 1 - y) & 7;
+        page = (OLED_LINE_NUMBER - 1 - y) >> 3;
+        col  = OLED_COLUMN_NUMBER - 1 - x;
+        bit  = (OLED_LINE_NUMBER - 1 - y) & 7;
         break;
 
       case 270:
-        page = (OLED_W - 1 - x) >> 3;
+        page = (OLED_COLUMN_NUMBER - 1 - x) >> 3;
         col  = y;
-        bit  = (OLED_W - 1 - x) & 7;
+        bit  = (OLED_COLUMN_NUMBER - 1 - x) & 7;
         break;
 
       default:
@@ -148,14 +85,13 @@ static void set_pixel(int x, int y)
         break;
     }
 
-  if (page < 0 || page >= OLED_PAGES || col < 0 || col >= OLED_W)
+  if (page < 0 || page >= OLED_PAGE_NUMBER ||
+      col < 0 || col >= OLED_COLUMN_NUMBER)
     {
       return;
     }
 
-  /* Page mode: each byte is 8 vertical pixels, bit 0 at the top. */
-
-  s_fb[page * OLED_W + col] |= (uint8_t)(1u << bit);
+  s_fb[page][col] |= (uint8_t)(1u << bit);
 }
 
 static void draw_char(int x, int y, char c)
@@ -166,7 +102,7 @@ static void draw_char(int x, int y, char c)
 
   if (idx < 0)
     {
-      return;                 /* unknown glyph draws nothing, never a block */
+      return;                 /* 表外字符画空白，绝不画实心块 */
     }
 
   for (col = 0; col < 5; col++)
@@ -196,22 +132,12 @@ static void draw_line(int x, int y, const char *s, int maxchars)
 }
 
 /****************************************************************************
- * Text model: wrap into s_lines, keep only the last ROWS for display
+ * 文本模型：折行存进 s_lines
  ****************************************************************************/
-
-static void push_char_to_lines(int idx, int pos, char c)
-{
-  if (idx < MAX_LINES && pos < LINE_LEN - 1)
-    {
-      s_lines[idx][pos] = c;
-      s_lines[idx][pos + 1] = '\0';
-    }
-}
 
 static void add_text(const char *text)
 {
   int idx = 0;
-  int pos = 0;
   int col = 0;
 
   s_nlines = 0;
@@ -233,18 +159,10 @@ static void add_text(const char *text)
               idx++;
             }
 
-          pos = 0;
           col = 0;
-
-          if (idx < MAX_LINES)
-            {
-              s_lines[idx][0] = '\0';
-            }
-
+          s_lines[idx][0] = '\0';
           continue;
         }
-
-      /* Wrap: a full line starts a new one, preserving the character. */
 
       if (col >= COLS)
         {
@@ -253,109 +171,62 @@ static void add_text(const char *text)
               idx++;
             }
 
-          pos = 0;
           col = 0;
-
-          if (idx < MAX_LINES)
-            {
-              s_lines[idx][0] = '\0';
-            }
+          s_lines[idx][0] = '\0';
         }
 
-      push_char_to_lines(idx, pos, c);
-      pos++;
+      if (col < LINE_LEN - 1)
+        {
+          s_lines[idx][col]     = c;
+          s_lines[idx][col + 1] = '\0';
+        }
+
       col++;
     }
 
   s_nlines = idx + 1;
-  if (s_nlines > MAX_LINES)
-    {
-      s_nlines = MAX_LINES;
-    }
 }
 
 /****************************************************************************
- * Init
+ * 屏幕：整页推送
  ****************************************************************************/
 
-static int oled_init(void)
+static void push_all(void)
 {
-  static const uint8_t seq[] =
-  {
-    0xae,
-    0xd5, 0x50,
-    0xa8, 0x7f,
-    0xd3, 0x00,
-    0x40,
-    0x8d, 0x14,       /* charge pump: without this the panel is black */
-    0x20, 0x02,
-    0xa0,
-    0xc0,
-    0xda, 0x12,
-    0x81, 0x7f,
-    0xd9, 0x22,
-    0xdb, 0x37,
-    0xa4,
-    0xa6,
-    0xaf,
-  };
+  uint8_t page;
 
-  size_t i;
-
-  s_fd = open("/dev/i2c0", O_RDWR);
-  if (s_fd < 0)
+  for (page = 0; page < OLED_PAGE_NUMBER; page++)
     {
-      printf("oled_console: open /dev/i2c0 failed: %d\n", errno);
-      return -1;
+      oled_page(page, s_fb[page]);
     }
-
-  for (i = 0; i < sizeof(seq); i++)
-    {
-      if (oled_cmd(seq[i]) < 0)
-        {
-          printf("oled_console: init cmd %zu failed: %d\n", i, errno);
-          close(s_fd);
-          s_fd = -1;
-          return -1;
-        }
-    }
-
-  return 0;
 }
 
 /****************************************************************************
- * Push: only send pages whose bytes actually changed
+ * 自检图案：每页全亮，只在该页第 page*8 列留一条暗缝。
+ *
+ * 16 页各有一条暗缝，位置从第 0 列等差排到第 120 列。屏上是 16 条宽带，
+ * 每条带里一道缺口 —— 缺口位置和页号一致就说明页寻址全对；某两页缺口
+ * 跑错位置、或者某条带宽窄不一，就是那一页的数据没写完整。
  ****************************************************************************/
 
-static int push_frame(void)
+static void draw_selftest(void)
 {
-  int page;
-  int sent = 0;
+  uint8_t page;
+  uint8_t column;
 
-  for (page = 0; page < OLED_PAGES; page++)
+  for (page = 0; page < OLED_PAGE_NUMBER; page++)
     {
-      const uint8_t *src = s_fb + page * OLED_W;
-      uint8_t *shadow = s_shadow + page * OLED_W;
-
-      if (memcmp(shadow, src, OLED_W) == 0)
+      for (column = 0; column < OLED_COLUMN_NUMBER; column++)
         {
-          continue;
+          s_fb[page][column] = 0xff;
         }
 
-      if (oled_page((uint8_t)page, src) < 0)
-        {
-          return -1;
-        }
-
-      memcpy(shadow, src, OLED_W);
-      sent++;
+      s_fb[page][page * 8] = 0x00;
     }
-
-  return sent;
 }
 
 /****************************************************************************
- * Input
+ * main
  ****************************************************************************/
 
 static int read_file(const char *path, char *out, int cap)
@@ -389,10 +260,15 @@ static int read_file(const char *path, char *out, int cap)
 int main(int argc, char **argv)
 {
   static char text[MAX_LINES * LINE_LEN];
+  int test = 0;
   int first;
   int i;
 
-  if (argc > 2)
+  if (argc > 1 && strcmp(argv[1], "--test") == 0)
+    {
+      test = 1;
+    }
+  else if (argc > 2)
     {
       int r = atoi(argv[2]);
 
@@ -402,73 +278,82 @@ int main(int argc, char **argv)
         }
     }
 
-  if (argc > 1)
-    {
-      int n = read_file(argv[1], text, sizeof(text));
-
-      if (n < 0)
-        {
-          printf("oled_console: %s: %d\n", argv[1], -n);
-          return 1;
-        }
-
-      printf("oled_console: read %d bytes from %s\n", n, argv[1]);
-    }
-  else
-    {
-      snprintf(text, sizeof(text),
-               "NuttX on RP2350\n"
-               "SH1107 128x128 via /dev/i2c0\n"
-               "\n"
-               "This text is long on purpose so that wrapping and scrolling "
-               "can be seen: it keeps going past the end of the line and past "
-               "the bottom of the screen.\n"
-               "\n"
-               "rotation is an argument\n"
-               "try: oled_console /mnt/xipfs/ps 90\n"
-               "     oled_console /mnt/xipfs/ps 180\n"
-               "     oled_console /mnt/xipfs/ps 270\n"
-               "\n"
-               "end of demo\n");
-    }
-
-  add_text(text);
-
   if (oled_init() < 0)
     {
       return 1;
     }
 
-  memset(s_fb, 0, sizeof(s_fb));
-  memset(s_shadow, 0, sizeof(s_shadow));
-
-  /* Show the last ROWS lines: that is the scroll, done at compose time so it
-   * is cheap and has no scroll artefacts to debug.
-   */
-
-  first = s_nlines > ROWS ? s_nlines - ROWS : 0;
-
-  for (i = 0; i < ROWS; i++)
+  if (test)
     {
-      int li = first + i;
+      printf("oled_console: selftest, 16 pages of 0xff\n");
 
-      if (li < s_nlines)
+      /* 先用参考代码的 OLED_full 铺满，再整页推自检图案。
+       * 两件事分开做，谁出问题一眼能分辨。 */
+
+      oled_full();
+      sleep(1);
+      oled_clear();
+      sleep(1);
+
+      draw_selftest();
+      push_all();
+    }
+  else
+    {
+      if (argc > 1)
         {
-          draw_line(0, i * CELL_H, s_lines[li], COLS);
+          int n = read_file(argv[1], text, sizeof(text));
+
+          if (n < 0)
+            {
+              printf("oled_console: %s: %d\n", argv[1], -n);
+              oled_close();
+              return 1;
+            }
         }
+      else
+        {
+          snprintf(text, sizeof(text),
+                   "NuttX on RP2350\n"
+                   "SH1107 128x128 via /dev/i2c0\n"
+                   "\n"
+                   "This text is long on purpose so that wrapping and "
+                   "scrolling can be seen: it keeps going past the end of "
+                   "the line and past the bottom of the screen.\n"
+                   "\n"
+                   "rotation is an argument\n"
+                   "try: oled_console /mnt/xipfs/ps 90\n"
+                   "     oled_console /mnt/xipfs/ps 180\n"
+                   "     oled_console /mnt/xipfs/ps 270\n"
+                   "\n"
+                   "end of demo\n");
+        }
+
+      add_text(text);
+
+      memset(s_fb, 0, sizeof(s_fb));
+
+      /* 只显示最后 ROWS 行 —— 滚动在排版时就算好，没有运行期滚动逻辑 */
+
+      first = s_nlines > ROWS ? s_nlines - ROWS : 0;
+
+      for (i = 0; i < ROWS; i++)
+        {
+          int li = first + i;
+
+          if (li < s_nlines)
+            {
+              draw_line(0, i * CELL_H, s_lines[li], COLS);
+            }
+        }
+
+      oled_clear();
+      push_all();
+
+      printf("oled_console: rot=%d lines=%d shown=%d\n",
+             s_rot, s_nlines, s_nlines - first);
     }
 
-  i = push_frame();
-  if (i < 0)
-    {
-      printf("oled_console: push failed: %d\n", errno);
-      close(s_fd);
-      return 1;
-    }
-
-  printf("oled_console: rot=%d lines=%d shown=%d pages=%d\n",
-         s_rot, s_nlines, s_nlines - first, i);
-
-  close(s_fd);
+  oled_close();
   return 0;
 }

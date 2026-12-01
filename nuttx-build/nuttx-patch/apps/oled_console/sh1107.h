@@ -1,0 +1,51 @@
+/* sh1107.h - SH1107 128x128 I2C 显示驱动（照抄参考代码的结构）
+ *
+ * 参考：refs/rp2350/模块-4针蓝板模块-SH1107/1.5寸4针参考代码/
+ *       1.5GME128128-01-IIC4P/{C51,STM32,Arduino}
+ *
+ * 那份参考代码的发送原语是：
+ *     OLED_send_cmd(c)  -> I2C 事务 (0x00, c)
+ *     OLED_send_data(d) -> I2C 事务 (0x40, d)
+ *     Column_set(col)   -> 0x10|(col>>4) 然后 0x00|(col&0x0f)
+ *     Page_set(page)    -> 0xb0|page
+ *     OLED_init()       -> 依次发 25 条命令
+ *
+ * 关键：**每个字节都是独立的一次 I2C 事务**，不攒长包。
+ * NuttX 的 rp23xx I2C 驱动给每次传输挂了 20 ms 看门狗
+ * （rp23xx_i2c.c:58 `I2C_TIMEOUT (20*1000/CONFIG_USEC_PER_TICK)`），
+ * 一页 129 字节的长包一旦超时就整包 STOP 掉，页只写进前半截，
+ * 屏幕上就出现"文字被横切成两半"。参考代码天然不会踩这个坑。
+ */
+#ifndef RPFM_SH1107_H
+#define RPFM_SH1107_H
+
+#include <stdint.h>
+
+#define OLED_ADDR            0x3c
+#define OLED_COLUMN_NUMBER   128
+#define OLED_LINE_NUMBER     128
+#define OLED_PAGE_NUMBER     (OLED_LINE_NUMBER / 8)
+#define OLED_COLUMN_OFFSET   0
+#define OLED_LINE_OFFSET     0
+
+/* 打开 /dev/i2c0 并跑完 25 条初始化命令。成功返回 0。 */
+int oled_init(void);
+
+/* 关掉设备节点。 */
+void oled_close(void);
+
+/* 参考代码的同名原语。 */
+void oled_send_cmd(uint8_t cmd);
+void oled_send_data(uint8_t data);
+void column_set(uint8_t column);
+void page_set(uint8_t page);
+
+/* 整屏清零 / 整屏点亮。 */
+void oled_clear(void);
+void oled_full(void);
+
+/* 一页写满 128 字节：先 Page_set(page) + Column_set(0)，再逐字节 send_data。
+ * 这是参考代码 Picture_display() 的单页版本。 */
+void oled_page(uint8_t page, const uint8_t *data);
+
+#endif /* RPFM_SH1107_H */

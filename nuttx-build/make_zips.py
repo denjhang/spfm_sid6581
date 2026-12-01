@@ -1,18 +1,17 @@
-"""打包 nuttx-v1.4 的 bin 与 src 两个 zip。
+"""打包 nuttx-v1.6 的 bin 与 src 两个 zip。
 
-nuttx-v1.5：所有外设一次开全
-  - 一次性开好底层：GPIO 字符设备（27 条线）、I2C0（20/17）、
-    WS2812（16，4 颗）、ELF 内核符号表（799 项）
-  - 板载灯永久熄灭（LED_STACKCREATED 从 1 改 0 + 早初始化拉低）
-  - 七个热加载 ELF app：hello / gpiotest / oled / gpiodump / ledoff / ledprobe / watch
-  - SH1107 128x128 屏走 /dev/i2c0，已点亮 16 页
-  - 三份新文档：底层基线、热加载应用开发指南、板载灯与 WS2812 关闭
+nuttx-v1.6：屏幕字形残缺修好
+  - SH1107 驱动改成参考代码的逐字节 I2C 事务（一页 128 次 2 字节传输）
+  - 新增 sh1107.c / sh1107.h，照抄 refs 里 C51/STM32/Arduino 三份参考的发送原语
+  - oled_console 增加 --test 自检图案（16 页全亮 + 每页一道等距竖缝）
+  - 新增两份文档：屏幕应用使用说明、字形残缺定位
+  - 全文档写明「禁止用串口传文件，一律走 HID rpfm_fs.exe」
 """
 import os
 import zipfile
 
 ROOT = r"E:\working\zcode-projects\spfm_sid6581"
-TAG = "nuttx-v1.5"
+TAG = "nuttx-v1.6"
 
 OUT_BIN = os.path.join(ROOT, f"spfm_sid6581-{TAG}-bin.zip")
 OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
@@ -66,6 +65,8 @@ SKIP_EXT = {".o", ".obj", ".a", ".elf", ".uf2", ".bin", ".hex",
 SKIP_NAMES = {"__pycache__", ".git"}
 
 DOCS_BIN = (
+    "docs/NuttX_屏幕应用_使用说明.md",
+    "docs/NuttX_屏幕驱动_字形残缺定位.md",
     "docs/NuttX_外设全开清单.md",
     "docs/NuttX_底层一次性基线.md",
     "docs/NuttX_热加载应用开发指南.md",
