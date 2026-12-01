@@ -37,6 +37,15 @@ BIN_FILES = [
     ("nuttx-build/tmp/ledprobe.elf",            "apps/ledprobe"),
     ("nuttx-build/tmp/watch.elf",               "apps/watch"),
     ("nuttx-build/tmp/oled_console.elf",        "apps/oled_console"),
+    # 上位机工具的源码，跟着 bin 包一起发，拿到就能自己重编
+    ("rp2350/tools/rpfm_link.h",                "host-src/rpfm_link.h"),
+    ("rp2350/tools/rpfm_link.c",                "host-src/rpfm_link.c"),
+    ("rp2350/tools/rpfm_fs.c",                  "host-src/rpfm_fs.c"),
+    ("rp2350/tools/rpfm_bootsel.c",             "host-src/rpfm_bootsel.c"),
+    ("rp2350/tools/hidbench.c",                 "host-src/hidbench.c"),
+    ("rp2350/tools/qprobe.c",                   "host-src/qprobe.c"),
+    ("rp2350/scripts/build_host.sh",            "host-src/build_host.sh"),
+    ("rp2350/scripts/build_probes.sh",          "host-src/build_probes.sh"),
 ]
 
 # 源码：只要 NuttX 移植层与协议实现，不含 NuttX 本体（在 WSL 里）也不含 refs
@@ -54,10 +63,15 @@ SRC_FILES = [
     "nuttx-build/tmp/rebuild.sh",
     "nuttx-build/tmp/buildall.sh",
     "nuttx-build/tmp/inventory.sh",
+    # 上位机工具：源码 + 一键重编脚本
     "rp2350/tools/rpfm_link.c",
     "rp2350/tools/rpfm_link.h",
     "rp2350/tools/rpfm_fs.c",
     "rp2350/tools/rpfm_bootsel.c",
+    "rp2350/tools/hidbench.c",
+    "rp2350/tools/qprobe.c",
+    "rp2350/scripts/build_host.sh",
+    "rp2350/scripts/build_probes.sh",
 ]
 
 SKIP_EXT = {".o", ".obj", ".a", ".elf", ".uf2", ".bin", ".hex",
@@ -65,6 +79,8 @@ SKIP_EXT = {".o", ".obj", ".a", ".elf", ".uf2", ".bin", ".hex",
 SKIP_NAMES = {"__pycache__", ".git"}
 
 DOCS_BIN = (
+    "docs/NuttX_应用开发全流程.md",
+    "docs/NuttX_HID文件通道.md",
     "docs/NuttX_屏幕应用_使用说明.md",
     "docs/NuttX_屏幕驱动_字形残缺定位.md",
     "docs/NuttX_外设全开清单.md",
