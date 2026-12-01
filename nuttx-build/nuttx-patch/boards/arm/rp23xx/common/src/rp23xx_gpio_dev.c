@@ -445,6 +445,17 @@ int rp23xx_gpio_dev_initialize(void)
       g_rp23xx_gpio[i].intrmode      = RP23XX_GPIO_INTR_EDGE_HIGH;
 
       ret = gpio_pin_register(&g_rp23xx_gpio[i].gpio, i);
+      if (ret == -EEXIST)
+        {
+          /* The board's own src/rp23xx_gpio.c registers a handful of pins
+           * (output 25, input 6, interrupt 14 on this board) before we run.
+           * Those already answer /dev/gpioN, so the line is covered; carry on
+           * rather than abandoning the whole port at the first collision.
+           */
+
+          continue;
+        }
+
       if (ret < 0)
         {
           gpioerr("ERROR: failed to register /dev/gpio%d: %d\n", i, ret);
