@@ -115,6 +115,39 @@ void page_set(uint8_t page)
   oled_send_cmd((uint8_t)(0xb0 | page));
 }
 
+/* 一条带参数的命令，一次事务发完。
+ * 参考代码是 send_cmd(0x81) + send_cmd(0x7f) 两次事务，这里合成
+ * [0x00, 0x81, 0x7f] 一次 —— 3 字节约 68 µs @400 kHz。
+ * 只对"命令 + 紧跟一个参数"的成对命令有效（0x81 对比度、0xd5 时钟分频等）。 */
+
+void oled_cmd3(uint8_t cmd, uint8_t arg)
+{
+  struct i2c_msg_s msg;
+  struct i2c_transfer_s xfer;
+  uint8_t buf[3];
+
+  if (s_fd < 0)
+    {
+      return;
+    }
+
+  buf[0] = 0x00;
+  buf[1] = cmd;
+  buf[2] = arg;
+
+  memset(&msg, 0, sizeof(msg));
+  msg.addr      = OLED_ADDR;
+  msg.frequency = 400000;
+  msg.flags     = 0;
+  msg.buffer    = buf;
+  msg.length    = 3;
+
+  xfer.msgv = &msg;
+  xfer.msgc = 1;
+
+  ioctl(s_fd, I2CIOC_TRANSFER, (unsigned long)&xfer);
+}
+
 /****************************************************************************
  * 整屏操作（照搬参考代码 OLED_clear / OLED_full）
  ****************************************************************************/
@@ -169,13 +202,14 @@ void oled_page(uint8_t page, const uint8_t *data)
 }
 
 /****************************************************************************
- * 初始化（照搬参考代码 OLED_init：依次发 25 条命令）
+ * 只打开设备，不跑初始化
+ *
+ * --off / --on 只改显示开关这一位，绝不能在中间把 25 条初始化命令全发一遍
+ * —— 那样等于把面板复位重来，屏幕会闪一下再恢复，就不叫"关掉"了。
  ****************************************************************************/
 
-int oled_init(void)
+int oled_open(void)
 {
-  size_t i;
-
   if (s_fd >= 0)
     {
       return 0;
@@ -185,6 +219,22 @@ int oled_init(void)
   if (s_fd < 0)
     {
       printf("sh1107: open /dev/i2c0 failed: %d\n", errno);
+      return -1;
+    }
+
+  return 0;
+}
+
+/****************************************************************************
+ * 初始化（照搬参考代码 OLED_init：依次发 25 条命令）
+ ****************************************************************************/
+
+int oled_init(void)
+{
+  size_t i;
+
+  if (oled_open() < 0)
+    {
       return -1;
     }
 

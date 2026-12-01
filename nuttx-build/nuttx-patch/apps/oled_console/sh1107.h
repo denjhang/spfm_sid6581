@@ -28,6 +28,9 @@
 #define OLED_COLUMN_OFFSET   0
 #define OLED_LINE_OFFSET     0
 
+/* 只打开 /dev/i2c0，不发任何命令。 */
+int oled_open(void);
+
 /* 打开 /dev/i2c0 并跑完 25 条初始化命令。成功返回 0。 */
 int oled_init(void);
 
@@ -39,6 +42,11 @@ void oled_send_cmd(uint8_t cmd);
 void oled_send_data(uint8_t data);
 void column_set(uint8_t column);
 void page_set(uint8_t page);
+
+/* 一条带参数的命令：一次事务发 [0x00, cmd, arg]。
+ * 对比度（0x81）这类要参数的命令用它，能省掉一半事务开销 ——
+ * 对 kHz 级的调制来说这个差别是决定性的。 */
+void oled_cmd3(uint8_t cmd, uint8_t arg);
 
 /* 整屏清零 / 整屏点亮。 */
 void oled_clear(void);

@@ -37,6 +37,9 @@ BIN_FILES = [
     ("nuttx-build/tmp/ledprobe.elf",            "apps/ledprobe"),
     ("nuttx-build/tmp/watch.elf",               "apps/watch"),
     ("nuttx-build/tmp/oled_console.elf",        "apps/oled_console"),
+    ("nuttx-build/tmp/oled_music.elf",          "apps/oled_music"),
+    ("nuttx-build/tmp/oled_whistle.elf",        "apps/oled_whistle"),
+    ("tools/nsh.ps1",                           "tools/nsh.ps1"),
     # 上位机工具的源码，跟着 bin 包一起发，拿到就能自己重编
     ("rp2350/tools/rpfm_link.h",                "host-src/rpfm_link.h"),
     ("rp2350/tools/rpfm_link.c",                "host-src/rpfm_link.c"),
@@ -72,6 +75,7 @@ SRC_FILES = [
     "rp2350/tools/qprobe.c",
     "rp2350/scripts/build_host.sh",
     "rp2350/scripts/build_probes.sh",
+    "tools/nsh.ps1",
 ]
 
 SKIP_EXT = {".o", ".obj", ".a", ".elf", ".uf2", ".bin", ".hex",
@@ -80,6 +84,7 @@ SKIP_NAMES = {"__pycache__", ".git"}
 
 DOCS_BIN = (
     "docs/NuttX_应用开发全流程.md",
+    "docs/NuttX_PowerShell客户端.md",
     "docs/NuttX_HID文件通道.md",
     "docs/NuttX_屏幕应用_使用说明.md",
     "docs/NuttX_屏幕驱动_字形残缺定位.md",

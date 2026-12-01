@@ -261,10 +261,20 @@ int main(int argc, char **argv)
 {
   static char text[MAX_LINES * LINE_LEN];
   int test = 0;
+  int off = 0;
+  int on = 0;
   int first;
   int i;
 
-  if (argc > 1 && strcmp(argv[1], "--test") == 0)
+  if (argc > 1 && strcmp(argv[1], "--off") == 0)
+    {
+      off = 1;
+    }
+  else if (argc > 1 && strcmp(argv[1], "--on") == 0)
+    {
+      on = 1;
+    }
+  else if (argc > 1 && strcmp(argv[1], "--test") == 0)
     {
       test = 1;
     }
@@ -278,9 +288,44 @@ int main(int argc, char **argv)
         }
     }
 
-  if (oled_init() < 0)
+  if (off || on)
+    {
+      /* 只开设备，不发初始化命令 —— 关显示只需改 0xAE/0xAF 这一位，
+       * 重跑 25 条初始化等于复位面板，屏幕会闪一下，那不叫关掉。 */
+
+      if (oled_open() < 0)
+        {
+          return 1;
+        }
+    }
+  else if (oled_init() < 0)
     {
       return 1;
+    }
+
+  if (off)
+    {
+      /* 0xAE 关显示：面板不再扫描，像素全灭、电荷泵空载。
+       * 这是"把屏幕关掉"的正规做法 —— 比清屏省电得多，
+       * 而且关掉之后那阵白屏啸叫也一起消失。
+       *
+       * 注意不要用 oled_clear() 代替：清屏只是把像素写成黑，
+       * 面板仍然在扫描，电荷泵仍然在工作。 */
+
+      oled_send_cmd(0xae);
+      printf("oled_console: display off (0xae)\n");
+      oled_close();
+      return 0;
+    }
+
+  if (on)
+    {
+      /* 0xAF 开显示。内容还留在 GRAM 里，所以打开就是关之前那一屏。 */
+
+      oled_send_cmd(0xaf);
+      printf("oled_console: display on (0xaf)\n");
+      oled_close();
+      return 0;
     }
 
   if (test)
