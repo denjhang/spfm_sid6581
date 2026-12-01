@@ -1,11 +1,10 @@
 """打包 nuttx-v1.6 的 bin 与 src 两个 zip。
 
-nuttx-v1.6：屏幕字形残缺修好
-  - SH1107 驱动改成参考代码的逐字节 I2C 事务（一页 128 次 2 字节传输）
-  - 新增 sh1107.c / sh1107.h，照抄 refs 里 C51/STM32/Arduino 三份参考的发送原语
-  - oled_console 增加 --test 自检图案（16 页全亮 + 每页一道等距竖缝）
-  - 新增两份文档：屏幕应用使用说明、字形残缺定位
-  - 全文档写明「禁止用串口传文件，一律走 HID rpfm_fs.exe」
+nuttx-v1.7：屏幕变成终端
+  - serial 层新增 /dev/conmon：控制台字节流镜像（固件 md5 fc1cd8ce...）
+  - 新 app oled_term：真终端解析（提示符/输入回显/退格/ANSI/滚屏），21x16
+  - apply_conmon.sh 一键把 4 处内核改动打到干净的 NuttX 树上
+  - 文档 NuttX_控制台镜像_conmon与屏幕终端.md
 """
 import os
 import zipfile
@@ -18,6 +17,7 @@ OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
 
 # 固件产物 + 上位机工具 + 已编好的热加载 app
 BIN_FILES = [
+    ("nuttx-build/nuttx-usbnsh-conmon.uf2",     "firmware/nuttx-usbnsh-conmon.uf2"),
     ("nuttx-build/nuttx-usbnsh-all.uf2",        "firmware/nuttx-usbnsh-all.uf2"),
     ("nuttx-build/nuttx-usbnsh-all.config",     "firmware/nuttx-usbnsh-all.config"),
     # 救砖用的 CDC-only 固件
@@ -39,6 +39,7 @@ BIN_FILES = [
     ("nuttx-build/tmp/oled_console.elf",        "apps/oled_console"),
     ("nuttx-build/tmp/oled_music.elf",          "apps/oled_music"),
     ("nuttx-build/tmp/oled_whistle.elf",        "apps/oled_whistle"),
+    ("nuttx-build/tmp/oled_term.elf",           "apps/oled_term"),
     ("tools/nsh.ps1",                           "tools/nsh.ps1"),
     # 上位机工具的源码，跟着 bin 包一起发，拿到就能自己重编
     ("rp2350/tools/rpfm_link.h",                "host-src/rpfm_link.h"),
@@ -58,6 +59,7 @@ SRC_DIRS = [
 ]
 SRC_FILES = [
     "nuttx-build/apply_hiddev.sh",
+    "nuttx-build/apply_conmon.sh",
     "nuttx-build/nsh.py",
     "nuttx-build/make_release_gh.py",
     "nuttx-build/make_zips.py",
@@ -83,6 +85,7 @@ SKIP_EXT = {".o", ".obj", ".a", ".elf", ".uf2", ".bin", ".hex",
 SKIP_NAMES = {"__pycache__", ".git"}
 
 DOCS_BIN = (
+    "docs/NuttX_控制台镜像_conmon与屏幕终端.md",
     "docs/NuttX_应用开发全流程.md",
     "docs/NuttX_PowerShell客户端.md",
     "docs/框架横评_单片机开发生态.md",
