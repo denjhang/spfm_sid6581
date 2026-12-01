@@ -160,25 +160,72 @@ static void compose(void)
     }
 }
 
-/* 只推变化的页：一条命令的输出通常只改几页，全推一遍要 2000 多次
- * I2C 事务，屏幕上就是可见的闪。 */
+/* 只推变化的列段。
+ *
+ * 按页比对（memcmp 整页）已经能省掉大部分，但一页里只有一个字符变了
+ * 也会重写 128 字节 = 130 次 I2C 事务。每次事务都让面板的驱动电流抖
+ * 一下，连着发就是耳朵贴上去听到的那阵"咔"声。
+ *
+ * 所以扫到列级：找出连续变化的列段，每段只定位一次、只写这几个字节。
+ * 打一个字符通常就是 6 列（一个 6x8 格子）；光标闪烁是 8 字节。
+ * 没有任何列变化时一个字节都不发 —— 静止画面完全不产生 I2C 流量。
+ */
 
 static int push_diff(void)
 {
   uint8_t page;
-  int npushed = 0;
+  int ntxn = 0;
 
   for (page = 0; page < OT_OLED_PAGE_NUMBER; page++)
     {
-      if (memcmp(s_shadow[page], s_fb[page], OT_OLED_COLUMN_NUMBER) != 0)
+      int col = 0;
+
+      if (memcmp(s_shadow[page], s_fb[page], OT_OLED_COLUMN_NUMBER) == 0)
         {
-          ot_oled_page(page, s_fb[page]);
-          memcpy(s_shadow[page], s_fb[page], OT_OLED_COLUMN_NUMBER);
-          npushed++;
+          continue;
+        }
+
+      while (col < OT_OLED_COLUMN_NUMBER)
+        {
+          int start;
+          int end;
+
+          /* 跳过相同的列 */
+
+          while (col < OT_OLED_COLUMN_NUMBER &&
+                 s_shadow[page][col] == s_fb[page][col])
+            {
+              col++;
+            }
+
+          if (col >= OT_OLED_COLUMN_NUMBER)
+            {
+              break;
+            }
+
+          start = col;
+
+          /* 吃掉这一段连续不同的列 */
+
+          while (col < OT_OLED_COLUMN_NUMBER &&
+                 s_shadow[page][col] != s_fb[page][col])
+            {
+              col++;
+            }
+
+          end = col - 1;
+
+          ot_oled_page_range(page, s_fb[page],
+                             (uint8_t)start, (uint8_t)end);
+
+          memcpy(&s_shadow[page][start], &s_fb[page][start],
+                 (size_t)(end - start + 1));
+
+          ntxn += 2 + (end - start + 1);   /* 2 条定位 + 数据 */
         }
     }
 
-  return npushed;
+  return ntxn;
 }
 
 static void flush(void)
@@ -461,6 +508,8 @@ int main(int argc, char **argv)
   char buf[64];
   int once_ms = 0;
   int dump = 0;
+  int contrast = -1;
+  int chargepump = -1;
   int fd;
   int i;
 
@@ -474,6 +523,14 @@ int main(int argc, char **argv)
         {
           dump = 1;
         }
+      else if (strcmp(argv[i], "--contrast") == 0 && i + 1 < argc)
+        {
+          contrast = (int)strtol(argv[++i], NULL, 0);
+        }
+      else if (strcmp(argv[i], "--chargepump") == 0 && i + 1 < argc)
+        {
+          chargepump = (int)strtol(argv[++i], NULL, 0);
+        }
       else if (atoi(argv[i]) == 90 || atoi(argv[i]) == 180 ||
                atoi(argv[i]) == 270)
         {
@@ -484,6 +541,18 @@ int main(int argc, char **argv)
   if (ot_oled_init() < 0)
     {
       return 1;
+    }
+
+  /* 啸叫可以靠这两档压。顺序无所谓，都在 0xaf 之后发也能生效。 */
+
+  if (contrast >= 0)
+    {
+      ot_oled_set_contrast((uint8_t)contrast);
+    }
+
+  if (chargepump >= 0)
+    {
+      ot_oled_set_chargepump((uint8_t)chargepump);
     }
 
   signal(SIGINT, term_signal);
@@ -501,8 +570,8 @@ int main(int argc, char **argv)
       return 1;
     }
 
-  printf("oled_term: %dx%d, rot=%d, source %s\n",
-         COLS, ROWS, s_rot, MON_PATH);
+  printf("oled_term: %dx%d, rot=%d, contrast=%d, pump=%d, source %s\n",
+         COLS, ROWS, s_rot, contrast, chargepump, MON_PATH);
 
   /* 起手先清一次：/dev/conmon 里是开机以来的历史，直接倒出来会把
    * 启动日志全糊在屏幕上。清空后再跟新的。 */

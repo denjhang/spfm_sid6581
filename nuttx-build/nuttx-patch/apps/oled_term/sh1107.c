@@ -186,7 +186,7 @@ void ot_oled_full(void)
     }
 }
 
-/* 写一整页 128 字节。这是参考代码 Picture_display() 的单页版本：
+/* 写一页 128 字节。这是参考代码 Picture_display() 的单页版本：
  * 先 Page_set + Column_set(0)，再逐字节 send_data。 */
 void ot_oled_page(uint8_t page, const uint8_t *data)
 {
@@ -199,6 +199,56 @@ void ot_oled_page(uint8_t page, const uint8_t *data)
     {
       ot_oled_send_data(data[column]);
     }
+}
+
+/* 只写一页里 [col0, col1] 这一段。
+ *
+ * 页地址模式下面板会自动递增列，所以定位一次就能连写一段，
+ * 不必每字节重新定位。这既是省事务数，也是省那阵"咔"声：
+ * 每次 I2C 事务都会让面板的驱动电流抖一下，128 次连发就是可闻的
+ * 连续咔声；只写真正变了的列，通常一个字符 6 列就够。
+ */
+
+void ot_oled_page_range(uint8_t page, const uint8_t *data,
+                        uint8_t col0, uint8_t col1)
+{
+  uint8_t column;
+
+  if (col1 >= OT_OLED_COLUMN_NUMBER)
+    {
+      col1 = OT_OLED_COLUMN_NUMBER - 1;
+    }
+
+  if (col0 > col1)
+    {
+      return;
+    }
+
+  ot_page_set(page);
+  ot_column_set(col0);
+
+  for (column = col0; column <= col1; column++)
+    {
+      ot_oled_send_data(data[column]);
+    }
+}
+
+/****************************************************************************
+ * 对比度与电荷泵
+ *
+ * 压电啸叫的物理来源是面板上的陶瓷电容（MLCC）随驱动电流变化而形变。
+ * 电流由三样东西决定：点亮像素数、对比度（0x81）、电荷泵档位（0x8d）。
+ * 前两样降低最有效，而且不影响读写 —— 0x7f 是参考代码的默认满档。
+ ****************************************************************************/
+
+void ot_oled_set_contrast(uint8_t value)
+{
+  ot_oled_cmd3(0x81, value);
+}
+
+void ot_oled_set_chargepump(uint8_t value)
+{
+  ot_oled_cmd3(0x8d, value);
 }
 
 /****************************************************************************

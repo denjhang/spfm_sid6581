@@ -52,8 +52,22 @@ void ot_oled_cmd3(uint8_t cmd, uint8_t arg);
 void ot_oled_clear(void);
 void ot_oled_full(void);
 
+/* 改对比度（0x81）。默认 0x7f 是参考代码的值，也是电荷泵负载最大的
+ * 一档；白光越多、电流越大，压电啸叫越响。调低能直接减小它。 */
+void ot_oled_set_contrast(uint8_t value);
+
+/* 电荷泵档位（0x8d, v）。0x14 = 开且最大；0x10 = 开且较小；
+ * 0x00 = 关（屏会全黑，只适合彻底静音调试）。 */
+void ot_oled_set_chargepump(uint8_t value);
+
 /* 一页写满 128 字节：先 Page_set(page) + Column_set(0)，再逐字节 send_data。
  * 这是参考代码 Picture_display() 的单页版本。 */
 void ot_oled_page(uint8_t page, const uint8_t *data);
+
+/* 只写一页里 [col0, col1] 这一段。局部刷新用。
+ * 一个字符只占 6 列，写 6 列和写 128 列在声音上是两回事：
+ * 每次 I2C 事务都是一次电流尖峰，128 次连发就是那阵"咔"声的来源。 */
+void ot_oled_page_range(uint8_t page, const uint8_t *data,
+                        uint8_t col0, uint8_t col1);
 
 #endif /* OT_SH1107_H */
