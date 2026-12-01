@@ -187,6 +187,9 @@ else
 fi
 
 
+echo "==> keeping the onboard LED dark"
+python3 "$PATCH/boards/arm/rp23xx/ledoff_patch.py"
+
 echo "==> registering in Make.defs"
 if ! grep -q 'CONFIG_USBHIDDEV' "$NUTTX/drivers/usbdev/Make.defs"; then
     python3 - "$NUTTX/drivers/usbdev/Make.defs" <<'PY'
