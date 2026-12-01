@@ -9,125 +9,133 @@ import subprocess
 import urllib.request
 
 REPO = "denjhang/spfm_sid6581"
-TAG = "nuttx-v1.4"
-NAME = "NuttX on RP2350 v1.4：底层一次开完 + 热加载 app + 屏幕点亮"
+TAG = "nuttx-v1.5"
+NAME = "NuttX on RP2350 v1.5：所有外设一次开全（SPI/I2C/PWM/ADC/RTC/TIMER/SD/FIFO）"
 
-BODY = r"""这一版把"每改一点东西就要重烧固件"这件事彻底关掉了。底层一次开完，
-之后点灯、刷屏、改颜色全走 `/dev/*` 或热加载的 ELF app。
+BODY = r"""这一版把所有能直接控制硬件的接口一次开完。**53 个设备节点**，之后加功能
+只 `put` 一个 ELF，不再碰固件。
 
-## 一句话结论
+## 设备节点（`nsh> ls /dev` 实测）
 
-| 能力 | 设备 / 方式 | 上机验证 |
-|---|---|---|
-| 任意 GPIO | `/dev/gpio0` … `/dev/gpio29`（27 个） | ✅ `gpio -o 1/0 /dev/gpio25` |
-| GPIO 总览 | `cat /proc/gpio` | ✅ 27 行 |
-| I2C0（SDA=20 / SCL=17） | `/dev/i2c0` | ✅ 屏 ACK |
-| 4 颗 WS2812（GPIO16） | `/dev/leds0` | ✅ write=16 |
-| ELF 热加载 | `nsh> /mnt/xipfs/<app>` | ✅ 7 个 app 全跑通 |
-| SH1107 128x128 屏 | 热加载 ELF | ✅ 16 页点亮 |
-| 板载灯永久熄灭 | `LED_STACKCREATED` 改 0 | ✅ 跨任务不复亮 |
+```
+adc0  console  gpio0..gpio29(27个)  i2c0  leds0  log  mmcsd0  null
+pwm0..pwm7  random  rpflash  spi0  spi1  timer0  timer1  ttyACM0
+watchdog0  zero
+```
 
-固件 `nuttx-usbnsh-all.uf2`，573,952 B，md5 `d02fa66379916553739a656f13abc033`，
-FLASH 286,772 B / RAM 70,160 B。
+固件 `nuttx-usbnsh-all.uf2`，640,512 B，md5 `9bda20a6dac66afef371fa1ee440a4e8`。
+text 319,740 / RAM 71,104，FLASH 占 62%（512 KB 分区），余量 200 KB。
 
-## 底层的三笔硬账
+## 一次性开全的外设
 
-### 1. 上游没有 GPIO 字符设备下半部，得自己写
+| 外设 | 节点 | 引脚 | 验证 |
+|---|---|---|---|
+| GPIO | `/dev/gpioN` ×27 | 全 | ✅ `gpio -o 1/0` |
+| I2C0 | `/dev/i2c0` | SDA20 / SCL17 | ✅ 屏 ACK + 16 页 |
+| SPI0 | `/dev/spi0` | 0/1/2/3 | 节点在 |
+| SPI1 | `/dev/spi1` | RX28 CS25 SCK26 TX27 | 节点在 |
+| PWM ×8 | `/dev/pwm0..7` | `-1`（不占脚） | 节点在 |
+| ADC | `/dev/adc0` | 温度通道 | ✅ 有数据 |
+| TRNG | `/dev/random` | — | 节点在 |
+| RTC | — | — | ✅ |
+| TIMER0/1 | `/dev/timer0,1` | — | ✅ |
+| SD 卡 | `/dev/mmcsd0` | 走 SPI1 | 节点在（无卡） |
+| WS2812 ×4 | `/dev/leds0` | GPIO16 | ✅ write=16 |
+| UART0/1 | — | TX12/RX13、TX4/RX5 | 编译启用 |
+| DMA | — | — | ✅ |
+| FIFO + tmpfs | `/dev/scr` | — | ✅ |
+| syslog | `/dev/log` | — | ✅ |
+| ELF 热加载 | 任意 `.elf` | — | ✅ 8 个 app |
+| nsh 工具 | `i2c` / `spi` / `cpuload` | — | ✅ |
 
-`drivers/ioexpander/gpio.c` 是上半部，下半部要板级实现，而
-`boards/arm/rp23xx/` 里一个都没有。新增 `rp23xx_gpio_dev.c`，把 27 条线
-（跳过 23/24/29 三个系统脚）注册成 `/dev/gpioN`。
+## 两个必须自己写的板级文件
 
-**关键设计：注册不碰任何一个 pad。** FUNCSEL、方向、上下拉只在第一次
-write 时才配置。所以覆盖全 30 条线也不会抢走 I2C 的 20/17、WS2812 的 16
-或 PIO 占着的线。
+### 1. 上游没有 GPIO 字符设备下半部
 
-### 2. 板载灯关不掉，是内核自己在点
+`drivers/ioexpander/gpio.c` 是上半部，下半部要板级实现，而 `boards/arm/rp23xx/`
+一个都没有。新增 `rp23xx_gpio_dev.c`。
 
-`arch/arm/src/common/arm_createstack.c:198` 在**每创建一个任务**时调
-`board_autoled_on(LED_STACKCREATED)`，而 board.h 把它映射成 `1`（ON）。
-所以任何程序把灯关了，一退出、下一个任务起来，灯又亮。
+**注册不碰任何 pad**：FUNCSEL / 方向 / 上下拉只在第一次 write 时配置。所以
+覆盖 27 条线也不会抢走 I2C / SPI / WS2812 / PIO 的脚。
 
-改两行（`LED_STACKCREATED` → 0，早初始化 `put(false)`）之后彻底解决。
-`gpio -o 0` 那句 "Verify: Value=0" 一直是假象——它读 `SIO_GPIO_IN`
-（焊盘电平），输出驱动关掉时读到的和锁存器无关。
+### 2. 上游没提供 SPI 卡检测回调
 
-### 3. `i2c_msg_s.frequency` 不填，长包必挂
+`CONFIG_SPI_CALLBACK` 被 `MMCSD_SPI` 自动选中，`rp23xx_spi.c` 把这个 op 指向
+`rp23xx_spi0register` / `rp23xx_spi1register`，**这两个函数上游从来没写**。
+所以 SPI + SPI 卡一起开必然链接失败。
 
-填 0 时 `rp23xx_i2c_setfrequency()` 拿 0 算出垃圾分频。症状是 1 字节探测
-能过、128 字节的屏页直接 `TX_ABRT` 返回 `-ENODEV`。
+新增 `rp23xx_spicallback.c`：接受注册、永不触发（板上没接检测脚）。
+返回 `-ENOSYS` 更糟 —— mmcsd 会当成探测失败，卡永远挂不上。
+
+## 引脚冲突怎么处理的
+
+30 个 GPIO、外设合法脚表固定，必然重叠。原则是**能挪就挪，不能挪就把输出设成
+`-1`（驱动照注册、节点照存在、只是不驱脚）**：
+
+| 冲突 | 处理 |
+|---|---|
+| UART0 默认 TX0/RX1 vs SPI0 RX0/CS1 | UART0 挪到 12/13 |
+| ADC 通道0-3 = GPIO26-29 vs SPI1 的 28/26/27 | 只开温度通道 |
+| PWM0 默认 A=0、PWM3 默认 A=6 | 8 个 slice 输出全设 -1 |
+| I2C1 默认 6/7 vs SPI1 | I2C1 不开 |
+
+## 三个上游限制（不是我漏开）
+
+1. **I2S 开不了**：`rp23xx_i2s.c` 硬要 `SCHED_WORKQUEUE` + `AUDIO`，而板级
+   `rp23xx_i2sdev.c` 调的 `audio_i2s_initialize()` 在 `AUDIO_I2S` 下才编，
+   开 AUDIO 就链接失败。而且 **RP2350 没有 I2S 外设**，上游是拿 PIO 模拟的。
+2. **`mkfifo` 只能建在 `/dev/` 下**：`nx_mkfifo()` 走
+   `register_pipedriver()`，只往 `/dev` 命名空间注册。`mkfifo /tmp/scr`
+   报 EPERM。
+3. **`cat /dev/adc0` 会刷屏不停**：ADC 是流式设备，`read()` 不结束。
+
+## 两个坑，值得单独记
+
+### OLED 屏幕：`i2c_msg_s.frequency` 必须填
+
+填 0 时 `rp23xx_i2c_setfrequency()` 拿 0 算垃圾分频：1 字节探测能过，
+128 字节的屏页直接 `TX_ABRT` 返回 `-ENODEV`（`page 0 failed: 19`）。
 **所以"探测 ACK 了"不能当作"I2C 配置正确"的证据。**
 
-## 七个热加载 app（都不需要烧固件）
+### 板载灯：`LED_STACKCREATED` 从 1 改 0
 
-| app | 作用 | 大小 |
-|---|---|---|
-| `hello` | 最小可用 | 2,072 B |
-| `gpiotest` | GPIO + WS2812 + I2C 三合一冒烟 | 2,908 B |
-| `oled` | SH1107 128×128 屏，25 条初始化命令 + 5×7 字库 | 3,620 B |
-| `gpiodump` | 直接读 SIO / IO_BANK0 / PADS 寄存器 | 2,516 B |
-| `ledoff` | 关灯并给出寄存器级证据 | 2,292 B |
-| `ledprobe` | 同任务内轮询，区分"退出后复位"与"没写进去" | 2,304 B |
-| `watch` | 定时采样 SIO_OUT/SIO_OE，变化才打印 | 1,936 B |
+`arch/arm/src/common/arm_createstack.c:198` **每创建一个任务**都调
+`board_autoled_on(LED_STACKCREATED)`，board.h 映射成 1 就是点亮。
+所以任何程序关了灯，一退出、下一个任务起来就又亮。
 
-源码全在 `nuttx-build/nuttx-patch/apps/`，一键编译：
-`bash nuttx-build/tmp/mkapp.sh <name>`。
+## 包内容
 
-## 三个坑，都写进文档了
-
-1. **ELF 栈只有 2 KB**（`CONFIG_ELF_STACKSIZE=2048`）。OLED 的 2 KB 帧缓冲放
-   栈上一进 main 就溢出，**现象是敲完命令什么都不打印**（任务直接死了，
-   不是报错）。改 `static` 或 Makefile 里 `STACKSIZE = 4096`。
-2. **`MODULE = m` 不能少**，否则打出来的是静态可执行文件，put 上去跑不了。
-3. **SIO 的 SET/CLR 不是相邻 +4**：`OUT 0x10` / `OUT_SET 0x18` /
-   `OUT_CLR 0x20`。第一版按 +4 把 CLR 写成 0x18，于是"关灯"其实又置位一次。
-
-## 包里有什么
-
-- `firmware/nuttx-usbnsh-all.uf2` —— **要烧的就是它**，573,952 B，md5 `d02fa663…`
-- `firmware/nuttx-usbnsh-all.config` —— 完整 `.config`，覆盖后可直接重编
+- `firmware/nuttx-usbnsh-all.uf2` —— **要烧的就是它**
+- `firmware/nuttx-usbnsh-all.config` —— 完整 `.config`
 - `firmware/nuttx-recovery-cdc-only.uf2` —— **救砖用**
-- `firmware/prev-v1.3-heartbeat.uf2` —— 上一版，留作对照
-- `host/rpfm_fs.exe` —— 文件传输客户端（ls / put / get / rm / stat / run）
+- `host/rpfm_fs.exe` —— `ls` / `put` / `get` / `rm` / `stat` / `run`
 - `host/rpfm_bootsel.exe` —— 免按键进 BOOTSEL
-- `host/hidbench.exe` —— 帧率上限
-- `apps/` —— 七个**已编好**的 ELF，直接 put 上去就能跑
-- `docs/` —— 六份文档，含热加载应用开发指南
+- `apps/` —— 8 个已编好的 ELF：`hello` `gpiotest` `oled` `oled_console`
+  `gpiodump` `ledoff` `ledprobe` `watch`
+- `docs/` —— 七份文档，含 `NuttX_外设全开清单.md`
 
 ## 用法
 
 ```powershell
-# 1. 烧固件（只需一次）
 .\host\rpfm_bootsel.exe
 copy firmware\nuttx-usbnsh-all.uf2 H:\nuttx.uf2
 
-# 2. 传 app（以后所有改动都走这一步）
-.\host\rpfm_fs.exe put apps\oled /oled
+# 屏幕（折行 + 滚动 + 四向旋转，都是运行时参数）
+.\host\rpfm_fs.exe put apps\oled_console /oled_console
+nsh> ps > /mnt/xipfs/PSTXT
+nsh> /mnt/xipfs/oled_console /mnt/xipfs/PSTXT 90
+oled_console: rot=90 lines=38 shown=16 pages=16
 
-# 3. 跑（COM7，115200，记得拉 DTR/RTS）
-nsh> /mnt/xipfs/oled
-oled: 16 pages pushed to 0x3c
+# NSH 输出实时上屏（FIFO 必须建在 /dev 下）
+nsh> mkfifo /dev/scr
+nsh> cat /dev/scr &
+nsh> ls / > /dev/scr
 ```
 
 ## 还没有的：SID 播放
 
-**这一版仍然不能播 SID。** 这是 NuttX 线唯一的实质缺口，也是唯一还需要
-做的事：把 Core 1 从内核调度里剥出来跑硬实时域。那是独立的一件事，
-不该混在底层改动里。
-
-## 构建
-
-```bash
-export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
-wsl -d Ubuntu-24.04 -- bash /path/to/nuttx-build/apply_hiddev.sh
-wsl -d Ubuntu-24.04 -- bash /path/to/nuttx-build/tmp/rebuild.sh
-```
-
-`apply_hiddev.sh` 是幂等的，重复跑不会重复插入；板载灯的补丁
-（`ledoff_patch.py`）也挂在里面。
-
-坑：PATH 里**不能带括号**，否则 WSL 的 bash 报
-`syntax error near unexpected token '('` —— 所以 PATH 必须写死在脚本里。
+**这一版仍然不能播 SID。** NuttX 线唯一的实质缺口：要把 Core 1 从内核调度里
+剥出来跑硬实时域。那是独立的一件事。
 """
 
 

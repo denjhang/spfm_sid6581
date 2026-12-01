@@ -15,6 +15,17 @@ DEST=$APPS/examples/elf/tests/$NAME
 mkdir -p "$DEST"
 cp "$SRC"/* "$DEST/"
 
+# 每个 app 目录都要有自己的 Kconfig，否则 kconfig 生成 depend 规则时找不到
+# 目标，报 `No rule to make target 'depend'`。内容可以只有版权头。
+if [ ! -f "$DEST/Kconfig" ]; then
+    cat > "$DEST/Kconfig" <<'KEOF'
+############################################################################
+# apps/examples/elf/tests/APPNAME/Kconfig
+############################################################################
+KEOF
+    sed -i "s/APPNAME/$NAME/" "$DEST/Kconfig"
+fi
+
 python3 - "$APPS/examples/elf/tests/Make.defs" "$NAME" <<'PY'
 import sys
 p, name = sys.argv[1], sys.argv[2]

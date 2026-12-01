@@ -1,6 +1,6 @@
 """打包 nuttx-v1.4 的 bin 与 src 两个 zip。
 
-nuttx-v1.4 相对 v1.3 的内容（这一版功能最多）：
+nuttx-v1.5：所有外设一次开全
   - 一次性开好底层：GPIO 字符设备（27 条线）、I2C0（20/17）、
     WS2812（16，4 颗）、ELF 内核符号表（799 项）
   - 板载灯永久熄灭（LED_STACKCREATED 从 1 改 0 + 早初始化拉低）
@@ -12,7 +12,7 @@ import os
 import zipfile
 
 ROOT = r"E:\working\zcode-projects\spfm_sid6581"
-TAG = "nuttx-v1.4"
+TAG = "nuttx-v1.5"
 
 OUT_BIN = os.path.join(ROOT, f"spfm_sid6581-{TAG}-bin.zip")
 OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
@@ -37,6 +37,7 @@ BIN_FILES = [
     ("nuttx-build/tmp/ledoff.elf",              "apps/ledoff"),
     ("nuttx-build/tmp/ledprobe.elf",            "apps/ledprobe"),
     ("nuttx-build/tmp/watch.elf",               "apps/watch"),
+    ("nuttx-build/tmp/oled_console.elf",        "apps/oled_console"),
 ]
 
 # 源码：只要 NuttX 移植层与协议实现，不含 NuttX 本体（在 WSL 里）也不含 refs
@@ -53,6 +54,7 @@ SRC_FILES = [
     "nuttx-build/tmp/cfg_all.py",
     "nuttx-build/tmp/rebuild.sh",
     "nuttx-build/tmp/buildall.sh",
+    "nuttx-build/tmp/inventory.sh",
     "rp2350/tools/rpfm_link.c",
     "rp2350/tools/rpfm_link.h",
     "rp2350/tools/rpfm_fs.c",
@@ -64,6 +66,7 @@ SKIP_EXT = {".o", ".obj", ".a", ".elf", ".uf2", ".bin", ".hex",
 SKIP_NAMES = {"__pycache__", ".git"}
 
 DOCS_BIN = (
+    "docs/NuttX_外设全开清单.md",
     "docs/NuttX_底层一次性基线.md",
     "docs/NuttX_热加载应用开发指南.md",
     "docs/NuttX_板载灯与WS2812关闭.md",

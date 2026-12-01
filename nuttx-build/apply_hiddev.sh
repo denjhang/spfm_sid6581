@@ -40,6 +40,10 @@ echo "==> copying the GPIO character-device lower half"
 cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_gpio_dev.c" \
    "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_gpio_dev.c"
 
+echo "==> copying the SPI media-change callback stubs"
+cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_spicallback.c" \
+   "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_spicallback.c"
+
 if ! grep -q 'rp23xx_hidrpfm' "$NUTTX/boards/arm/rp23xx/common/src/Make.defs"; then
     python3 - "$NUTTX/boards/arm/rp23xx/common/src/Make.defs" <<'PY'
 import sys
@@ -68,7 +72,7 @@ s = open(p).read()
 anchor = "  CSRCS += rp23xx_hidrpfm.c\n"
 assert anchor in s, "hidrpfm line not found"
 want = ["rp23xx_usbguard.c", "rp23xx_fscmd.c", "rp23xx_heartbeat.c",
-        "rp23xx_gpio_dev.c"]
+        "rp23xx_gpio_dev.c", "rp23xx_spicallback.c"]
 add = ""
 for f in want:
     if f not in s:
