@@ -11,6 +11,7 @@
  * GPIOC_SETPINTYPE 才把脚配成输入带上拉。所以编码器插不插都不影响别的外设。
  */
 #include <stdio.h>
+#include <stdint.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -28,6 +29,51 @@
 #define PIN_CLK   18
 #define PIN_DT    19
 #define PIN_SW    22
+
+/* RP2350 的寄存器直写。
+ *
+ * 内核的 /dev/gpioN 下半截（rp23xx_gpio_dev.c）改 pintype 时只动 PADS 的上拉
+ * 位和 SIO 的方向位，**不碰 IO_BANK0 的 FUNCSEL**。复位后 FUNCSEL = 0x1f
+ * (NULL)，也就是说这颗 pad 根本没接到 SIO，GPIOC_READ 读 SIO_GPIO_IN 永远
+ * 得到 0。这就是旋钮"完全没用"的第二个原因：即使是修好了 read() 的 EOF 问题，
+ * 三根线也全是常量。
+ *
+ * 输出脚没这个问题，因为 gpio_write 会走 rp23xx_gpio_init() 顺便设 FUNCSEL。
+ * 输入脚没有这条路径，所以只能在这里补。
+ */
+
+#define IO_BANK0_BASE    0x40028000ul
+#define IO_BANK0_CTRL(n) (IO_BANK0_BASE + 0x004ul + (n) * 8ul)
+#define PADS_BANK0_BASE  0x40038000ul
+#define PADS_BANK0_PAD(n) (PADS_BANK0_BASE + 0x004ul + (n) * 4ul)
+
+#define PAD_ISO   (1u << 8)   /* 隔离：必须清 */
+#define PAD_OD    (1u << 7)   /* 输出禁止：输入时置 1 */
+#define PAD_IE    (1u << 6)   /* 输入使能 */
+#define PAD_PUE   (1u << 3)
+#define PAD_PDE   (1u << 2)
+#define PAD_SCHMITT (1u << 1) /* 施密特触发，机械触点必需 */
+#define FUNCSEL_SIO 5
+
+static inline uint32_t rd32(uint32_t a)
+{
+  return *(volatile uint32_t *)a;
+}
+
+static inline void wr32(uint32_t a, uint32_t v)
+{
+  *(volatile uint32_t *)a = v;
+}
+
+/* 把一颗 pad 接成 SIO 输入带上拉。幂等。 */
+static void pin_to_sio_input(int pin)
+{
+  wr32(PADS_BANK0_PAD(pin),
+       PAD_IE | PAD_PUE | PAD_SCHMITT);   /* 清 ISO / OD / PDE */
+
+  wr32(IO_BANK0_CTRL(pin),
+       (rd32(IO_BANK0_CTRL(pin)) & ~0x1ful) | FUNCSEL_SIO);
+}
 
 static int s_fd[3] = { -1, -1, -1 };
 
@@ -69,25 +115,36 @@ static int open_pin(int pin)
       return -1;
     }
 
+  /* 内核只配了上拉和方向，FUNCSEL 还是 NULL，补上 */
+  pin_to_sio_input(pin);
+
   return fd;
 }
+
+/* 必须用 GPIOC_READ，不能用 read()。
+ *
+ * NuttX 的 gpio_read() 在 filep->f_pos > 0 时直接返回 0（EOF），也就是同一个
+ * fd 只能成功读到一次电平，之后永远返回 0 字节。之前用 read() 的写法在
+ * enc_open() 里读了一次之后，所有后续读都是失败路径，read_pin() 一律返回 1
+ * —— 旋钮永远看到 CLK=1 DT=1 SW=1，一个边沿都不会产生，所以"完全没用"。
+ *
+ * GPIOC_READ 直接调 go_read，不参与文件位置。
+ */
 
 static int read_pin(int fd)
 {
   bool v = true;
-  char b;
 
   if (fd < 0)
     {
       return 1;
     }
 
-  if (read(fd, &b, 1) != 1)
+  if (ioctl(fd, GPIOC_READ, (unsigned long)(uintptr_t)&v) < 0)
     {
       return 1;
     }
 
-  v = (b != 0);
   return v ? 1 : 0;
 }
 

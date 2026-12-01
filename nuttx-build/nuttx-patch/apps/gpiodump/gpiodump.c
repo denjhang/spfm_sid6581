@@ -63,7 +63,8 @@ int main(int argc, char **argv)
 
   for (pin = 0; pin < 30; pin++)
     {
-      if (pin != 16 && pin != 17 && pin != 20 && pin != 25)
+      if (pin != 16 && pin != 17 && pin != 18 && pin != 19 && pin != 20 &&
+          pin != 22 && pin != 25)
         {
           continue;
         }
