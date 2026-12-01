@@ -1,35 +1,42 @@
-"""打包 nuttx-v1.2 的 bin 与 src 两个 zip。
+"""打包 nuttx-v1.4 的 bin 与 src 两个 zip。
 
-沿用 rp2350/scripts/make_release.py 的做法：本仓库没有 zip.exe，
-用 Python 的 zipfile 直接写。
-
-nuttx-v1.2 相对 v1.1 的全部内容：
-  - HID 延迟应答（hiddev_deferredreply），文件传输真正通了
-  - 4 KB / 64 KB / 1 MB / 3 MB 往返 md5 全对，写 68-81 KB/s、读 82-95 KB/s
-  - usbguard 加 /dev/watchdog0（10 s），卡死能自愈
-  - rpfm_link.c 的 2 秒轮询删掉，退回 v1.9 的一次往返
+nuttx-v1.4 相对 v1.3 的内容（这一版功能最多）：
+  - 一次性开好底层：GPIO 字符设备（27 条线）、I2C0（20/17）、
+    WS2812（16，4 颗）、ELF 内核符号表（799 项）
+  - 板载灯永久熄灭（LED_STACKCREATED 从 1 改 0 + 早初始化拉低）
+  - 七个热加载 ELF app：hello / gpiotest / oled / gpiodump / ledoff / ledprobe / watch
+  - SH1107 128x128 屏走 /dev/i2c0，已点亮 16 页
+  - 三份新文档：底层基线、热加载应用开发指南、板载灯与 WS2812 关闭
 """
 import os
 import zipfile
 
 ROOT = r"E:\working\zcode-projects\spfm_sid6581"
-TAG = "nuttx-v1.3"
+TAG = "nuttx-v1.4"
 
 OUT_BIN = os.path.join(ROOT, f"spfm_sid6581-{TAG}-bin.zip")
 OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
 
-# 固件产物 + 上位机工具
+# 固件产物 + 上位机工具 + 已编好的热加载 app
 BIN_FILES = [
-    ("nuttx-build/nuttx-usbnsh-hb.uf2",        "firmware/nuttx-usbnsh-hb.uf2"),
-    ("nuttx-build/nuttx-usbnsh-hb.config",     "firmware/nuttx-usbnsh-hb.config"),
-    # 救砖用的 CDC-only 固件：复合描述符再出问题时烧它
+    ("nuttx-build/nuttx-usbnsh-all.uf2",        "firmware/nuttx-usbnsh-all.uf2"),
+    ("nuttx-build/nuttx-usbnsh-all.config",     "firmware/nuttx-usbnsh-all.config"),
+    # 救砖用的 CDC-only 固件
     ("nuttx-build/nuttx-recovery-cdc-only.uf2", "firmware/nuttx-recovery-cdc-only.uf2"),
-    # 上一个版本，留作对照
-    ("nuttx-build/nuttx-usbnsh-hidproto.uf2",  "firmware/nuttx-usbnsh-hidproto.uf2"),
-    ("build/hidbench.exe",                     "host/hidbench.exe"),
-    ("build/qprobe.exe",                       "host/qprobe.exe"),
-    ("build/rpfm_fs.exe",                      "host/rpfm_fs.exe"),
-    ("build/rpfm_bootsel.exe",                 "host/rpfm_bootsel.exe"),
+    # 上一个版本，留作对照（有心跳灯、无 /dev/gpio）
+    ("backup/uf2/nuttx-v1.3-heartbeat.uf2",     "firmware/prev-v1.3-heartbeat.uf2"),
+    ("build/hidbench.exe",                      "host/hidbench.exe"),
+    ("build/qprobe.exe",                        "host/qprobe.exe"),
+    ("build/rpfm_fs.exe",                       "host/rpfm_fs.exe"),
+    ("build/rpfm_bootsel.exe",                  "host/rpfm_bootsel.exe"),
+    # 已经编好的热加载 app，可以直接 put 上去
+    ("nuttx-build/tmp/hello.elf",               "apps/hello"),
+    ("nuttx-build/tmp/gpiotest.elf",            "apps/gpiotest"),
+    ("nuttx-build/tmp/oled.elf",                "apps/oled"),
+    ("nuttx-build/tmp/gpiodump.elf",            "apps/gpiodump"),
+    ("nuttx-build/tmp/ledoff.elf",              "apps/ledoff"),
+    ("nuttx-build/tmp/ledprobe.elf",            "apps/ledprobe"),
+    ("nuttx-build/tmp/watch.elf",               "apps/watch"),
 ]
 
 # 源码：只要 NuttX 移植层与协议实现，不含 NuttX 本体（在 WSL 里）也不含 refs
@@ -42,6 +49,10 @@ SRC_FILES = [
     "nuttx-build/nsh.py",
     "nuttx-build/make_release_gh.py",
     "nuttx-build/make_zips.py",
+    "nuttx-build/tmp/mkapp.sh",
+    "nuttx-build/tmp/cfg_all.py",
+    "nuttx-build/tmp/rebuild.sh",
+    "nuttx-build/tmp/buildall.sh",
     "rp2350/tools/rpfm_link.c",
     "rp2350/tools/rpfm_link.h",
     "rp2350/tools/rpfm_fs.c",
@@ -51,6 +62,15 @@ SRC_FILES = [
 SKIP_EXT = {".o", ".obj", ".a", ".elf", ".uf2", ".bin", ".hex",
             ".map", ".dis", ".pyc", ".log", ".exe"}
 SKIP_NAMES = {"__pycache__", ".git"}
+
+DOCS_BIN = (
+    "docs/NuttX_底层一次性基线.md",
+    "docs/NuttX_热加载应用开发指南.md",
+    "docs/NuttX_板载灯与WS2812关闭.md",
+    "docs/NuttX_上板操作手册.md",
+    "docs/NuttX_USBHID_RPFM_实测.md",
+    "docs/NuttX_ELF热加载_实测.md",
+)
 
 
 def add_file(zf, abspath, arcname):
@@ -65,9 +85,7 @@ def make_bin():
     with zipfile.ZipFile(OUT_BIN, "w", zipfile.ZIP_DEFLATED) as zf:
         for rel, arc in BIN_FILES:
             add_file(zf, os.path.join(ROOT, rel), arc)
-        # 说明文件
-        for doc in ("docs/NuttX_USBHID_RPFM_实测.md",
-                    "docs/NuttX_ELF热加载_实测.md"):
+        for doc in DOCS_BIN:
             add_file(zf, os.path.join(ROOT, doc),
                      os.path.join("docs", os.path.basename(doc)))
     print("bin:", OUT_BIN, os.path.getsize(OUT_BIN), "B")

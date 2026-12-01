@@ -2,27 +2,28 @@
 
 日期：2026-12-01
 固件：`nuttx-build/nuttx-usbnsh-all.uf2`
-大小 **573,952 B**，md5 **`7be8ed4c2e11c2f629334bcda1ba9a1d`**
-配置：`nuttx-build/nuttx-usbnsh-all.config`
-内存：text 286,500 + data 272 + bss 15,104 = 301,876 B
-（FLASH 上限 512 KB，分区起点 `0x10080000`；镜像末端 `0x10046034`，余量充足）
+大小 **573,952 B**，md5 **`d02fa66379916553739a656f13abc033`**
+配置：`nuttx-build/nuttx-usbnsh-all.config`（md5 `b5072a42a09ef54a553524848d51f7e5`）
+内存：text 286,772 + data 272 + bss 15,104
+（FLASH 上限 512 KB，分区起点 `0x10080000`；镜像末端 `0x10046034`，余量 232 KB）
 
 > **这一版的意义：底层只烧这一次。** 之后点灯、刷屏、改 WS2812 颜色、
-> 加新的 PIO 用法，全部走 `/dev/*` 或者热加载的 ELF app，不再动固件。
+> 往 /dev 里加新的用法，全部走 `/dev/*` 或者热加载的 ELF app，不再动固件。
 
 ---
 
 ## 0. 这一版到底加了什么
 
-| 能力 | 设备节点 | 用起来是这样的 |
-|---|---|---|
-| 任意 GPIO 输出/输入 | `/dev/gpio0` … `/dev/gpio29` | `gpio -o 1 /dev/gpio25`（关灯同理 `-o 0`） |
-| GPIO 状态一览 | `/proc/gpio` | `cat /proc/gpio` |
-| I2C0（SDA=GPIO20 / SCL=GPIO17） | `/dev/i2c0` | ELF app 里 `open` + `I2CIOC_TRANSFER` |
-| 4 颗 WS2812（GPIO16） | `/dev/leds0` | `echo` 12 字节 RGB 数据进这个设备 |
-| ELF 热加载 app | 任意 `.elf` 文件 | `nsh> /mnt/xipfs/hello` |
-| 硬件看门狗 | `/dev/watchdog0` | 已有 |
-| assert/panic 自愈 | — | `CONFIG_BOARD_RESET_ON_ASSERT=1` |
+| 能力 | 设备节点 | 用起来是这样的 | 上机验证 |
+|---|---|---|---|
+| 任意 GPIO 输出/输入 | `/dev/gpio0` … `/dev/gpio29`（27 个） | `gpio -o 1 /dev/gpio25` | ✅ |
+| GPIO 状态一览 | `/proc/gpio` | `cat /proc/gpio` | ✅ 27 行 |
+| I2C0（SDA=GPIO20 / SCL=GPIO17） | `/dev/i2c0` | ELF app 里 `open` + `I2CIOC_TRANSFER` | ✅ 屏 ACK |
+| 4 颗 WS2812（GPIO16） | `/dev/leds0` | 写 16 字节（每颗 4 字节） | ✅ write=16 |
+| ELF 热加载 app | 任意 `.elf` 文件 | `nsh> /mnt/xipfs/hello` | ✅ 7 个 app |
+| 硬件看门狗 | `/dev/watchdog0` | 已有 | ✅ |
+| assert/panic 自愈 | — | `CONFIG_BOARD_RESET_ON_ASSERT=1` | ✅ |
+| 板载灯拉黑 | — | `LED_STACKCREATED` 改 0 | ✅ 跨任务不复亮 |
 
 ---
 
@@ -30,8 +31,15 @@
 
 ### 1.1 之前为什么关不掉
 
-心跳灯被写成一个 `for(;;){ put; usleep; }` 的内核线程，没有退出条件、
-没注册信号处理，`kill` 送进去的信号被直接忽略。**它从设计上就没有开关。**
+两层原因，都不是"没写对电平"：
+
+1. **心跳灯是一个 `for(;;){ put; usleep; }` 的内核线程**，没有退出条件、
+   没注册信号处理，`kill` 送进去的信号被直接忽略。
+2. **即使关掉了电平，内核还会再点它** —— `arch/arm/src/common/arm_createstack.c:198`
+   在**每创建一个任务**时调 `board_autoled_on(LED_STACKCREATED)`，而
+   `raspberrypi-pico-2/include/board.h` 把它映射成 `1`（ON）。
+
+第 2 条是根本，详见 [`NuttX_板载灯与WS2812关闭.md`](NuttX_板载灯与WS2812关闭.md)。
 
 ### 1.2 现在
 
@@ -41,8 +49,7 @@
 `boards/arm/rp23xx/common/src/rp23xx_gpio_dev.c`。
 
 ```c
-/* 把每条线注册成 /dev/gpioN */
-int rp23xx_gpio_dev_initialize(void);
+int rp23xx_gpio_dev_initialize(void);   /* 把每条线注册成 /dev/gpioN */
 ```
 
 **关键设计：注册不碰任何一个 pad。**
@@ -55,19 +62,33 @@ int rp23xx_gpio_dev_initialize(void);
 - PIO 状态机占着的任何线
 
 跳过 3 条系统脚：**23**（`PICO_SMPS_MODE_PIN`，上电采样决定稳压器模式）、
-**24**（`PICO_VBUS_PIN`）、**29**（`PICO_VSYS_PIN` / ADC3）。
+**24**（`PICO_VBUS_PIN`）、**29**（`PICO_VSYS_PIN` / ADC3）。30 - 3 = **27 个**。
+
+另外板级 `src/rp23xx_gpio.c` 自己先注册了 25（输出）/ 6（输入）/ 14（中断），
+所以我的循环必须容忍 `-EEXIST`：
+
+```c
+ret = gpio_pin_register(&g_rp23xx_gpio[i].gpio, i);
+if (ret == -EEXIST)
+  {
+    continue;   /* 板级已经注册过，这条线是覆盖到的 */
+  }
+```
+
+**第一版这里写的是 `return ret`，结果只有 9 个引脚注册成功**（撞到 gpio0 就
+整个放弃了）。这是第二次烧录的原因。
 
 ### 1.3 用法
 
 ```
-nsh> ls /dev | grep gpio        # gpio0 gpio1 ... gpio29（27 个）
-nsh> gpio -o 1 /dev/gpio25      # 板载 LED 亮
-nsh> gpio -o 0 /dev/gpio25      # 灭
-nsh> cat /proc/gpio             # 每条线的类型、当前值、中断计数
+nsh> ls /dev                  # 27 个 gpioN + i2c0 + leds0 + watchdog0 ...
+nsh> gpio -o 1 /dev/gpio25    # 板载 LED 亮
+nsh> gpio -o 0 /dev/gpio25    # 灭
+nsh> cat /proc/gpio           # 每条线的类型、当前值、中断计数
 ```
 
 `gpio` 这个命令来自 `CONFIG_EXAMPLES_GPIO`（`apps/examples/gpio`），
-它走标准 `GPIOC_WRITE` ioctl，所以**任何 app 都能用同一套接口**：
+走标准 `GPIOC_WRITE` ioctl，任何 app 都能用同一套接口：
 
 ```c
 int fd = open("/dev/gpio25", O_RDWR);
@@ -75,12 +96,25 @@ bool v = true;
 ioctl(fd, GPIOC_WRITE, (unsigned long)&v);
 ```
 
-### 1.4 心跳灯
+### 1.4 ⚠️ `gpio` 命令的 "Verify: Value=N" 不可信
 
-`rp23xx_heartbeat.c` 仍然编进来、`rp23xx_heartbeat_start()` 仍然存在，
-但 **bringup 里不再调用它**（这一版就是你要的"灯不亮"）。
-要恢复闪烁：`gpio -t 3 -o 1 /dev/gpio25` 这类手动操作，或者以后写一个
-ELF app 自己定时翻转 —— 都不需要重新烧固件。
+它写完用 `rp23xx_gpio_get()` 读回，读的是 `SIO_GPIO_IN`（**焊盘电平**），
+不是输出锁存器。`SIO_GPIO_OE` 的对应位是 0 时引脚悬空，读回和锁存器无关。
+
+要判断"到底关掉没有"，只能看这两个寄存器 —— 用热加载的 `gpiodump`：
+
+| 寄存器 | 偏移 | 含义 |
+|---|---|---|
+| `SIO_GPIO_OUT` | `0xd0000000 + 0x10` | 输出锁存器 |
+| `SIO_GPIO_OE` | `+0x30` | 输出驱动使能 |
+| `SIO_GPIO_OUT_SET` | `+0x18` | 写 1 **置位** |
+| `SIO_GPIO_OUT_CLR` | `+0x20` | 写 1 **清零** |
+| `SIO_GPIO_OE_SET` | `+0x38` | 写 1 使能 |
+| `SIO_GPIO_OE_CLR` | `+0x40` | 写 1 关闭 |
+
+**SET/CLR 不是相邻 +4**：`OUT 0x10` / `OUT_SET 0x18` / `OUT_CLR 0x20`，
+中间跳过了 `HI_OUT`。我第一版按 +4 把 CLR 写成 `0x18`，
+于是"关灯"其实**又置位了一次**。这个坑是 `gpiodump` 的寄存器快照当场抓出来的。
 
 ---
 
@@ -102,21 +136,22 @@ CONFIG_RP23XX_I2C0_SCL_GPIO=17
   不需要外部再配引脚。
 - 设备节点：**`/dev/i2c0`**，走 `I2CIOC_TRANSFER` + `struct i2c_transfer_s`。
 
-### 2.1 冒烟测试（不动固件）
-
-```
-nsh> ls /dev | grep i2c        # 期望看到 i2c0
-```
-
-进一步探测屏在不在，用 ELF app 发一个 1 字节写（SH1107 地址 7 位 `0x3C`）：
+### 2.1 ⚠️ `struct i2c_msg_s.frequency` 必须填
 
 ```c
-struct i2c_msg_s msg = { .addr = 0x3C, .flags = 0, .buffer = &cmd, .length = 1 };
-struct i2c_transfer_s xfer = { .msgv = &msg, .msgc = 1 };
-ioctl(fd, I2CIOC_TRANSFER, (unsigned long)&xfer);
+struct i2c_msg_s msg;
+memset(&msg, 0, sizeof(msg));
+msg.addr      = 0x3c;
+msg.frequency = 400000;   /* ← 不填就是 0，驱动算出垃圾分频 */
 ```
 
-返回 0 说明屏 ACK 了。
+`frequency = 0` 时 `rp23xx_i2c_setfrequency()` 拿到 0 去算 lcnt/hcnt，
+短包（1 字节）居然还能成功，**长包直接 `TX_ABRT`，返回 `-ENODEV`**。
+
+症状：`oled: page 0 failed: 19`（19 = ENODEV）。
+
+**所以"探测 ACK 了"不能当作"I2C 配置正确"的证据** —— 1 字节探测在
+`frequency=0` 下也会过。
 
 ---
 
@@ -134,19 +169,32 @@ CONFIG_RP23XX_WS2812_PWR_GPIO=-1   # 这块板没有 WS2812 电源控制脚
 ```
 
 - 驱动在 `arch/arm/src/rp23xx/rp23xx_ws2812.c`，**自己带 PIO 程序**
-  （`ws2812_program_instructions`），开机在 `rp23xx_common_bringup()` 里
-  注册成 `/dev/leds0`。
+  （`ws2812_program_instructions`）。
 - 时钟分频按 `BOARD_SYS_FREQ`（150 MHz）算：`divisor = 150e6<<8 / (9*800000)`。
 - 设备节点：**`/dev/leds0`**。**每颗灯 4 字节**（`WS2812_RW_PIXEL_SIZE 4`，
-  24 位值按 32 位打包，`WWRRGGBB` 会被驱动换成 `GGRRBBWW` 的 WS2812 顺序），
+  24 位值按 32 位打包，`WWRRGGBB` 会被驱动换成 `GGRRBBWW`），
   4 颗 = **16 字节，长度必须是 4 的倍数**，否则 `-EINVAL`。
 
-### 3.1 和裸机 v1.9 的差别
+### 3.1 关灯的写法
+
+```
+nsh> dd if=/dev/zero of=/dev/leds0 bs=16 count=1
+```
+
+16 个 0 字节 = 4 颗全黑。实测 `write` 返回 16、`errno 0`。
+
+### 3.2 PIO 程序是"打开时才装"的
+
+`my_open()` 里才调 `rp23xx_pio_add_program()`。所以开机后、第一次写灯之前，
+GPIO16 的 `funcsel` 是 31（NULL，高阻），不是 `6`（PIO0）。
+**不能假设 `/dev/leds0` 在开机时就已经接管了引脚。**
+
+### 3.3 和裸机 v1.9 的差别
 
 裸机用的是 pico-sdk 的 `ws2812.pio`（`rp2350/src/ws2812.pio`），
-NuttX 用的是上游自带的另一份 PIO 程序。**两份不同的代码，行为应当一致，
-但没有在你这块板上验证过。** 如果 `/dev/leds0` 打不开，说明 PIO 认不到，
-那是驱动层问题，不影响 GPIO 和 I2C。
+NuttX 用的是上游自带的另一份 PIO 程序。两份不同的代码，行为应当一致，
+但**没有在这块板上做过"灯真的按颜色亮"的目视确认** ——
+只确认了 `write()` 被驱动接受、返回 16。
 
 ---
 
@@ -158,83 +206,93 @@ CONFIG_BINFMT_ELF_RELOCATABLE=y
 CONFIG_LIBC_ELF_SYSTEM_SYMTAB=y
 CONFIG_NSH_FILE_APPS=y
 CONFIG_LIBC_ENVPATH=y
-CONFIG_ELF_STACKSIZE=2048
+CONFIG_ELF_STACKSIZE=2048        # 见 4.3：默认太小
 ```
 
 - `libs/libc/elf_sys_symtab.c` 由 `tools/mksymtab` 从三张 csv
-  （`libc.csv` / `libm.csv` / `syscall.csv`）自动生成，
-  这一版共 **799 个符号**。
+  （`libc.csv` / `libm.csv` / `syscall.csv`）自动生成，共 **799 个符号**。
 - 已确认导出：`open` `close` `read` `write` `ioctl` `usleep` `poll`
   `mmap` `_exit` `pthread_create` `task_create` `sigaction` `sched_yield`。
-  **没有** arch/board 的内部函数 —— 这是对的：app 要用硬件就走 `/dev/*`，
-  不直接碰寄存器。
-- 模块产物在 `apps/bin/`，例：`hello`（2,072 B，`ELF 32-bit LSB relocatable`）。
+  **没有** arch/board 的内部函数 —— app 要用硬件就走 `/dev/*`，不直接碰寄存器。
 
 ### 4.1 用法
 
 ```
-nsh> cp /mnt/xipfs/myapp /tmp/myapp     # 或直接从 xipfs 跑
-nsh> /mnt/xipfs/myapp                   # 跑起来，USB 不掉线
+nsh> /mnt/xipfs/hello      # 直接跑，USB 不掉线
 ```
 
-APP 跑在独立 task 里，**`tud_task()` 继续被调用**，所以 HID/CDC 都不会停
-—— 这一点比裸机 v1.9 的 `app_loader` 强：那边 `CMD_APP_RUN` 是阻塞的，
+APP 跑在独立 task 里，`tud_task()` 继续被调用，所以 HID/CDC 都不会停。
+**这一点比裸机 v1.9 的 `app_loader` 强**：那边 `CMD_APP_RUN` 是阻塞的，
 APP 不返回 USB 就停摆，连个会刷新屏幕的 app 都跑不了。
 
-### 4.2 写一个 app 的最小骨架
+### 4.2 写一个 app
 
-```c
-#include <stdio.h>
-#include <fcntl.h>
-#include <unistd.h>
+在 `apps/` 下加一个目录，`Makefile` 里 `MODULE = m`，产物是 relocatable ELF。
 
-int main(int argc, char **argv)
-{
-  for (;;) { puts("tick"); sleep(1); }
-  return 0;
-}
+本仓库的 app 源码放在 `nuttx-build/nuttx-patch/apps/<name>/`，
+一键编译：
+
+```bash
+bash nuttx-build/tmp/mkapp.sh <name>
+# 产物：nuttx-build/tmp/<name>.elf
 ```
 
-编译时用 NuttX 的 app 框架（`apps/` 下加一个目录，`MODULE = m`），
-产物是 relocatable ELF，cp 到板子就能跑。
+上传：`.\build\rpfm_fs.exe put nuttx-build\tmp\<name>.elf /<name>`
+
+### 4.3 ⚠️ 栈只有 2 KB（`CONFIG_ELF_STACKSIZE=2048`）
+
+**不要在大局部变量上放帧缓冲。** OLED 的 2 KB 帧缓冲放栈上时，一进 `main`
+就溢出，现象是敲完命令**什么都不打印**（不是报错，是任务直接死了）。
+
+解法：缓冲改 `static`，或者在自己的 `Makefile` 里写 `STACKSIZE = 4096`。
 
 ---
 
-## 5. 屏幕：为什么这次没进固件
+## 5. 屏幕：SH1107 走 /dev/i2c0，做成 ELF app
 
-`wip/hotload-v1.11` 分支上已有的 `oled.c`（250 行）+ `oled_app.c`（197 行）
-+ `oled_font.h`（128 行）是**裸机内核里的实现**，直接调 pico-sdk 的
-`i2c_write_timeout_us()`。搬到 NuttX 只需要把那一层换成 `/dev/i2c0` 的
-`I2CIOC_TRANSFER`，其余（25 条初始化命令、页模式、列地址两条命令、差分、
-旋转、字库）原样可用。
+源码 `nuttx-build/nuttx-patch/apps/oled/`（`oled_sh1107.c` + `oled_font.h`），
+从 `wip/hotload-v1.11` 的裸机 `oled.c` 移植而来，**只换了传输层**：
 
-**它必须是一个 ELF app，不能进内核。** 这正是你要的分工：
+| 裸机 | NuttX |
+|---|---|
+| `i2c_write_timeout_us(i2c, addr, buf, n, false, timeout)` | `ioctl(fd, I2CIOC_TRANSFER, &xfer)` |
 
-- I2C 传输这种"一次调对就不再动"的东西在系统里（`/dev/i2c0`）
-- 字库、折行、旋转这种"要反复试"的东西在 app 里（put 一个文件就生效）
+其余（25 条初始化命令、页模式、列地址两条命令、一页 128 字节整段发、
+字库、旋转）原样保留，因为每一条都是当年盯着全黑的屏试出来的。
 
-`docs/平台化_Flash卷与热加载.md` §0.0 记了裸机上那五次失败的真因，其中
-三条直接适用于 app 写法：
+### 5.1 必须照抄的四条
 
-1. **一页必须一次发 128 字节**（第一版加了 `n > 64 return`，整屏一字节没写）
-2. **初始化里的 `0x8D,0x14` 电荷泵不能省**（少了全黑且零错误反馈）
-3. **别在启动路径上做有失败可能的硬件探测**（五次里有两次是探测把 USB 搞哑）
+1. **`0x8D,0x14`（电荷泵）**：少了屏全黑且零错误反馈。
+2. **列地址是两条命令**：`0x10|hi`、`0x00|lo`。SH1107 不是 SSD1306。
+3. **一页必须一次发 128 字节**。第一版加了 `n > 64 return` 上限又在清屏时传
+   128 ⇒ 整屏一个字节都没写过 ⇒ 上电 RAM 随机图案 = "一堆麻花"。
+4. **`0xA8,0x7F`** 1/128 驱动、**`0xDA,0x12`** COM 引脚配置，改了会"只亮一半"或错行。
+
+### 5.2 实测
+
+```
+nsh> /mnt/xipfs/oled
+oled: 16 pages pushed to 0x3c
+```
+
+屏幕出画面，USB 不掉线，**不需要重新烧固件**。
 
 ---
 
-## 6. 验证清单（烧录后按顺序做）
+## 6. 验证清单
 
 ```
 nsh> uname -a                  # 时间戳应是 Dec  1 2026 之后
-nsh> ls /dev                   # 期望新增：gpio0..29, i2c0, leds0, watchdog0
+nsh> ls /dev                   # 27 个 gpioN + i2c0 + leds0 + watchdog0
+nsh> cat /proc/gpio            # 27 行
 nsh> gpio -o 1 /dev/gpio25     # 灯亮
-nsh> gpio -o 0 /dev/gpio25     # 灯灭  ← 这一条就是你要的"能关掉"
-nsh> cat /proc/gpio            # gpio25 有记录
-nsh> /mnt/xipfs/hello          # ELF 跑起来，打印 Hello, world!
+nsh> gpio -o 0 /dev/gpio25     # 灯灭（但看 gpiodump 才准）
+nsh> /mnt/xipfs/gpiodump       # SIO_OUT / SIO_OE 快照
+nsh> /mnt/xipfs/ledoff         # 关灯 + WS2812 全黑
+nsh> /mnt/xipfs/oled           # 屏幕出画面
+nsh> /mnt/xipfs/gpiotest       # GPIO + WS2812 + I2C 三合一冒烟
 nsh> ps                        # 不该有 heartbeat
 ```
-
-WS2812 和屏幕需要各自写一个小 app 才能验，不在这个清单里。
 
 ---
 
@@ -242,22 +300,20 @@ WS2812 和屏幕需要各自写一个小 app 才能验，不在这个清单里�
 
 | 项 | 状态 |
 |---|---|
-| GPIO 字符设备 | 新增代码，**编译通过，未上板** |
-| I2C0 | 用上游驱动，配置正确，**未上板** |
-| WS2812 | 用上游驱动（另一份 PIO 程序），**未上板** |
-| ELF 热加载 | 上游机制，`libs/libc/elf_sys_symtab.c` 478 行 / 799 符号已生成 |
-| 屏幕 | **不在固件里**，要写成 ELF app |
-| SID 播放 | **不在固件里**（这是 NuttX 线最大的缺口，v1.9 才有） |
-| 心跳灯 | 代码在、不启用 |
-
-上一版 `nuttx-usbnsh-hb.uf2`（md5 `4dc10628…`）完整保留在
-`backup/uf2/`，随时可以烧回去。
+| GPIO 字符设备 | 新增代码，**上机验证：27 条全注册、点灯关灯可用** |
+| I2C0 | 用上游驱动，**上机验证：屏 ACK、16 页刷完** |
+| WS2812 | 用上游驱动（另一份 PIO 程序），**写入被接受，未做颜色目视确认** |
+| ELF 热加载 | 上游机制，799 符号，**7 个 app 全部跑通** |
+| 屏幕 | **ELF app，已点亮**，改显示只需 put 一个文件 |
+| 板载灯 | 永久熄灭（`LED_STACKCREATED=0` + 早初始化拉低） |
+| **SID 播放** | **不在固件里** —— 这是 NuttX 线唯一的实质缺口，v1.9 才有 |
 
 ---
 
 ## 8. 相关文档
 
-- `docs/NuttX_上板操作手册.md` —— COM7 + DTR/RTS、烧录、判活
-- `docs/NuttX_USBHID_RPFM_实测.md` —— 自写的 HID 设备类、延迟应答、看门狗
-- `docs/NuttX_ELF热加载_实测.md` —— `exec()` 走内核符号表的经过
-- `docs/平台化_Flash卷与热加载.md` §0.0 —— 裸机热加载五次失败的真因
+- [`NuttX_板载灯与WS2812关闭.md`](NuttX_板载灯与WS2812关闭.md) —— 灯为什么关不掉、SIO 寄存器坑
+- [`NuttX_上板操作手册.md`](NuttX_上板操作手册.md) —— COM7 + DTR/RTS、烧录、判活、固件对照表
+- [`NuttX_USBHID_RPFM_实测.md`](NuttX_USBHID_RPFM_实测.md) —— 自写 HID 设备类、延迟应答、看门狗
+- [`NuttX_ELF热加载_实测.md`](NuttX_ELF热加载_实测.md) —— `exec()` 走内核符号表的经过
+- [`平台化_Flash卷与热加载.md`](平台化_Flash卷与热加载.md) §0.0 —— 裸机热加载五次失败的真因
