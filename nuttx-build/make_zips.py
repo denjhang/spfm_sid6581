@@ -86,6 +86,8 @@ DOCS_BIN = (
     "docs/NuttX_应用开发全流程.md",
     "docs/NuttX_PowerShell客户端.md",
     "docs/框架横评_单片机开发生态.md",
+    "docs/分析_STC32G上RTOS的可行性.md",
+    "docs/选型_ESP32与PicoRuby对比.md",
     "docs/NuttX_HID文件通道.md",
     "docs/NuttX_屏幕应用_使用说明.md",
     "docs/NuttX_屏幕驱动_字形残缺定位.md",
