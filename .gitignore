@@ -46,3 +46,16 @@ refs/*.pdf
 
 # release zips are built, not tracked
 spfm_sid6581-rp2350-v*.zip
+
+# 框架横评用的上游整树（1.8 GB 等，只作本地参考，不进 git）
+refs/rtthread/
+refs/liteos-src/
+refs/ucos3-src/
+refs/micropythonOS-src/
+refs/picoruby-src/
+refs/pimoroni-micropython/
+refs/rp2350-frameworks/
+refs/rt-thread-repo/
+refs/rt-thread-broken/
+refs/pocketjs-src/
+refs/rt-thread-repo/
