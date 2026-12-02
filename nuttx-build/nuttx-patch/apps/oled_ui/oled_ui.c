@@ -47,6 +47,7 @@
 enum
 {
   S_SOUND = LM_S_USER,
+  S_ROTATION,
   S_COUNT
 };
 
@@ -58,9 +59,22 @@ static const int32_t g_defaults[S_COUNT] =
   [LM_S_MOTION]     = 100,
   [LM_S_VIBRATE]    = 0,
   [S_SOUND]         = 1,
+  [S_ROTATION]      = 0,
 };
 
+/* 当前面板旋转角度。菜单改动它，flush 和编码器方向各自去读。
+ *
+ * 放在设置里而不是单独一个变量，是为了让它和 Invert / Brightness 一样
+ * 走同一条 lm_setting_set 通道；读取点只有两处（port_flush、pump_encoder），
+ * 都是每帧读一次整数，开销可以忽略。 */
 static lm_ui_t s_ui;
+
+static int g_start_rot;   /* --rot=NN，命令行起手角度 */
+
+static int ui_rot(void)
+{
+  return (int)lm_get(&s_ui.settings, S_ROTATION);
+}
 
 /****************************************************************************
  * 状态栏
@@ -644,12 +658,18 @@ static const lm_option_t motion_opts[] =
   { 100, "Normal" }, { 50, "Slow" }, { 150, "Fast" },
 };
 
+static const lm_option_t rot_opts[] =
+{
+  { 0, "0" }, { 90, "90" }, { 180, "180" }, { 270, "270" },
+};
+
 static const lm_menu_item_t display_items[] =
 {
   LM_ITEM_TOGGLE ("Invert",     LM_S_INVERT),
   LM_ITEM_OPTION ("Auto sleep", LM_S_AUTOSLEEP, sleep_opts),
   LM_ITEM_OPTION ("Motion",     LM_S_MOTION, motion_opts),
   LM_ITEM_SHEET  ("Brightness", open_bright, fmt_bright),
+  LM_ITEM_OPTION ("Rotation",   S_ROTATION, rot_opts),
 };
 
 LM_MENU_DEFINE(display_menu, "Display", display_items);
@@ -1129,7 +1149,7 @@ typedef struct
  *   主菜单图标  0 Console / 1 Status / 2 Settings / 3 Display / 4 About
  *   Settings    0 Display(子菜单) / 1 Toast / 2 Reset defaults
  *   Display     0 Invert(开关) / 1 Auto sleep(选项) / 2 Motion(选项)
- *               3 Brightness(滑条叠层)
+ *               3 Brightness(滑条叠层) / 4 Rotation(选项 0/90/180/270)
  *   进菜单时 sel 落在 0，所以"直接 OK"就是选第一项，**不要再先 NEXT**。
  *   这正是上一版走查走错的地方：多按了一次 NEXT，跑到 Toast 上去了。
  */
@@ -1200,6 +1220,19 @@ static const wstep_t g_walk[] =
   {  300, WK_OK,    "close sheet" },
   {  900, WK_CHECK, "sheet closed",               3, "Display", 0 },
 
+  /* Display: 4 Rotation —— 依次转 90 / 180 / 270 / 回 0，每一档都截一张。
+   * 截图脚本会自动把它转回逻辑方向，所以四张图应该和 0 度那张一模一样；
+   * 不一样就说明转置写错了。 */
+  {  300, WK_NEXT,  "sel Rotation" },
+  {  300, WK_OK,    "rotation -> 90" },
+  {  700, WK_DUMP,  "rot90 screenshot" },
+  {  300, WK_OK,    "rotation -> 180" },
+  {  700, WK_DUMP,  "rot180 screenshot" },
+  {  300, WK_OK,    "rotation -> 270" },
+  {  700, WK_DUMP,  "rot270 screenshot" },
+  {  300, WK_OK,    "rotation -> 0" },
+  {  700, WK_DUMP,  "rot0 screenshot again" },
+
   {  300, WK_BACK,  "BACK -> Settings" },
   {  900, WK_CHECK, "settings again",             2, "Settings", 0 },
 
@@ -1229,7 +1262,10 @@ static const wstep_t g_walk[] =
   /* sel 2 -> 3 = Display (直接进) */
   {  300, WK_NEXT,  "turn to sel=3 Display" },
   {  300, WK_OK,    "OK on Display" },
-  {  900, WK_CHECK, "display via carousel",       2, "Display", 0 },
+  /* 900 ms 在这里是卡边的：OK 之后同时有"主页入场动画"+"页面 zoom 转场"
+   * 两段叠着跑，帧率掉到 30 出头时 zoom 会超过 900 ms 还没落定，
+   * 断言就读到 tr=1 而误判 FAIL。给到 1400，和 Console / Status 一致。 */
+  { 1400, WK_CHECK, "display via carousel",       2, "Display", 0 },
   {  600, WK_DUMP,  "display via carousel shot" },
   {  300, WK_BACK,  "BACK -> home" },
   {  900, WK_CHECK, "home, sel=3",                1, "SPFM", 0 },
@@ -1317,7 +1353,7 @@ static void walk_dump(void)
    * 上一次的内容，直接截会得到半新半旧的图。 */
   /* 录制这一屏的原始 I2C 事务，给上位机从机模拟器回放用 */
   sh1107_trace_begin();
-  sh1107_flush_pages(fb, 0xffff);   /* 16 页全发；0xff 只覆盖上半屏 */
+  sh1107_flush_pages(fb, 0xffff, ui_rot());   /* 16 页全发；0xff 只覆盖上半屏 */
   sh1107_trace_end();
   sh1107_wire_snapshot(wire, &valid);
 
@@ -1330,19 +1366,41 @@ static void walk_dump(void)
       return;
     }
 
-  for (y = 0; y < LM_H; y++)
-    {
-      for (x = 0; x < LM_W; x++)
-        {
-          int bit = (y & 7);
-          int idx = (y >> 3) * LM_W + x;
+  /* 输出**逻辑方向**的图（和以前一样，可以直接和旧截图 diff）。
+   *
+   * 旁路缓冲里存的是面板实际收到的字节，旋转之后它是转过的画面，
+   * 所以取点时要把逻辑坐标反推成面板坐标（sh1107_page_bytes 的逆变换）：
+   *
+   *   0    panel(col,row) = (x, y)
+   *   90   panel           = (127 - y, x)
+   *   180  panel           = (127 - x, 127 - y)
+   *   270  panel           = (y, 127 - x) */
+  {
+    int rot = ui_rot();
 
-          line[x] = (wire[idx] & (1u << bit)) ? '#' : '.';
-        }
+    for (y = 0; y < LM_H; y++)
+      {
+        for (x = 0; x < LM_W; x++)
+          {
+            int col;
+            int row;
 
-      line[LM_W] = '\n';
-      write(fd, line, LM_W + 1);
-    }
+            switch (rot)
+              {
+                case 90:  col = LM_W - 1 - y; row = x;            break;
+                case 180: col = LM_W - 1 - x; row = LM_H - 1 - y; break;
+                case 270: col = y;            row = LM_W - 1 - x; break;
+                default:  col = x;            row = y;            break;
+              }
+
+            line[x] = (wire[(row >> 3) * LM_W + col] & (1u << (row & 7)))
+                      ? '#' : '.';
+          }
+
+        line[LM_W] = '\n';
+        write(fd, line, LM_W + 1);
+      }
+  }
 
   close(fd);
 
@@ -1352,14 +1410,23 @@ static void walk_dump(void)
     }
 
   /* 按页统计"总线上还是旧内容"的页数。脏页刷新时没重画的页在面板里
-   * 仍是上一帧，所以和 fb 不同是正常的；stale=0 才说明整屏已经追上 UI。 */
-  for (y = 0; y < LM_PAGES; y++)
-    {
-      if (memcmp(wire + (size_t)y * LM_W, fb + (size_t)y * LM_W, LM_W) != 0)
-        {
-          stale++;
-        }
-    }
+   * 仍是上一帧，所以和 fb 不同是正常的；stale=0 才说明整屏已经追上 UI。
+   *
+   * 90/270 下 fb 的页和面板的页不是一回事，要先把 fb 按同样的角度算成
+   * 面板页再比，否则整屏都会"stale"。 */
+  {
+    uint8_t want[LM_W];
+
+    for (y = 0; y < LM_PAGES; y++)
+      {
+        sh1107_page_bytes(fb, ui_rot(), y, want);
+
+        if (memcmp(wire + (size_t)y * LM_W, want, LM_W) != 0)
+          {
+            stale++;
+          }
+      }
+  }
 
   {
     uint32_t fbd = 2166136261u;
@@ -1615,9 +1682,20 @@ static void walk_tick(void)
 static void pump_encoder(void)
 {
   int step;
+  int rev;
+
+  /* 180 度时整个界面是倒过来的，顺时针转会觉得条目在往反方向走，
+   * 所以把方向翻一下。90 / 270 时逻辑"右"落在物理的"下"，用户视线
+   * 是侧着的，两个方向都说得通，保持逻辑映射不动。 */
+  rev = ui_rot() == 180;
 
   while ((step = enc_step_pop()) != 0)
     {
+      if (rev)
+        {
+          step = -step;
+        }
+
       lm_ui_post(&s_ui, step > 0 ? LM_KEY_NEXT : LM_KEY_PREV, LM_PRESS);
     }
 }
@@ -1667,7 +1745,7 @@ static uint8_t port_keys(void *ctx)
  * 条目账目（必须和源码一致，改了菜单就得改这里）：
  *   轮播  N_ITEMS = 5   Console / Status / Settings / Display / About
  *   Settings        3   Display(子菜单) / Toast / Reset defaults
- *   Display         4   Invert / Auto sleep / Motion / Brightness(叠层)
+ *   Display         5   Invert / Auto sleep / Motion / Brightness(叠层) / Rotation
  *
  * **故意不碰 Reset defaults**：它会写 flash，demo 跑几小时等于反复磨损
  * 同一个扇区。要覆盖对话框请用 --walk（它只跑一遍）。
@@ -1863,7 +1941,7 @@ static void demo_tick(uint32_t now)
 static void port_flush(void *ctx, const uint8_t *fb, uint16_t pages)
 {
   (void)ctx;
-  sh1107_flush_pages(fb, pages);
+  sh1107_flush_pages(fb, pages, ui_rot());
 }
 
 static void port_contrast(void *ctx, uint8_t level)
@@ -1971,6 +2049,11 @@ int main(int argc, char **argv)
         {
           s_demo = 1;
         }
+      else if (strncmp(argv[i], "--rot=", 6) == 0)
+        {
+          /* --rot=90 直接起在某个角度，省得每次进菜单点。 */
+          g_start_rot = atoi(argv[i] + 6);
+        }
     }
 
   signal(SIGINT, on_signal);
@@ -2013,8 +2096,15 @@ int main(int argc, char **argv)
   port.key_layout   = LM_LAYOUT_3KEY;
 
   lm_ui_init(&s_ui, &port, g_defaults, S_COUNT);
-  lm_ui_start(&s_ui, &s_boot.base);
 
+  /* --rot=NN 要在 lm_ui_start 之前写进设置：start 会立刻唤醒并整屏刷新，
+   * 晚一步就会先按 0 度画一帧再翻过来，看得出跳一下。 */
+  if (g_start_rot == 90 || g_start_rot == 180 || g_start_rot == 270)
+    {
+      lm_setting_set(&s_ui, S_ROTATION, g_start_rot);
+    }
+
+  lm_ui_start(&s_ui, &s_boot.base);
   /* 开机就把 /dev/conmon 打开，主循环每轮抽干进 2 KB 环形缓冲。
    * 这样 Console 页任何时候进去都有历史可看 —— 不是进页面时才去抢一次。
    * （s_monfd 的打开失败只影响 Console 页，不影响其它一切。） */

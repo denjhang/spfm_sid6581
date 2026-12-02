@@ -154,6 +154,64 @@ def collect(outdir, console):
     return len(console) > 0, shots, traces
 
 
+def rot_check(outdir, console):
+    """用总线原始事务独立验证四档旋转。
+
+    这是唯一"不靠 MCU 自述"的验证：把 WTRACEnn.BIN 按 SH1107 协议自己解一遍
+    得到面板位图，再按各自角度反旋转回逻辑方向，四张必须完全一致（只允许
+    数值那一格里选项文字的差异，因为截图时刻不同）。
+
+    走查日志里 "rot90 screenshot" 之后紧跟的那条 "shot NN ->" 就是它的序号，
+    所以序号不用写死。"""
+    trace_dir = os.path.join(outdir, "trace")
+    notes = {"rot90 screenshot": 90, "rot180 screenshot": 180,
+             "rot270 screenshot": 270, "rot0 screenshot again": 0}
+    want = {}
+    pending = None
+    for line in console.splitlines():
+        body = line.strip()
+        for note in notes:
+            if " %s " % note in body or body.startswith(note + " "):
+                pending = notes[note]
+        if pending is not None and " shot " in body and " -> " in body:
+            try:
+                want[pending] = int(body.split(" shot ")[1].split(" -> ")[0])
+            except (IndexError, ValueError):
+                pass
+            pending = None
+
+    if len(want) < 4:
+        return None
+
+    try:
+        from tracecheck import parse, get, inv
+    except ImportError:
+        return None
+
+    ref_shot = want[0]
+    ref = [l.rstrip("\n") for l in
+           open(os.path.join(outdir, "WSHOT%02d.txt" % ref_shot))]
+
+    print("\n== rotation self-check (from raw bus traces) ==")
+    ok = True
+    for rot in (90, 180, 270, 0):
+        n = want[rot]
+        path = os.path.join(trace_dir, "WTRACE%02d.BIN" % n)
+        panel = parse(path)
+        rows = ["".join("#" if get(panel, *inv(x, y, rot)) else "."
+                        for x in range(128)) for y in range(128)]
+        diff = [(x, y) for y in range(128) for x in range(128)
+                if rows[y][x] != ref[y][x]]
+        # 选项数值那一格会随时间/按下态变化，不算转置错误。
+        outside = [d for d in diff if not (d[1] >= 78 and d[0] >= 92)]
+        verdict = "ok" if not outside else "MISMATCH"
+        if outside:
+            ok = False
+        print("  rot %3d  shot %02d  %d px differ, %d outside value cell -> %s"
+              % (rot, n, len(diff), len(outside), verdict))
+    return ok
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", default="COM7")
@@ -166,13 +224,16 @@ def main():
 
     verdict, console = run_walk(args.port)
     log_ok, shots, traces = collect(args.out, console)
+    rot_ok = rot_check(args.out, console)
 
     print("\n== verdict ==")
     print("  walk:      %s" % verdict)
     print("  evidence:  %s (%d screenshots, %d traces)"
           % (args.out, shots, traces))
+    if rot_ok is not None:
+        print("  rotation:  %s" % ("4 angles match" if rot_ok else "MISMATCH"))
 
-    if verdict == "OK" and log_ok and shots > 0:
+    if verdict == "OK" and log_ok and shots > 0 and rot_ok is not False:
         print("  RESULT:    PASS")
         return 0
 

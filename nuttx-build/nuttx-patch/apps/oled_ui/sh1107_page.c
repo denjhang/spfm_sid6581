@@ -178,15 +178,29 @@ static void cmd3(uint8_t a, uint8_t b)
  */
 #define PAGE_CHUNK 8
 
-static void page_burst(uint8_t page, const uint8_t *src)
+/* 写面板第 page 页、第 start 列起的 len 列。
+ *
+ * 90 / 270 旋转之后，一个脏的逻辑页只对应面板上的 8 列，而这 8 列横跨全部
+ * 16 个面板页。整页 128 字节写会浪费 16 倍带宽，所以这里要能只写一段。
+ * 列地址是 0x10|高4位、低4位两条（SH1107 的列地址只有 7 位）。 */
+static void page_burst_span(uint8_t page, const uint8_t *src,
+                            int start, int len)
 {
   struct i2c_msg_s msg;
   struct i2c_transfer_s xfer;
   uint8_t cmd[4];
   uint8_t buf[1 + PAGE_CHUNK];
   int off;
+  int end = start + len;
 
   if (s_fd < 0)
+    {
+      return;
+    }
+
+  if (start < 0) start = 0;
+  if (end > OLED_COLS) end = OLED_COLS;
+  if (start >= end)
     {
       return;
     }
@@ -198,11 +212,11 @@ static void page_burst(uint8_t page, const uint8_t *src)
   xfer.msgv     = &msg;
   xfer.msgc     = 1;
 
-  /* 页号 + 列地址 0，一条控制字节串搞定 */
+  /* 页号 + 列地址，一条控制字节串搞定 */
   cmd[0] = 0x00;
   cmd[1] = (uint8_t)(0xb0 | page);
-  cmd[2] = 0x10;
-  cmd[3] = 0x00;
+  cmd[2] = (uint8_t)(0x10 | ((start >> 4) & 0x0f));
+  cmd[3] = (uint8_t)(start & 0x0f);
 
   msg.buffer = cmd;
   msg.length = 4;
@@ -215,15 +229,15 @@ static void page_burst(uint8_t page, const uint8_t *src)
 
   trace_add(cmd, 4);
 
-  /* 这一串是 0xB0|page 定页 + 0x10/0x00 定列 0，跟踪一下当前位置，
+  /* 这一串是 0xB0|page 定页 + 列地址，跟踪一下当前位置，
    * 后面的数据字节就按这个地址落到旁路缓冲里。 */
   s_wire_page = page;
-  s_wire_col  = 0;
+  s_wire_col  = (uint8_t)start;
 
-  /* 数据按 16 字节一段；页地址模式会自动递增列 */
-  for (off = 0; off < OLED_COLS; off += PAGE_CHUNK)
+  /* 数据按 8 字节一段；页地址模式会自动递增列 */
+  for (off = start; off < end; off += PAGE_CHUNK)
     {
-      int n = OLED_COLS - off;
+      int n = end - off;
       int i;
 
       if (n > PAGE_CHUNK)
@@ -259,9 +273,61 @@ static void page_burst(uint8_t page, const uint8_t *src)
         }
     }
 
-  if (s_wire_col >= OLED_COLS)
+  /* 只有"整页 128 列都写过"才置有效位。90/270 是分段写，累计列数
+   * 记不准（同一列可能被写多次），宁可少报也不假报 —— 这个标志只用于
+   * 走查日志里区分"某页一次都没发"和"发过"。 */
+  if (len >= OLED_COLS)
     {
       s_wire_valid |= (uint16_t)(1u << page);
+    }
+}
+
+/* 逻辑帧 -> 面板页（只算，不发）。
+ *
+ * SH1107 的 GRAM 是页格式：一个字节 = 一列里纵向 8 个像素。所以旋转
+ * 不能靠调面板寄存器解决（那只能做 0/180），必须自己转置：
+ *
+ *   面板像素 (col, page*8 + b)  <-  逻辑像素 (lx, ly)
+ *     0    : lx = col,      ly = Y
+ *     90   : lx = Y,        ly = 127 - col
+ *     180  : lx = 127 - col,ly = 127 - Y
+ *     270  : lx = 127 - Y,  ly = col
+ *
+ * 90 / 270 下 8 个 bit 来自逻辑上**同一行**的 8 个相邻列，所以一个逻辑页
+ * （8 行）整体变成面板的 8 列 —— 这正是"脏页掩码在 90/270 下失去局部性"
+ * 的原因。 */
+void sh1107_page_bytes(const uint8_t *fb, int rot, int page, uint8_t *out)
+{
+  int col;
+  int b;
+
+  memset(out, 0, OLED_COLS);
+
+  for (col = 0; col < OLED_COLS; col++)
+    {
+      uint8_t v = 0;
+      int y = page * 8;
+
+      for (b = 0; b < 8; b++)
+        {
+          int lx;
+          int ly;
+
+          switch (rot)
+            {
+              case 90:  lx = y + b;       ly = OLED_COLS - 1 - col; break;
+              case 180: lx = OLED_COLS - 1 - col; ly = OLED_COLS - 1 - (y + b); break;
+              case 270: lx = OLED_COLS - 1 - (y + b); ly = col;       break;
+              default:  lx = col;         ly = y + b;                 break;
+            }
+
+          if (fb[(ly >> 3) * OLED_COLS + lx] & (1u << (ly & 7)))
+            {
+              v |= (uint8_t)(1u << b);
+            }
+        }
+
+      out[col] = v;
     }
 }
 
@@ -350,8 +416,11 @@ void sh1107_clear(void)
 
   for (page = 0; page < OLED_PAGES; page++)
     {
-      page_burst(page, NULL);
+      page_burst_span(page, NULL, 0, OLED_COLS);
     }
+
+  memset(s_wire, 0, sizeof(s_wire));
+  s_wire_valid = 0;
 }
 
 static uint32_t now_ms(void)
@@ -372,9 +441,27 @@ static uint32_t now_ms(void)
  * return，结果只要开机阶段碰到一次瞬时错误，这一整次运行就再也不写屏了：
  * 应用活着、屏幕定在最后一帧，从外面看就是"卡死"。现在改成停 1 秒之后
  * 放行一次试探，坏的总线最多让画面变卡，不会变哑。 */
-void sh1107_flush_pages(const uint8_t *fb, uint16_t pages)
+/* 总线熔断：一笔失败三次就暂停 1 秒，之后放行一次试探。
+ *
+ * 暂停必须是暂停，不能永久锁死（见下面 flush 的旧注释）。返回 1 表示
+ * 这一轮不该继续写。 */
+static int flush_guard(void)
 {
-  uint8_t p;
+  if (s_errors < 3)
+    {
+      return 0;
+    }
+
+  s_suspended = true;
+  s_retry_ms  = now_ms();
+  return 1;
+}
+
+void sh1107_flush_pages(const uint8_t *fb, uint16_t pages, int rot)
+{
+  uint8_t tmp[OLED_COLS];
+  int p;
+  int q;
 
   if (s_fd < 0)
     {
@@ -392,29 +479,119 @@ void sh1107_flush_pages(const uint8_t *fb, uint16_t pages)
       s_errors    = 0;
     }
 
-  for (p = 0; p < OLED_PAGES; p++)
+  switch (rot)
     {
-      if ((pages & (1u << p)) == 0)
-        {
-          continue;
-        }
+      case 90:
+      case 270:
+        /* 逻辑行 -> 面板列。一个脏的逻辑页 = 8 行 = 面板上的 8 列，横跨
+         * 全部 16 个面板页。
+         *
+         * **相邻的脏页必须合并成一段再写。** 16 页全脏时逐页各写 8 列是
+         * 16×16 = 256 组"定位+数据"，比整屏写还慢一倍；合并之后只剩一段
+         * 128 列，就是原来的整屏开销。只脏一页时则只有 16×(定位+8 字节)，
+         * 比整屏省 15/16。 */
+        for (p = 0; p < OLED_PAGES; p++)
+          {
+            sh1107_page_bytes(fb, rot, p, tmp);
 
-      page_burst(p, fb + (size_t)p * OLED_COLS);
+            if (rot == 270)
+              {
+                /* q 的列区间是 [8q, 8q+8)，按 q 升序扫就是列升序 */
+                for (q = 0; q < OLED_PAGES; )
+                  {
+                    int q0;
 
-      if (s_errors >= 3)
-        {
-          /* 这里**只记状态，不打印**。
-           *
-           * 熔断每秒会重新进来一次，总线真的坏了就是每秒一行 printf。
-           * /dev/ttyACM0 的发送缓冲在没人读时会写满，写满之后 write()
-           * 阻塞 —— 主循环卡死、屏幕冻结，而外部一读串口就又"活两下"。
-           * 这个症状被误判过很多次"编码器/UI 死机"。
-           *
-           * 错误计数对外可读（sh1107_errors()），--walk 的判据里已经用它；
-           * 需要现场看日志时用 --dump 写文件，不要往控制台打。 */
-          s_suspended = true;
-          s_retry_ms  = now_ms();
-          return;
-        }
+                    if ((pages & (1u << q)) == 0)
+                      {
+                        q++;
+                        continue;
+                      }
+
+                    for (q0 = q; q0 + 1 < OLED_PAGES &&
+                         (pages & (1u << (q0 + 1))) != 0; q0++)
+                      {
+                      }
+
+                    page_burst_span((uint8_t)p, tmp, q * 8, (q0 - q + 1) * 8);
+
+                    if (flush_guard())
+                      {
+                        return;
+                      }
+
+                    q = q0 + 1;
+                  }
+              }
+            else
+              {
+                /* rot 90：q 的列区间是 [120-8q, 128-8q)，q 降序才是列升序 */
+                for (q = OLED_PAGES - 1; q >= 0; )
+                  {
+                    int q0;
+
+                    if ((pages & (1u << q)) == 0)
+                      {
+                        q--;
+                        continue;
+                      }
+
+                    for (q0 = q; q0 - 1 >= 0 &&
+                         (pages & (1u << (q0 - 1))) != 0; q0--)
+                      {
+                      }
+
+                    /* 逻辑第 q 页的行 [8q, 8q+8) 落在面板列
+                     * [128-8(q+1), 127-8q]；q0 <= q 是区间下端。 */
+                    page_burst_span((uint8_t)p, tmp, OLED_COLS - 8 * (q + 1),
+                                    (q - q0 + 1) * 8);
+
+                    if (flush_guard())
+                      {
+                        return;
+                      }
+
+                    q = q0 - 1;
+                  }
+              }
+          }
+        return;
+
+      case 180:
+        /* 整页落到对面一页，页号与 bit 顺序都反了；掩码仍然精确。 */
+        for (q = 0; q < OLED_PAGES; q++)
+          {
+            if ((pages & (1u << q)) == 0)
+              {
+                continue;
+              }
+
+            p = OLED_PAGES - 1 - q;
+            sh1107_page_bytes(fb, 180, p, tmp);
+            page_burst_span((uint8_t)p, tmp, 0, OLED_COLS);
+
+            if (flush_guard())
+              {
+                return;
+              }
+          }
+        return;
+
+      default:
+        for (p = 0; p < OLED_PAGES; p++)
+          {
+            if ((pages & (1u << p)) == 0)
+              {
+                continue;
+              }
+
+            page_burst_span((uint8_t)p, fb + (size_t)p * OLED_COLS, 0,
+                            OLED_COLS);
+
+            if (flush_guard())
+              {
+                return;
+              }
+          }
+        return;
     }
 }

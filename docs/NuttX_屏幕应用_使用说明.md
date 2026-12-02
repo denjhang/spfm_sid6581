@@ -2,7 +2,7 @@
 
 日期：2026-12-02（v1.12）
 适用固件：`nuttx-build/nuttx-usbnsh-v112.uf2`，md5 **`1ee781f736ed9e3852306c84b0fd4e81`**
-适用应用：`apps/oled_ui`，md5 **`5feb060c08dbf07b4d6facadfb813d23`**
+适用应用：`apps/oled_ui`，md5 **`0160f2b53edd1a95813297e21831135d`**
 硬件：1.5 寸 128x128 SH1107，4 针 I2C，接 **SDA=GPIO20 / SCL=GPIO17（I2C0）**，地址 `0x3c`
 
 > 本文只讲怎么用。驱动为什么这么写（以及之前字形被横切的真正原因）在
@@ -171,9 +171,10 @@ oled_console: selftest, 16 pages of 0xff
 
 ```
 nsh> /mnt/xipfs/oled_ui &            # 正常跑，旋钮可操作
-nsh> /mnt/xipfs/oled_ui --walk &     # 自动走查 79 步 + 20 张截图，跑完退出
+nsh> /mnt/xipfs/oled_ui --walk &     # 自动走查 94 步 + 25 张截图，跑完退出
 nsh> /mnt/xipfs/oled_ui --demo &     # 自走模式：不碰 GPIO，无限轮播所有页面
 nsh> /mnt/xipfs/oled_ui --dump &     # 每 50 帧把帧缓冲写成 /UILOG（ASCII）
+nsh> /mnt/xipfs/oled_ui --rot=90 &   # 直接起在某个角度（0/90/180/270）
 ```
 
 | 按键 | 动作 |
@@ -189,7 +190,7 @@ nsh> /mnt/xipfs/oled_ui --dump &     # 每 50 帧把帧缓冲写成 /UILOG（ASC
 
 **五个轮播页**：Console / Status / Settings / Display / About。
 Settings 里是 Display(子菜单) / Toast / Reset defaults，
-Display 里是 Invert / Auto sleep / Motion / Brightness(滑条叠层)。
+Display 里是 Invert / Auto sleep / Motion / Brightness(滑条叠层) / **Rotation**。
 
 轮播一次显示三颗：中间 20 px 是当前项，左右各一颗 14 px。侧边两颗
 **不做 alpha 渐隐** —— 单色屏上 `lm_gfx_alpha()` 落成 4×4 Bayer 网点，
@@ -197,6 +198,46 @@ Display 里是 Invert / Auto sleep / Motion / Brightness(滑条叠层)。
 只靠尺寸差（20 / 14）表达，图标本身和 Status 页那三颗一样是实心线稿。
 唯一保留 alpha 的是快速拨动时的拖影（`vel_px > 1.6`），那是有意的运动
 模糊，静止后立刻回到不透明。
+
+### 3.4b 屏幕旋转
+
+Display 菜单最后一项 `Rotation`，四档 **0 / 90 / 180 / 270**（顺时针），
+按 OK 循环切换。也可以命令行直接起手：`--rot=90`。
+
+逻辑画布**永远是 128×128 正向**，旋转只发生在"落到面板"这一步，所以
+排版、菜单、动画、脏页哈希都不用改，代码里只在 `port_flush()` 多传一个
+角度。三种角度的实现和代价完全不同：
+
+| 角度 | 做法 | 每帧 I2C 量 | 备注 |
+|---|---|---|---|
+| 0 | 逻辑页 = 面板页，整页 128 字节 | 脏页 × 1 页 | 原状 |
+| 180 | 逻辑第 p 页整页 → 面板第 15−p 页，bit 顺序也反向 | 脏页 × 1 页 | 精确，和 0 一样便宜 |
+| 90 / 270 | 逻辑的**行**变面板的**列**，一个逻辑页 = 面板 8 列 × 16 页 | 见下 | 需要真正转置 |
+
+90 / 270 的取舍写在 `sh1107_flush_pages()` 里：连续脏页会**合并成一段列
+区间**再写。整屏都脏（转场、滑条拖动）时合并成一整段 128 列，开销和 0 度
+一样；只脏一行字时只发 16×(定位+8 字节)，比整屏省 15/16。
+
+实测（同一份 `--walk` 脚本，看 `fps=` 字段）：
+
+| 页面 | rot 0 | rot 90 |
+|---|---|---|
+| 主页轮播 | 95.0 | 65.0 |
+| Console 翻页 | 97.6 | 95.5 |
+| Status（三个跑满屏的动画） | 38.2 | 33.1 |
+| Settings 菜单 | 52.1 | 42.1 |
+| Display 菜单 | 72.9 | 69.8 |
+| About | 52.6 | 52.6 |
+
+差别只出现在"全屏都在动"的时候（主页的弧线飞入、菜单的抖动光标），
+因为它们每一帧都整屏重发；静止或局部变化的页面几乎无差。
+
+编码器方向：**180° 时自动取反**（整屏倒过来，不取反会觉得条目在往反方向
+走）。90 / 270 保持逻辑映射 —— 那时人的视线本来就和板子成直角，两个方向
+都说得通，翻不翻都有人觉得对。
+
+旋转**不持久化**，和其它显示设置一样，重启回 0。要存得接
+`lm_port_t.settings_load/save`（littlefs），目前没接。
 
 ### 3.5 停掉 app 之后必须立刻起回去
 
@@ -283,8 +324,8 @@ arm-none-eabi-size nuttx-build/tmp/oled_ui.elf      # 必须看 bss
 
 **每次改完都要看 `arm-none-eabi-size`。** bss 超过 18–23 KB 之间某个值时，
 NuttX 装载器会静默拒收，NSH 只打 `command not found`（详见
-`NuttX_应用开发全流程.md` §5.0b）。当前基线：`text 61,324 / data 3,048 /
-bss 18,396`。
+`NuttX_应用开发全流程.md` §5.0b）。当前基线：`text 62,516 / data 3,048 /
+bss 18,400`。
 
 源码目录结构：
 
@@ -369,6 +410,19 @@ void OLED_init(void)                { for (i=0;i<25;i++) send_cmd(OLED_init_cmd[
 两头还各缺半个字符。改成实心线稿、只留 20 / 14 的尺寸差，快速拨动时的
 拖影 alpha 保留。`--walk` 复跑仍 `WALK-OK shots=21 bad=0`，对应 app md5
 `5feb060c08dbf07b4d6facadfb813d23`（`text 61,324 / data 3,048 / bss 18,396`）。
+
+### 9.2 四向旋转（2026-12-02，app md5 `0160f2b53edd1a95813297e21831135d`）
+
+| 项 | 结果 |
+|---|---|
+| `--walk` 扩展 | 94 步 / 25 张截图，Display 里加四档旋转各截一张：`WALK-OK shots=25 bad=0` |
+| 转置正确性（离线） | Python 独立实现 `sh1107_page_bytes` 与反变换，四种角度 0 处不一致 |
+| 转置正确性（总线） | `run_walk.py` 自带的 `rot_check`：解析 WTRACE 原始事务重建面板位图，再按各角度反旋转，四张与 0 度帧逐像素比 —— 差异只落在选项数值那一格（17/25/25 px），其余 0 |
+| `stale=` | 四张旋转截图全部 `stale=0`（脏页追赶判据在旋转后仍成立） |
+| 90 度帧率 | 主页 95→65、Settings 52→42、Display 73→70、Console 98→96、Status 38→33；静止页不变 |
+| I2C 错误 | 全程 `err=0`，无熔断 |
+| `--rot=90` 上板 | 以 90 度起跑，旋钮可操作 |
+| bss | `text 62,516 / data 3,048 / bss 18,400`，仍在装载器上限内 |
 
 ---
 
