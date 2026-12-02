@@ -16,6 +16,7 @@
  *   按住 400ms = BACK  按住 1200ms = 回主页
  */
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
@@ -935,6 +936,445 @@ static uint32_t port_millis(void *ctx)
 
 static int s_enc_dbg;
 
+/****************************************************************************
+ * 自动化走查（--walk）
+ *
+ * 为什么要有这个东西：界面写出来只验证"能显示"是不够的。每一条菜单路径、
+ * 每一个叠层（toast / dialog / sheet）、每一次进出动画，都必须有人真的走
+ * 一遍，并且能"看见"走的结果。人不在的时候，就让 MCU 自己走：
+ *
+ *   - 按脚本逐条投按键（NEXT / PREV / OK / BACK / 长按 BACK）
+ *   - 每一步打一行状态：深度、当前页标题、叠层数、转场是否在动、帧率、I2C 错误
+ *   - 关键屏把整个 128x128 帧缓冲 dump 成 ASCII 写进 littlefs
+ *   - 结束打 WALK-OK 或 WALK-FAIL
+ *
+ * 日志与截图都能用 HID（rpfm_fs get）取回来，不需要人盯着屏幕，
+ * 也不需要串口传文件。
+ ****************************************************************************/
+
+#define WALK_LOG   "/mnt/xipfs/WALKLOG"
+#define WALK_SHOT  "/mnt/xipfs/WSHOT"     /* 后面接两位序号 */
+
+enum
+{
+  WK_HOME, WK_NEXT, WK_PREV, WK_OK, WK_BACK, WK_BACKLONG,
+  WK_DUMP, WK_CHECK, WK_END
+};
+
+typedef struct
+{
+  uint16_t    wait;      /* 距上一步的毫秒数 */
+  uint8_t     act;
+  const char *note;
+  uint8_t     exp_depth;   /* WK_CHECK：期望的栈深度，0 = 不检查 */
+  const char *exp_title;   /* WK_CHECK：期望的栈顶页标题，NULL = 不检查 */
+  uint8_t     exp_overlay; /* WK_CHECK：期望的叠层数，0xff = 不检查 */
+} wstep_t;
+
+/* 走查脚本。**每进一个页面都要有一条 WK_CHECK**：光打印状态不算验证，
+ * 必须断言"深度、页面标题、叠层数"和预期一致，走错一步立刻 WALK-FAIL。
+ *
+ * 菜单语义（很容易记错，这里写清楚）：
+ *   主菜单图标  0 Console / 1 Status / 2 Settings / 3 Display / 4 About
+ *   Settings    0 Display(子菜单) / 1 Toast / 2 Reset defaults
+ *   Display     0 Invert(开关) / 1 Auto sleep(选项) / 2 Motion(选项)
+ *               3 Brightness(滑条叠层)
+ *   进菜单时 sel 落在 0，所以"直接 OK"就是选第一项，**不要再先 NEXT**。
+ *   这正是上一版走查走错的地方：多按了一次 NEXT，跑到 Toast 上去了。
+ */
+static const wstep_t g_walk[] =
+{
+  /* 轮播的 sel 是**有状态**的：退回来时停在原处，不会重置成 0。
+   * 所以每一步 NEXT 的个数都要按当前 sel 算，注释里写了目标 sel。 */
+  {  200, WK_HOME,  "wait for boot page to hand off" },
+  {  600, WK_CHECK, "home, sel=0",                1, "SPFM", 0 },
+  {  600, WK_DUMP,  "home screenshot" },
+
+  /* sel 0 = Console */
+  {  300, WK_OK,    "OK on Console" },
+  {  900, WK_CHECK, "console page",               2, "Console", 0 },
+  {  600, WK_DUMP,  "console screenshot" },
+  {  300, WK_BACK,  "BACK -> home" },
+  {  900, WK_CHECK, "home, sel=0",                1, "SPFM", 0 },
+
+  /* sel 0 -> 1 = Status */
+  {  300, WK_NEXT,  "turn to sel=1 Status" },
+  {  300, WK_OK,    "OK on Status" },
+  {  900, WK_CHECK, "status page",                2, "Status", 0 },
+  {  600, WK_DUMP,  "status screenshot" },
+  {  300, WK_BACK,  "BACK -> home" },
+  {  900, WK_CHECK, "home, sel=1",                1, "SPFM", 0 },
+
+  /* sel 1 -> 2 = Settings */
+  {  300, WK_NEXT,  "turn to sel=2 Settings" },
+  {  300, WK_OK,    "OK on Settings" },
+  {  900, WK_CHECK, "settings menu",              2, "Settings", 0 },
+  {  600, WK_DUMP,  "settings screenshot" },
+
+  /* Settings 进菜单 sel=0 = Display 子菜单 */
+  {  300, WK_OK,    "OK on Display submenu" },
+  {  900, WK_CHECK, "display submenu",            3, "Display", 0 },
+  {  600, WK_DUMP,  "display submenu screenshot" },
+
+  /* Display: 0 Invert / 1 Auto sleep / 2 Motion / 3 Brightness */
+  {  300, WK_OK,    "toggle Invert on" },
+  {  900, WK_DUMP,  "invert applied" },
+  {  300, WK_OK,    "toggle Invert off" },
+  {  900, WK_DUMP,  "invert restored" },
+
+  {  300, WK_NEXT,  "sel Auto sleep" },
+  {  300, WK_OK,    "cycle Auto sleep" },
+  {  700, WK_DUMP,  "auto sleep changed" },
+
+  {  300, WK_NEXT,  "sel Motion" },
+  {  300, WK_OK,    "cycle Motion" },
+  {  700, WK_DUMP,  "motion changed" },
+  {  300, WK_OK,    "cycle Motion again" },
+  {  700, WK_DUMP,  "motion restored" },
+
+  {  300, WK_NEXT,  "sel Brightness" },
+  {  300, WK_OK,    "open brightness sheet" },
+  /* 滑条是**叠层**，不压栈：depth 仍是 3，ov 变 1 */
+  {  900, WK_CHECK, "brightness sheet up",        3, "Display", 1 },
+  {  600, WK_DUMP,  "sheet screenshot" },
+  {  260, WK_PREV,  "sheet -10" },
+  {  260, WK_PREV,  "sheet -10" },
+  {  700, WK_DUMP,  "sheet lowered" },
+  {  300, WK_OK,    "close sheet" },
+  {  900, WK_CHECK, "sheet closed",               3, "Display", 0 },
+
+  {  300, WK_BACK,  "BACK -> Settings" },
+  {  900, WK_CHECK, "settings again",             2, "Settings", 0 },
+
+  /* Settings: 1 Toast */
+  {  300, WK_NEXT,  "sel Toast" },
+  {  300, WK_OK,    "fire toast" },
+  {  600, WK_CHECK, "toast visible",              2, "Settings", 1 },
+  {  600, WK_DUMP,  "toast screenshot" },
+  { 2000, WK_CHECK, "toast auto-dismissed",       2, "Settings", 0 },
+
+  /* Settings: 2 Reset defaults */
+  {  300, WK_NEXT,  "sel Reset defaults" },
+  {  300, WK_OK,    "open reset dialog" },
+  {  900, WK_CHECK, "reset dialog up",            2, "Settings", 1 },
+  {  600, WK_DUMP,  "dialog screenshot" },
+  {  300, WK_NEXT,  "sel Reset button" },
+  {  300, WK_OK,    "confirm reset" },
+  /* 时序：dialog busy 0.9 s -> 关闭动画 -> 弹出 "Settings reset" toast
+   * 1.8 s -> 自行消失。全加起来约 3 s，所以这里必须等满 4 s 才能
+   * 断言"叠层已清空"。等待时间短了只会测到 toast 还在，不是 bug。 */
+  { 4000, WK_CHECK, "reset done, toast gone",     2, "Settings", 0 },
+  {  600, WK_DUMP,  "after reset" },
+
+  {  300, WK_BACK,  "BACK -> home" },
+  {  900, WK_CHECK, "home, sel=2",                1, "SPFM", 0 },
+
+  /* sel 2 -> 3 = Display (直接进) */
+  {  300, WK_NEXT,  "turn to sel=3 Display" },
+  {  300, WK_OK,    "OK on Display" },
+  {  900, WK_CHECK, "display via carousel",       2, "Display", 0 },
+  {  600, WK_DUMP,  "display via carousel shot" },
+  {  300, WK_BACK,  "BACK -> home" },
+  {  900, WK_CHECK, "home, sel=3",                1, "SPFM", 0 },
+
+  /* sel 3 -> 4 = About */
+  {  300, WK_NEXT,  "turn to sel=4 About" },
+  {  300, WK_OK,    "OK on About" },
+  {  900, WK_CHECK, "about page",                 2, "About", 0 },
+  {  600, WK_DUMP,  "about screenshot" },
+  {  300, WK_OK,    "OK on About (inert)" },
+  {  700, WK_CHECK, "about still there",          2, "About", 0 },
+  {  300, WK_BACK,  "BACK -> home" },
+  {  900, WK_CHECK, "home, sel=4",                1, "SPFM", 0 },
+
+  {  400, WK_BACKLONG, "long BACK on home -> sleep" },
+  { 1600, WK_DUMP,  "panel asleep" },
+  {  300, WK_OK,    "OK wakes panel" },
+  { 1400, WK_CHECK, "awake again",                1, "SPFM", 0 },
+  {  600, WK_DUMP,  "awake screenshot" },
+
+  {    0, WK_END,   "walkthrough complete" },
+};
+
+static volatile sig_atomic_t s_quit;   /* 定义在 main 旁边，这里先用 */
+
+static int      s_walk;
+static int      s_walk_i;
+static uint32_t s_walk_t;
+static int      s_walk_shots;
+static int      s_walk_bad;
+
+static FILE *s_walklog;
+
+static void walk_open_log(void)
+{
+  s_walklog = fopen(WALK_LOG, "wb");
+  if (s_walklog == NULL)
+    {
+      printf("walk: cannot open %s: %d\n", WALK_LOG, errno);
+    }
+}
+
+static void walk_log(const char *fmt, ...)
+{
+  char line[200];
+  va_list ap;
+
+  va_start(ap, fmt);
+  vsnprintf(line, sizeof(line), fmt, ap);
+  va_end(ap);
+
+  printf("W %s\n", line);
+
+  if (s_walklog != NULL)
+    {
+      fprintf(s_walklog, "%s\n", line);
+      fflush(s_walklog);
+    }
+}
+
+/* 一帧各页的 FNV 哈希，用来判断"这一步屏幕到底变了没有" */
+static uint32_t walk_page_hash(int p)
+{
+  const uint8_t *fb = lm_gfx_screen(&s_ui.gfx) + (size_t)p * LM_W;
+  uint32_t h = 2166136261u;
+  int i;
+
+  for (i = 0; i < LM_W; i++)
+    {
+      h = (h ^ fb[i]) * 16777619u;
+    }
+
+  return h;
+}
+
+static void walk_dump(void)
+{
+  const uint8_t *fb = lm_gfx_screen(&s_ui.gfx);
+  char path[48];
+  char line[LM_W + 2];
+  uint32_t digest = 0;
+  int x;
+  int y;
+  int fd;
+
+  snprintf(path, sizeof(path), WALK_SHOT "%02d", s_walk_shots);
+
+  fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+  if (fd < 0)
+    {
+      walk_log("shot %d: open %s failed %d", s_walk_shots, path, errno);
+      return;
+    }
+
+  for (y = 0; y < LM_H; y++)
+    {
+      for (x = 0; x < LM_W; x++)
+        {
+          line[x] = (fb[(y >> 3) * LM_W + x] & (1u << (y & 7))) ? '#' : '.';
+        }
+
+      line[LM_W] = '\n';
+      write(fd, line, LM_W + 1);
+    }
+
+  close(fd);
+
+  for (x = 0; x < LM_PAGES; x++)
+    {
+      digest = digest * 31u + walk_page_hash(x);
+    }
+
+  walk_log("shot %02d -> %s digest=%08lx", s_walk_shots, path,
+           (unsigned long)digest);
+  s_walk_shots++;
+}
+
+/* 一帧 16 页的完整 FNV 哈希。只看两页会漏掉下半屏的叠层（滑块、按钮），
+ * 之前 walk 就因此把"亮度条降了"误判成"没变化"。 */
+static uint32_t walk_digest(void)
+{
+  const uint8_t *fb = lm_gfx_screen(&s_ui.gfx);
+  uint32_t h = 2166136261u;
+  int i;
+
+  for (i = 0; i < LM_FB_BYTES; i++)
+    {
+      h = (h ^ fb[i]) * 16777619u;
+    }
+
+  return h;
+}
+
+/* 每一步都报告：深度 / 页面 / 叠层 / 转场 / 帧率 / I2C 错误。
+ * 这些都是"界面还活着"的直接证据，比看串口有没有输出可靠。 */
+static void walk_state(const char *tag)
+{
+  lm_page_t *top = lm_top(&s_ui);
+
+  walk_log("[%6lu] %-34s depth=%u page=%-9s ov=%u tr=%d fps=%5.1f err=%d px=%08lx",
+           (unsigned long)port_millis(NULL),
+           tag,
+           s_ui.depth,
+           (top != NULL && top->title != NULL) ? top->title : "?",
+           s_ui.nov,
+           (int)s_ui.tr.active,
+           (double)s_ui.fps,
+           sh1107_errors(),
+           (unsigned long)walk_digest());
+}
+
+static void walk_tick(void)
+{
+  uint32_t now;
+
+  if (!s_walk || s_walk_i < 0)
+    {
+      return;
+    }
+
+  /* 转场飞行中投按键会被 LUMEN 塞进 deferred 队列延后重放，
+   * 整个脚本就和小键盘对不上了 —— 之前 walk 中途"退了两层"就是这么来的。
+   * 所以按键必须等画面落定。 */
+  if (s_ui.tr.active && g_walk[s_walk_i].act != WK_DUMP &&
+      g_walk[s_walk_i].act != WK_CHECK &&
+      g_walk[s_walk_i].act != WK_END)
+    {
+      return;
+    }
+
+  /* 开机页 1.6 s 之后自己 lm_replace 到 home。走查第一步必须等它换完，
+   * 否则第一个 NEXT 会打到 boot 页上（boot_key 直接 hand_off，被吞掉），
+   * 之后整个脚本就和预期错开一格 —— 上一版就是这样从第一步错到末尾。 */
+  if (g_walk[s_walk_i].act == WK_HOME)
+    {
+      lm_page_t *top = lm_top(&s_ui);
+
+      if (top == NULL || top->title == NULL ||
+          strcmp(top->title, "SPFM") != 0 || s_ui.tr.active)
+        {
+          return;
+        }
+
+      s_walk_i++;
+      s_walk_t = port_millis(NULL);
+      return;
+    }
+
+  now = port_millis(NULL);
+
+  if (s_walk_t != 0 && (uint32_t)(now - s_walk_t) < g_walk[s_walk_i].wait)
+    {
+      return;
+    }
+
+  s_walk_t = now;
+
+  /* 先记录进入这一步时的状态（也就是上一步的结果），再执行动作。
+   * lm_ui_post 只是入队，真正生效要等这一帧的 lm_ui_tick ——
+   * 动作后立刻读状态只会读到旧值，之前那版日志因此整整错位一步。 */
+  walk_state(g_walk[s_walk_i].note);
+
+  switch (g_walk[s_walk_i].act)
+    {
+      case WK_NEXT:     lm_ui_post(&s_ui, LM_KEY_NEXT, LM_PRESS); break;
+      case WK_PREV:     lm_ui_post(&s_ui, LM_KEY_PREV, LM_PRESS); break;
+      case WK_OK:       lm_ui_post(&s_ui, LM_KEY_OK,   LM_PRESS); break;
+      case WK_BACK:     lm_ui_post(&s_ui, LM_KEY_BACK, LM_PRESS); break;
+      case WK_BACKLONG: lm_ui_post(&s_ui, LM_KEY_BACK, LM_LONG);  break;
+      case WK_DUMP:     walk_dump(); break;
+
+      case WK_CHECK:
+        {
+          /* 断言：深度 / 页面标题 / 叠层数 / 转场已落定。
+           * 只打日志不断言等于没验证 —— 上一版"菜单少两项""走错页"
+           * 就是这样被日志掩盖过去的。 */
+          const wstep_t *w = &g_walk[s_walk_i];
+          lm_page_t *top = lm_top(&s_ui);
+          const char *title = (top != NULL && top->title != NULL)
+                              ? top->title : "?";
+          int bad = 0;
+
+          if (w->exp_depth != 0 && s_ui.depth != w->exp_depth)
+            {
+              walk_log("ASSERT depth: got %u want %u", s_ui.depth,
+                       w->exp_depth);
+              bad = 1;
+            }
+
+          if (w->exp_title != NULL && strcmp(title, w->exp_title) != 0)
+            {
+              walk_log("ASSERT page: got '%s' want '%s'", title, w->exp_title);
+              bad = 1;
+            }
+
+          if (w->exp_overlay != 0xff && s_ui.nov != w->exp_overlay)
+            {
+              walk_log("ASSERT overlays: got %u want %u", s_ui.nov,
+                       w->exp_overlay);
+              bad = 1;
+            }
+
+          if (s_ui.tr.active)
+            {
+              walk_log("ASSERT settled: transition still active");
+              bad = 1;
+            }
+
+          if (bad)
+            {
+              s_walk_bad++;
+              walk_log("FAIL at step %d (%s)", s_walk_i, w->note);
+            }
+
+          break;
+        }
+
+      case WK_END:
+        {
+          walk_state("END");
+
+          /* 判据：全程不能卡、转场必须落定、I2C 不能累计报错、
+           * 深度必须回到 1（走完所有子页都退干净了）。 */
+          walk_dump();
+
+          if (s_ui.tr.active || s_ui.depth != 1)
+            {
+              s_walk_bad++;
+              walk_log("FAIL reason: tr=%d depth=%u (expect tr=0 depth=1)",
+                       (int)s_ui.tr.active, s_ui.depth);
+            }
+
+          if (sh1107_errors() != 0)
+            {
+              s_walk_bad++;
+              walk_log("FAIL reason: %d i2c errors", sh1107_errors());
+            }
+
+          walk_log("%s shots=%d bad=%d", s_walk_bad ? "WALK-FAIL" : "WALK-OK",
+                   s_walk_shots, s_walk_bad);
+          printf("oled_ui: %s\n", s_walk_bad ? "WALK-FAIL" : "WALK-OK");
+
+          if (s_walklog != NULL)
+            {
+              fclose(s_walklog);
+              s_walklog = NULL;
+            }
+
+          /* 走查跑完就退出进程，把 console 还给 NSH。
+           * 之前这里只把 s_walk_i 设成 -1，主循环照样转 —— 一个前台
+           * 跑完的 --walk 会永远占着串口，后面所有命令都没人接。 */
+          s_quit = 1;
+          s_walk_i = -1;
+          return;
+        }
+
+      default: break;
+    }
+
+  s_walk_i++;
+}
+
 /* 编码器转格直接投事件，不走 read_keys 的掩码。
  *
  * 掩码那条路要求"按住超过 12 ms 才算一次"，一圈 40 格就至少 480 ms，
@@ -1030,8 +1470,6 @@ static void dump_fb(void)
  * main
  ****************************************************************************/
 
-static volatile sig_atomic_t s_quit;
-
 static void on_signal(int signo)
 {
   (void)signo;
@@ -1082,6 +1520,10 @@ int main(int argc, char **argv)
         {
           s_enc_dbg = 1;
         }
+      else if (strcmp(argv[i], "--walk") == 0)
+        {
+          s_walk = 1;
+        }
     }
 
   signal(SIGINT, on_signal);
@@ -1117,6 +1559,12 @@ int main(int argc, char **argv)
 
   printf("oled_ui: %dx%d LUMEN, %d carousel pages\n", LM_W, LM_H, N_ITEMS);
 
+  if (s_walk)
+    {
+      walk_open_log();
+      walk_log("walk: %u steps", (unsigned)(sizeof(g_walk) / sizeof(g_walk[0])));
+    }
+
   {
     int tick = 0;
 
@@ -1128,6 +1576,11 @@ int main(int argc, char **argv)
          * 中间态，又不至于把 CPU 全吃掉（那会饿死 USB 那几个工作线程）。 */
         enc_burst_us(500);
         pump_encoder();
+
+        if (s_walk)
+          {
+            walk_tick();
+          }
 
         lm_ui_tick(&s_ui);
 

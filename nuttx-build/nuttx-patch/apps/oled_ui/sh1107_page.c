@@ -16,6 +16,8 @@
 #include <errno.h>
 #include <sys/ioctl.h>
 
+#include <time.h>
+
 #include <nuttx/i2c/i2c_master.h>
 
 #include "enc.h"
@@ -27,6 +29,8 @@
 
 static int s_fd = -1;
 static int s_errors;
+static bool s_suspended;
+static uint32_t s_retry_ms;
 
 static void txn2(uint8_t ctrl, uint8_t byte)
 {
@@ -248,18 +252,42 @@ void sh1107_clear(void)
     }
 }
 
+static uint32_t now_ms(void)
+{
+  struct timespec ts;
+
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+}
+
 /* 只写 pages 位掩码里点到的页。整页 128 字节写满，一次定位。
  *
- * 连续失败 3 次就干脆停发：I2C 一旦进入"每笔都等满 20 ms 看门狗"的状态，
+ * 失败 3 次就暂停写入：I2C 一旦进入"每笔都等满 20 ms 看门狗"的状态，
  * 一页 16 笔 × 20 ms = 320 ms，整屏 16 页 5 秒，看上去就是应用死了，
- * 而实际上主循环还在转。停发之后 app 保持响应，硬件修好再重启即可。 */
+ * 而实际上主循环还在转。
+ *
+ * **暂停必须是暂停，不能永久锁死。** 早先这里写成一旦 s_errors>=3 就永远
+ * return，结果只要开机阶段碰到一次瞬时错误，这一整次运行就再也不写屏了：
+ * 应用活着、屏幕定在最后一帧，从外面看就是"卡死"。现在改成停 1 秒之后
+ * 放行一次试探，坏的总线最多让画面变卡，不会变哑。 */
 void sh1107_flush_pages(const uint8_t *fb, uint8_t pages)
 {
   uint8_t p;
 
-  if (s_fd < 0 || s_errors >= 3)
+  if (s_fd < 0)
     {
       return;
+    }
+
+  if (s_suspended)
+    {
+      if ((uint32_t)(now_ms() - s_retry_ms) < 1000u)
+        {
+          return;
+        }
+
+      s_suspended = false;
+      s_errors    = 0;
     }
 
   for (p = 0; p < OLED_PAGES; p++)
@@ -273,7 +301,9 @@ void sh1107_flush_pages(const uint8_t *fb, uint8_t pages)
 
       if (s_errors >= 3)
         {
-          printf("sh1107: %d i2c errors, panel writes suspended\n", s_errors);
+          printf("sh1107: %d i2c errors, panel paused 1s\n", s_errors);
+          s_suspended = true;
+          s_retry_ms  = now_ms();
           return;
         }
     }
