@@ -317,3 +317,84 @@ oled_ui: 128x128 LUMEN, 5 carousel pages
 - 长按回主页之后屏熄、短按能唤醒。
 
 上一轮那个 `--enc` 打印 `enc: step ±1` 的调试输出仍然保留，方便核对格数。
+
+---
+
+## 10. 自动走查：不再"写完界面没人跑一遍"
+
+界面只验证"能显示"是不够的。每一条菜单路径、每一个叠层、每一次进出动画，
+都得有人真的走一遍并且能"看见"走的结果。人不在的时候，让 MCU 自己走。
+
+### 10.1 一条命令跑完
+
+```bash
+python nuttx-build/run_walk.py
+```
+
+它做的事：起串口 → 下发 `/mnt/xipfs/oled_ui --walk` → **实时转发** MCU
+每一步的输出 → 等 `WALK-OK` / `WALK-FAIL` → 用 HID 把 `/WALKLOG` 和
+20 张帧缓冲截图取回 `nuttx-build/walkout/` → 打印 PASS/FAIL。
+
+```
+W [256430] walkthrough complete               depth=1 page=SPFM  ov=0 tr=0 fps= 96.0 err=0
+W WALK-OK shots=20 bad=0
+oled_ui: exit
+
+== verdict ==
+  walk:      OK
+  evidence:  .../nuttx-build/walkout (20 screenshots)
+  RESULT:    PASS
+```
+
+### 10.2 MCU 侧走的是什么
+
+脚本覆盖全部 5 个图标、Settings 的 3 个条目、Display 的 4 个条目
+（含滑条叠层）、toast、确认对话框、About、长按休眠与唤醒，
+共 79 步。
+
+**每一步都是断言，不是打印日志**：
+
+```c
+case WK_CHECK:
+  if (w->exp_depth != 0 && s_ui.depth != w->exp_depth)      → ASSERT depth
+  if (w->exp_title && strcmp(title, w->exp_title) != 0)     → ASSERT page
+  if (w->exp_overlay != 0xff && s_ui.nov != w->exp_overlay) → ASSERT overlays
+  if (s_ui.tr.active)                                       → ASSERT settled
+```
+
+任一不符立刻计 FAIL 并打 `ASSERT ... got X want Y` + `FAIL at step N`。
+
+### 10.3 走查自己抓到的四个问题
+
+这一轮是**先写断言、再让它红**，四个都是真的：
+
+1. **轮播 sel 是有状态的**，退回来停在原处不会重置成 0。脚本按"每次都从
+   0 开始"写，于是第二次进 Settings 时按了几次 NEXT 就跑到 Display 上去
+   了 —— 断言立刻报 `ASSERT page: got 'Display' want 'Settings'`。
+2. **滑条是叠层不是压栈**：`depth` 不变、`nov` 变 1。原来断言写 depth 4，
+   实际 3。
+3. **reset 的 toast 要 1.8 s 才消失**，等 2.6 s 断言"叠层已清空"太早。
+4. **`--walk` 跑完不退出**，前台进程永远占着 console，后续命令没人接。
+
+另外两个是顺手修的真 bug：
+
+- **I2C 熔断原来是永久锁死**：一次瞬时错误之后这一整次运行再也不写屏，
+  屏幕定在最后一帧 —— 外面看就是"卡死"。改成暂停 1 秒后放行一次试探。
+- 走查里第一个 NEXT 会打到开机页上被吞掉（`boot_key` 直接 hand_off），
+  整个脚本从此错开一格。加了 `WK_HOME` 闸门：等栈顶变成 SPFM 且转场
+  落定才开始。
+
+### 10.4 截图人工核对（这一步也不能省）
+
+20 张 ASCII 帧缓冲都在 `nuttx-build/walkout/`。核对过的几处：
+
+| 截图 | 内容 | 结果 |
+|---|---|---|
+| WSHOT00 | 轮播主页（标题 SPFM、状态栏、图标框、页点） | ✅ |
+| WSHOT03 | Settings 菜单（三条：Display / Toast / Reset defaults） | ✅ |
+| WSHOT04 | Display 子菜单（四条 + 数值列 + 滚动条） | ✅ |
+| WSHOT12 | 确认对话框 + 按下态按钮高亮 | ✅ |
+| WSHOT15 | About 页（圆环图标 + 四行信息） | ✅ |
+| WSHOT17 | 长按休眠后「全黑」 | ✅ 0 个亮像素 |
+
+`WSHOT17` 的 0 像素是最硬的一条：面板真的被 `0xAE` 关掉了，不是画了黑图。
