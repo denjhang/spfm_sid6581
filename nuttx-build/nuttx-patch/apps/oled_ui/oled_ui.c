@@ -91,6 +91,22 @@ static void status_bar(lm_ui_t *ui, lm_gfx_t *g, float y)
 #define T_COLS     (LM_W / T_CELL_W)
 #define T_ROWS     ((LM_H - 10) / T_CELL_H)
 
+/* 控制台历史缓冲（2 KB 环形）。
+ *
+ * 为什么必须有这一层：`/dev/conmon` 是 4096 字节的**流**，读一次就没了；
+ * 而屏幕只有 T_COLS x T_ROWS 个字符。原来 Console 页只在"进入页面那一刻"
+ * 打开 conmon 并把自己的积压读掉扔掉 —— 进去之后没人再往控制台打东西，
+ * 于是整页永远是空的（用户看到的"只有时间 + WiFi + 电池，底下全空"）。
+ *
+ * 现在改成：**开机就打开 conmon，主循环一直把它抽干**，字节全部进这个 2 KB
+ * 环形缓冲。Console 页进入时把环形缓冲从头重放一遍（自然滚屏，留下最近一屏），
+ * 之后增量重放新字节。所以历史是真的存下来了，任何时刻进去都看得到。 */
+#define HIST_MAX   2048
+
+static uint8_t  s_hist[HIST_MAX];
+static uint32_t s_hist_total;    /* 开机以来累计追加的字节数 */
+static uint32_t s_fed;           /* 已经喂给屏幕的字节数 */
+
 static char s_scr[T_ROWS][T_COLS + 1];
 static int  s_cx;
 static int  s_cy;
@@ -99,6 +115,47 @@ static int  s_monfd = -1;
 static int  s_esc;
 static int  s_param;
 static int  s_hasparam;
+
+static void t_feed(char ch);
+
+/* 把 conmon 抽干，字节进环形缓冲。主循环每轮调用。 */
+static void hist_pump(void)
+{
+  char buf[64];
+  ssize_t n;
+  int i;
+
+  if (s_monfd < 0)
+    {
+      return;
+    }
+
+  while ((n = read(s_monfd, buf, sizeof(buf))) > 0)
+    {
+      for (i = 0; i < n; i++)
+        {
+          s_hist[s_hist_total % HIST_MAX] = (uint8_t)buf[i];
+          s_hist_total++;
+        }
+    }
+}
+
+/* 把 s_fed..s_hist_total 的字节喂给终端状态机。 */
+static void hist_replay(void)
+{
+  uint32_t start = s_hist_total > HIST_MAX ? s_hist_total - HIST_MAX : 0;
+
+  if (s_fed < start)
+    {
+      s_fed = start;             /* 这一段已经被环形缓冲淘汰了 */
+    }
+
+  while (s_fed < s_hist_total)
+    {
+      t_feed((char)s_hist[s_fed % HIST_MAX]);
+      s_fed++;
+    }
+}
 
 static void t_scroll(void)
 {
@@ -234,46 +291,45 @@ static void term_enter(lm_page_t *p)
 
   (void)p;
 
+  /* 设备在 main() 里已经打开了，这里**不要**再关/再开 —— 关一次就把
+   * 主循环期间攒下的积压丢掉一部分，而且 fd 一换，hist_pump 的连续性就断了。 */
+  if (s_monfd < 0)
+    {
+      s_monfd = open(MON_PATH, O_RDONLY | O_NONBLOCK);
+    }
+
   memset(s_scr, ' ', sizeof(s_scr));
   for (r = 0; r < T_ROWS; r++) s_scr[r][T_COLS] = '\0';
 
   s_cx = s_cy = 0;
   s_esc = s_param = s_hasparam = 0;
 
-  s_monfd = open(MON_PATH, O_RDONLY | O_NONBLOCK);
-  if (s_monfd >= 0)
-    {
-      char junk[128];
-      while (read(s_monfd, junk, sizeof(junk)) > 0) { }
-    }
+  /* 从头把 2 KB 历史重放一遍：屏幕会自动滚屏，最后留下的正好是最近一屏。
+   * 这就是"NSH 内容保存下来"的实现 —— 历史在主循环里一直往环形缓冲里攒，
+   * 不是进页面时才去 conmon 抢一次。 */
+  s_fed = s_hist_total > HIST_MAX ? s_hist_total - HIST_MAX : 0;
+  hist_replay();
 }
 
 static void term_leave(lm_page_t *p)
 {
+  /* **不要 close(s_monfd)**。
+   *
+   * 这个 fd 是 main() 打开的全局抽水管，主循环每轮都从它读。以前在 leave 里
+   * 关掉，结果离开 Console 页之后主循环就再也抽不到东西了，下次进来只能看到
+   * 空白 —— 这正是"控制台一直空"的另一半原因。 */
   (void)p;
 
-  if (s_monfd >= 0)
-    {
-      close(s_monfd);
-      s_monfd = -1;
-    }
+  /* 记下已经喂到哪，下次进来接着喂（而不是重头再来一遍）。 */
+  s_fed = s_hist_total;
 }
 
 static void term_update(lm_page_t *p, float dt)
 {
-  char buf[64];
-  ssize_t n;
-
   (void)p;
   (void)dt;
 
-  if (s_monfd < 0) return;
-
-  while ((n = read(s_monfd, buf, sizeof(buf))) > 0)
-    {
-      int i;
-      for (i = 0; i < n; i++) t_feed(buf[i]);
-    }
+  hist_replay();
 }
 
 static void term_render(lm_page_t *p, lm_gfx_t *g)
@@ -1013,7 +1069,7 @@ static const wstep_t g_walk[] =
 
   /* sel 0 = Console */
   {  300, WK_OK,    "OK on Console" },
-  {  900, WK_CHECK, "console page",               2, "Console", 0 },
+  { 1400, WK_CHECK, "console page",               2, "Console", 0 },
   {  600, WK_DUMP,  "console screenshot" },
   {  300, WK_BACK,  "BACK -> home" },
   {  900, WK_CHECK, "home, sel=0",                1, "SPFM", 0 },
@@ -1645,6 +1701,11 @@ int main(int argc, char **argv)
   lm_ui_init(&s_ui, &port, g_defaults, S_COUNT);
   lm_ui_start(&s_ui, &s_boot.base);
 
+  /* 开机就把 /dev/conmon 打开，主循环每轮抽干进 2 KB 环形缓冲。
+   * 这样 Console 页任何时候进去都有历史可看 —— 不是进页面时才去抢一次。
+   * （s_monfd 的打开失败只影响 Console 页，不影响其它一切。） */
+  s_monfd = open(MON_PATH, O_RDONLY | O_NONBLOCK);
+
   printf("oled_ui: %dx%d LUMEN, %d carousel pages\n", LM_W, LM_H, N_ITEMS);
 
   if (s_walk)
@@ -1663,6 +1724,9 @@ int main(int argc, char **argv)
          * 中间态，又不至于把 CPU 全吃掉（那会饿死 USB 那几个工作线程）。 */
         enc_burst_us(500);
         pump_encoder();
+
+        /* 抽干 conmon（非阻塞）。Console 页的历史就靠这一行一直积累。 */
+        hist_pump();
 
         if (s_walk)
           {

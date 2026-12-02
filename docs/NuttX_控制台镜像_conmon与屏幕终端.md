@@ -313,3 +313,53 @@ oled_term: 21x16, rot=0, contrast=64, pump=16, source /dev/conmon
    `/mnt/xipfs/oled_term` 之前先 `oled_console --off`。
 4. `SIG_DEFAULT` 没开（`sched/Kconfig` 的 `CONFIG_SIG_DEFAULT`），
    所以任何常驻 app 都要自己装信号处理，否则 `kill` 无效。
+
+---
+
+## 附：Console 页一直是空的（2026-12-02 修）
+
+用户报：**"控制台这个打开只有时间显示，还有 WiFi 图标和电池图标，底下的内容
+就是完全空的"**。
+
+三个真因叠在一起，任何一个都足以让整页全空：
+
+**a. 进页面时把积压读掉扔了。** `term_enter()` 里是
+
+```c
+while (read(s_monfd, junk, sizeof(junk)) > 0) { }
+```
+
+读出来就丢。而 `/dev/conmon` 是 4096 字节的**流**（读过就没了），屏幕只有
+`T_COLS x T_ROWS = 21 x 14` 个字符。进页面那一刻把历史扔掉，之后正常运行
+期间没人再往控制台打东西，页面就永远空着。
+
+**b. 离开页面时把 fd 关了。** `term_leave()` 里 `close(s_monfd)`。
+所以离开 Console 页之后**再也没有人抽 conmon**，下次进去只能看到空白。
+
+**c. 只在页面里抽，主循环不抽。** 上面两条的前提都是"在页面里才读"。
+控制台输出发生在任何页面、任何时刻，抽水管必须是常开的。
+
+### 修法：开机就抽，主循环每轮抽，2 KB 环形缓冲
+
+```c
+#define HIST_MAX  2048
+static uint8_t  s_hist[HIST_MAX];
+static uint32_t s_hist_total;   /* 开机以来累计追加的字节数 */
+static uint32_t s_fed;          /* 已喂给屏幕的字节数 */
+```
+
+- `main()` 里 `s_monfd = open(MON_PATH, O_RDONLY|O_NONBLOCK)`，**只开一次**；
+- 主循环每轮 `hist_pump()`：把 conmon 抽干，字节按环形写进 `s_hist`；
+- `term_enter()`：`s_fed` 退回到"最近 2 KB 的起点"，`hist_replay()` 从头喂一遍
+  —— 屏幕自然滚屏，最后留下的正好是最近一屏；
+- `term_leave()`：**不 close**，只把 `s_fed` 记到当前位置，下次进来接着喂；
+- `term_update()`：调一次 `hist_replay()`，增量跟上。
+
+环形缓冲满了会丢最旧的字节（`s_fed < start` 时直接跳到 `start`），这是终端
+该有的行为 —— 保留最近的 2 KB，而不是永远保留开头。
+
+### 判据
+
+`WSHOT01`（Console 页截图）从 **698 个亮像素、内容只占上半屏** 变成
+**1229 个亮像素、整屏到 y=100 都有内容**。用户要求"至少要保存一两 KB"，
+现在存的就是 2 KB。
