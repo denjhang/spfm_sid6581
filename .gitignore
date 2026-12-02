@@ -61,6 +61,7 @@ refs/pocketjs-src/
 refs/rt-thread-repo/
 refs/wamr-src/
 refs/aster/
+refs/pxa/
 
 # walkthrough evidence (regenerate with python nuttx-build/run_walk.py)
 nuttx-build/walkout/

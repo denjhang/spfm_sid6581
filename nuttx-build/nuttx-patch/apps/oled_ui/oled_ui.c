@@ -710,7 +710,7 @@ static lm_page_t about_page = { &about_ops, "About", NULL, 0 };
 #define CAR_CY    50.f
 #define CAR_SP    42.f
 #define CAR_BIG   20.f
-#define CAR_SMALL 12.f
+#define CAR_SMALL 14.f
 #define DOT_GAP   7.f
 
 typedef struct
@@ -910,7 +910,6 @@ static void home_render(lm_page_t *p, lm_gfx_t *g)
       float x;
       float y;
       float vis;
-      float level;
 
       if (ad > 2.2f) continue;
 
@@ -918,18 +917,21 @@ static void home_render(lm_page_t *p, lm_gfx_t *g)
       if (i == h->sel) size *= 1 - h->squash.value;
 
       icon_xy(h, i, d, &x, &y, &vis);
-      level = lm_clamp01(1 - 0.55f * lm_clamp01(ad)) * vis;
+
+      /* 侧边两颗不再按距离做 alpha 抖动 —— 单色屏上那是 4x4 Bayer 网纹，
+       * 看着就是"半透明发脏"。改成和状态页一样实心小图标，远近只靠
+       * 尺寸（20 -> 14）区分。 */
 
       if (lm_absf(vel_px) > 1.6f && !h->intro)
         {
-          /* 快速运动留抖动拖影，而不是闪成一片 */
-          lm_gfx_alpha(g, level * 0.35f);
+          /* 快速运动留模糊拖影，而不是闪成一片 */
+          lm_gfx_alpha(g, vis * 0.35f);
           s_items[i].icon(g, x + vel_px * 0.55f, y, size, h->phase[i]);
-          lm_gfx_alpha(g, level * 0.15f);
+          lm_gfx_alpha(g, vis * 0.15f);
           s_items[i].icon(g, x + vel_px * 1.1f, y, size, h->phase[i]);
         }
 
-      lm_gfx_alpha(g, level);
+      lm_gfx_alpha(g, vis);
       s_items[i].icon(g, x, y, size, h->phase[i]);
     }
 

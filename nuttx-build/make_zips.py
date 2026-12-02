@@ -10,16 +10,15 @@ import os
 import zipfile
 
 ROOT = r"E:\working\zcode-projects\spfm_sid6581"
-TAG = "nuttx-v1.6"
+TAG = "nuttx-v1.12"
 
 OUT_BIN = os.path.join(ROOT, f"spfm_sid6581-{TAG}-bin.zip")
 OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
 
 # 固件产物 + 上位机工具 + 已编好的热加载 app
 BIN_FILES = [
-    ("nuttx-build/nuttx-usbnsh-conmon.uf2",     "firmware/nuttx-usbnsh-conmon.uf2"),
-    ("nuttx-build/nuttx-usbnsh-all.uf2",        "firmware/nuttx-usbnsh-all.uf2"),
-    ("nuttx-build/nuttx-usbnsh-all.config",     "firmware/nuttx-usbnsh-all.config"),
+    ("nuttx-build/nuttx-usbnsh-v112.uf2",       "firmware/nuttx-usbnsh-v1.12.uf2"),
+    ("nuttx-build/nuttx-usbnsh-v112.config",    "firmware/nuttx-usbnsh-v1.12.config"),
     # 救砖用的 CDC-only 固件
     ("nuttx-build/nuttx-recovery-cdc-only.uf2", "firmware/nuttx-recovery-cdc-only.uf2"),
     # 上一个版本，留作对照（有心跳灯、无 /dev/gpio）
@@ -29,6 +28,7 @@ BIN_FILES = [
     ("build/rpfm_fs.exe",                       "host/rpfm_fs.exe"),
     ("build/rpfm_bootsel.exe",                  "host/rpfm_bootsel.exe"),
     # 已经编好的热加载 app，可以直接 put 上去
+    ("nuttx-build/tmp/oled_ui-v112.elf",        "apps/oled_ui"),
     ("nuttx-build/tmp/hello.elf",               "apps/hello"),
     ("nuttx-build/tmp/gpiotest.elf",            "apps/gpiotest"),
     ("nuttx-build/tmp/oled.elf",                "apps/oled"),
@@ -101,6 +101,7 @@ DOCS_BIN = (
     "docs/NuttX_上板操作手册.md",
     "docs/NuttX_USBHID_RPFM_实测.md",
     "docs/NuttX_ELF热加载_实测.md",
+    "docs/NuttX_旋转编码器排查.md",
 )
 
 

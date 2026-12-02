@@ -2,7 +2,7 @@
 
 日期：2026-12-02（v1.12）
 适用固件：`nuttx-build/nuttx-usbnsh-v112.uf2`，md5 **`1ee781f736ed9e3852306c84b0fd4e81`**
-适用应用：`apps/oled_ui`，md5 **`ab667fa57f838ed7bf98846d10a23091`**
+适用应用：`apps/oled_ui`，md5 **`5feb060c08dbf07b4d6facadfb813d23`**
 硬件：1.5 寸 128x128 SH1107，4 针 I2C，接 **SDA=GPIO20 / SCL=GPIO17（I2C0）**，地址 `0x3c`
 
 > 本文只讲怎么用。驱动为什么这么写（以及之前字形被横切的真正原因）在
@@ -191,6 +191,13 @@ nsh> /mnt/xipfs/oled_ui --dump &     # 每 50 帧把帧缓冲写成 /UILOG（ASC
 Settings 里是 Display(子菜单) / Toast / Reset defaults，
 Display 里是 Invert / Auto sleep / Motion / Brightness(滑条叠层)。
 
+轮播一次显示三颗：中间 20 px 是当前项，左右各一颗 14 px。侧边两颗
+**不做 alpha 渐隐** —— 单色屏上 `lm_gfx_alpha()` 落成 4×4 Bayer 网点，
+所谓"半透明"在实物上就是发脏的麻点，而且两头还会剩半个图标。现在远近
+只靠尺寸差（20 / 14）表达，图标本身和 Status 页那三颗一样是实心线稿。
+唯一保留 alpha 的是快速拨动时的拖影（`vel_px > 1.6`），那是有意的运动
+模糊，静止后立刻回到不透明。
+
 ### 3.5 停掉 app 之后必须立刻起回去
 
 面板是只写设备，没有进程刷屏就定格在最后一帧——看起来和死机完全一样。
@@ -276,8 +283,8 @@ arm-none-eabi-size nuttx-build/tmp/oled_ui.elf      # 必须看 bss
 
 **每次改完都要看 `arm-none-eabi-size`。** bss 超过 18–23 KB 之间某个值时，
 NuttX 装载器会静默拒收，NSH 只打 `command not found`（详见
-`NuttX_应用开发全流程.md` §5.0b）。当前基线：`text 61,192 / data 3,048 /
-bss 18,388`。
+`NuttX_应用开发全流程.md` §5.0b）。当前基线：`text 61,324 / data 3,048 /
+bss 18,396`。
 
 源码目录结构：
 
@@ -356,6 +363,12 @@ void OLED_init(void)                { for (i=0;i<25;i++) send_cmd(OLED_init_cmd[
 | `--demo` 自走 | 5 分 24 秒 ≈10 轮循环，控制台 18/18 即时响应；帧内容像素数 351..1411 连续变化 |
 | Console 页 | 64 行滚屏环；翻页前后帧摘要不同（1470 vs 1330 亮像素） |
 | bss 上限 | 16,952 / 18,372 可加载；23,244 / 29,244 报 `command not found` |
+
+**v1.12 之后的一次界面修（同一份固件，app 重编）**：主菜单两侧的图标
+原来按距离做 `lm_gfx_alpha()` 渐隐，单色屏上是 Bayer 网点，看着像脏点，
+两头还各缺半个字符。改成实心线稿、只留 20 / 14 的尺寸差，快速拨动时的
+拖影 alpha 保留。`--walk` 复跑仍 `WALK-OK shots=21 bad=0`，对应 app md5
+`5feb060c08dbf07b4d6facadfb813d23`（`text 61,324 / data 3,048 / bss 18,396`）。
 
 ---
 
