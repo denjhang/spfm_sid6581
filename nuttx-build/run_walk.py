@@ -84,16 +84,18 @@ def run_walk(port):
                 verdict = "FAIL"
                 break
 
+        console = "".join(seen)
+
         if verdict is None:
             verdict = "TIMEOUT"
 
         # 等进程真的退出，把 console 还给 NSH
         time.sleep(2.0)
-        ser.read(8192)
+        console += ser.read(8192).decode(errors="replace")
     finally:
         ser.close()
 
-    return verdict
+    return verdict, console
 
 
 def fetch(path, local):
@@ -104,36 +106,52 @@ def fetch(path, local):
     return r.returncode == 0 and os.path.exists(local)
 
 
-def collect(outdir):
+def collect(outdir, console):
+    """把证据收下来。
+
+    日志不再落在 flash 上（xipfs 的贪婪预留会把整卷占死，见 oled_ui.c 里
+    walk_log 的注释），所以 run_walk 自己把串口收到的内容写成 WALKLOG。
+    WSHOTnn（总线旁路位图）和 WTRACE nn.BIN（原始事务流）仍然在 flash 上，
+    走 HID 取回来。
+    """
     os.makedirs(outdir, exist_ok=True)
 
     log = os.path.join(outdir, "WALKLOG")
-    ok = fetch("/WALKLOG", log)
+    with open(log, "w", encoding="utf-8", newline="\n") as f:
+        f.write(console)
+
     print("\n== evidence ==")
-    print("  WALKLOG: %s" % ("ok" if ok else "MISSING"))
+    print("  WALKLOG: console capture (%d bytes)" % len(console))
 
-    if ok:
-        with open(log, encoding="utf-8", errors="replace") as f:
-            body = f.read()
-
-        asserts = [l for l in body.splitlines()
-                   if "ASSERT" in l or "FAIL at step" in l]
-        if asserts:
-            print("  assertions:")
-            for l in asserts:
-                print("    " + l)
-        else:
-            print("  assertions: none")
+    asserts = [l for l in console.splitlines()
+               if "ASSERT" in l or "FAIL" in l or "short write" in l]
+    if asserts:
+        print("  notable lines:")
+        for l in asserts:
+            print("    " + l.strip())
+    else:
+        print("  assertions: none")
 
     shots = 0
+    traces = 0
+
+    trace_dir = os.path.join(outdir, "trace")
+    os.makedirs(trace_dir, exist_ok=True)
+
     for i in range(40):
         remote = "/WSHOT%02d" % i
         local = os.path.join(outdir, "WSHOT%02d.txt" % i)
-        if fetch(remote, local):
+        if fetch(remote, local) and os.path.getsize(local) > 0:
             shots += 1
 
+        rtrace = "/WTRACE%02d.BIN" % i
+        ltrace = os.path.join(trace_dir, "WTRACE%02d.BIN" % i)
+        if fetch(rtrace, ltrace) and os.path.getsize(ltrace) > 0:
+            traces += 1
+
     print("  screenshots: %d" % shots)
-    return ok, shots
+    print("  traces:      %d" % traces)
+    return len(console) > 0, shots, traces
 
 
 def main():
@@ -146,14 +164,15 @@ def main():
     if not args.keep and os.path.isdir(args.out):
         shutil.rmtree(args.out, ignore_errors=True)
 
-    verdict = run_walk(args.port)
-    log_ok, shots = collect(args.out)
+    verdict, console = run_walk(args.port)
+    log_ok, shots, traces = collect(args.out, console)
 
     print("\n== verdict ==")
     print("  walk:      %s" % verdict)
-    print("  evidence:  %s (%d screenshots)" % (args.out, shots))
+    print("  evidence:  %s (%d screenshots, %d traces)"
+          % (args.out, shots, traces))
 
-    if verdict == "OK" and log_ok:
+    if verdict == "OK" and log_ok and shots > 0:
         print("  RESULT:    PASS")
         return 0
 

@@ -385,9 +385,19 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
   lm_font(g, LM_FONT_UI);
   lm_text(g, 4, 64, "LOAD");
 
-  rw = (float)lm_roll_width(&s->roll, g);
-  lm_roll_draw(&s->roll, g, LM_W - 4 - rw, 62);
-  lm_text(g, LM_W - 3 - rw, 64, "%");
+  /* 百分比右对齐：先把 "%" 的宽度量出来，再让数字挤在它左边。
+   *
+   * 原来写的是 roll 画在 LM_W-4-rw、"%"" 画在 LM_W-3-rw —— 后者比前者的
+   * 右边缘还往左跑了一个数字宽度，于是 "%" 直接压在数字上（屏上看到
+   * "37%" 的 7 和 % 叠在一起）。两个元素各自右对齐到同一条边，中间留一个
+   * 字符间隙。 */
+  {
+    float pw = (float)lm_char_w(g, '%');
+
+    lm_text(g, LM_W - 3 - pw, 64, "%");
+    rw = (float)lm_roll_width(&s->roll, g);
+    lm_roll_draw(&s->roll, g, LM_W - 3 - pw - 2 - rw, 62);
+  }
 
   lm_frame(g, 4, 82, LM_W - 8, 9);
   lm_box(g, 5, 83, (LM_W - 10) * lm_clamp01(s->bar.value), 7);
@@ -934,10 +944,7 @@ static uint32_t port_millis(void *ctx)
   return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
 
-static int s_enc_dbg;
-
-/****************************************************************************
- * 自动化走查（--walk）
+/**************************************************************************** * 自动化走查（--walk）
  *
  * 为什么要有这个东西：界面写出来只验证"能显示"是不够的。每一条菜单路径、
  * 每一个叠层（toast / dialog / sheet）、每一次进出动画，都必须有人真的走
@@ -952,7 +959,6 @@ static int s_enc_dbg;
  * 也不需要串口传文件。
  ****************************************************************************/
 
-#define WALK_LOG   "/mnt/xipfs/WALKLOG"
 #define WALK_SHOT  "/mnt/xipfs/WSHOT"     /* 后面接两位序号 */
 
 enum
@@ -1000,7 +1006,7 @@ static const wstep_t g_walk[] =
   /* sel 0 -> 1 = Status */
   {  300, WK_NEXT,  "turn to sel=1 Status" },
   {  300, WK_OK,    "OK on Status" },
-  {  900, WK_CHECK, "status page",                2, "Status", 0 },
+  { 1400, WK_CHECK, "status page",                2, "Status", 0 },
   {  600, WK_DUMP,  "status screenshot" },
   {  300, WK_BACK,  "BACK -> home" },
   {  900, WK_CHECK, "home, sel=1",                1, "SPFM", 0 },
@@ -1104,17 +1110,16 @@ static uint32_t s_walk_t;
 static int      s_walk_shots;
 static int      s_walk_bad;
 
-static FILE *s_walklog;
-
-static void walk_open_log(void)
-{
-  s_walklog = fopen(WALK_LOG, "wb");
-  if (s_walklog == NULL)
-    {
-      printf("walk: cannot open %s: %d\n", WALK_LOG, errno);
-    }
-}
-
+/* 日志只走 console，不落 flash。
+ *
+ * 曾经写成 /mnt/xipfs/WALKLOG 并用 fopen 从头开到尾。xipfs 对"长度未知"
+ * 的文件是**贪婪预留**：第一次写就把当下最大的连续空闲区整块占住，直到
+ * close 才裁剪归还。这个日志文件跨越整个走查，等于把卷一直占在手里，
+ * 后面 open 出来的 WTRACE 就在 xipfs_write 里拿到 -ENOSPC（errno 28），
+ * 而 df 还显示三千多块空闲 —— 看起来完全自相矛盾。
+ *
+ * 日志本来就会被上位机从串口完整收走（run_walk.py 转存成 WALKLOG），
+ * 所以这里只 printf，不再落盘。 */
 static void walk_log(const char *fmt, ...)
 {
   char line[200];
@@ -1125,38 +1130,45 @@ static void walk_log(const char *fmt, ...)
   va_end(ap);
 
   printf("W %s\n", line);
-
-  if (s_walklog != NULL)
-    {
-      fprintf(s_walklog, "%s\n", line);
-      fflush(s_walklog);
-    }
-}
-
-/* 一帧各页的 FNV 哈希，用来判断"这一步屏幕到底变了没有" */
-static uint32_t walk_page_hash(int p)
-{
-  const uint8_t *fb = lm_gfx_screen(&s_ui.gfx) + (size_t)p * LM_W;
-  uint32_t h = 2166136261u;
-  int i;
-
-  for (i = 0; i < LM_W; i++)
-    {
-      h = (h ^ fb[i]) * 16777619u;
-    }
-
-  return h;
+  fflush(stdout);
 }
 
 static void walk_dump(void)
 {
+  /* 截的是**总线旁路**，不是帧缓冲。
+   *
+   * 帧缓冲只能证明"UI 想画这些"；旁路记录的是 ioctl 成功之后、真正交给
+   * I2C 控制器的那批数据字节，分页/分块/列地址递增都在里面。面板是只写
+   * 设备（SH1107 在 I2C 下没有读命令），所以这是没有摄像头时最接近
+   * "截图"的东西。
+   *
+   * 同时和帧缓冲逐字节比对，把差异记进日志：只要驱动发错页/错列，
+   * mismatch 就不为 0。
+   */
+  static uint8_t wire[LM_FB_BYTES];
   const uint8_t *fb = lm_gfx_screen(&s_ui.gfx);
   char path[48];
   char line[LM_W + 2];
-  uint32_t digest = 0;
+  uint16_t valid = 0;
   int x;
   int y;
   int fd;
+  int stale = 0;
+  uint32_t digest = 0;
+
+  /* 直接把当前帧缓冲整屏推一次总线，然后立刻取旁路快照。
+   *
+   * 为什么不是设 force_full 再调 lm_ui_tick：那会在主循环的 tick 序列里
+   * 再插一次 tick，动画相位、按键计时都会被推进两次。这里只是"把这一刻
+   * 的画面完整发出去"，不该改变 UI 的状态。
+   *
+   * 为什么必须整屏发：平时是脏页刷新，没变的页根本不上总线，旁路里还是
+   * 上一次的内容，直接截会得到半新半旧的图。 */
+  /* 录制这一屏的原始 I2C 事务，给上位机从机模拟器回放用 */
+  sh1107_trace_begin();
+  sh1107_flush_pages(fb, 0xffff);   /* 16 页全发；0xff 只覆盖上半屏 */
+  sh1107_trace_end();
+  sh1107_wire_snapshot(wire, &valid);
 
   snprintf(path, sizeof(path), WALK_SHOT "%02d", s_walk_shots);
 
@@ -1171,7 +1183,10 @@ static void walk_dump(void)
     {
       for (x = 0; x < LM_W; x++)
         {
-          line[x] = (fb[(y >> 3) * LM_W + x] & (1u << (y & 7))) ? '#' : '.';
+          int bit = (y & 7);
+          int idx = (y >> 3) * LM_W + x;
+
+          line[x] = (wire[idx] & (1u << bit)) ? '#' : '.';
         }
 
       line[LM_W] = '\n';
@@ -1180,13 +1195,75 @@ static void walk_dump(void)
 
   close(fd);
 
-  for (x = 0; x < LM_PAGES; x++)
+  for (x = 0; x < LM_FB_BYTES; x++)
     {
-      digest = digest * 31u + walk_page_hash(x);
+      digest = (digest ^ wire[x]) * 16777619u;
     }
 
-  walk_log("shot %02d -> %s digest=%08lx", s_walk_shots, path,
-           (unsigned long)digest);
+  /* 按页统计"总线上还是旧内容"的页数。脏页刷新时没重画的页在面板里
+   * 仍是上一帧，所以和 fb 不同是正常的；stale=0 才说明整屏已经追上 UI。 */
+  for (y = 0; y < LM_PAGES; y++)
+    {
+      if (memcmp(wire + (size_t)y * LM_W, fb + (size_t)y * LM_W, LM_W) != 0)
+        {
+          stale++;
+        }
+    }
+
+  {
+    uint32_t fbd = 2166136261u;
+    int k;
+
+    for (k = 0; k < LM_FB_BYTES; k++)
+      {
+        fbd = (fbd ^ fb[k]) * 16777619u;
+      }
+
+    walk_log("shot %02d -> %s valid=%04x wire=%08lx fb=%08lx stale=%d "
+             "susp=%d err=%d",
+             s_walk_shots, path, valid, (unsigned long)digest,
+             (unsigned long)fbd, stale, (int)sh1107_suspended(),
+             sh1107_errors());
+  }
+
+  /* 每张截图附一份原始事务流 /WTRACE00 .. 。
+   * 上位机 simulator.py 直接吃这个文件，按协议自己解析命令和数据，
+   * 不依赖 MCU 算好的位图 —— 这样"模拟器"才是真的从机模拟。 */
+  {
+    uint16_t n = 0;
+    const uint8_t *trace = sh1107_trace_data(&n);
+    char tpath[48];
+    int tfd;
+
+    snprintf(tpath, sizeof(tpath), "/mnt/xipfs/WTRACE%02d.BIN", s_walk_shots);
+
+    tfd = open(tpath, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (tfd >= 0)
+      {
+        ssize_t w = write(tfd, trace, n);
+
+        close(tfd);
+
+        /* 目录表是有限的（xipfs 的 dirent 槽位固定），open 成功而 write
+         * 失败是可能的；不检查就会得到一个 0 字节的 trace，上位机那边
+         * 看起来像"模拟器解析不了"，实际是板子写不进去。 */
+        if (w != (ssize_t)n)
+          {
+            walk_log("trace %02d: short write %d/%u errno=%d (dir full?)",
+                     s_walk_shots, (int)w, (unsigned)n, errno);
+          }
+        else
+          {
+            walk_log("trace %02d -> %s %u bytes", s_walk_shots, tpath,
+                     (unsigned)n);
+          }
+      }
+    else
+      {
+        walk_log("trace %02d: open failed %d (dir full?)", s_walk_shots,
+                 errno);
+      }
+  }
   s_walk_shots++;
 }
 
@@ -1355,12 +1432,6 @@ static void walk_tick(void)
                    s_walk_shots, s_walk_bad);
           printf("oled_ui: %s\n", s_walk_bad ? "WALK-FAIL" : "WALK-OK");
 
-          if (s_walklog != NULL)
-            {
-              fclose(s_walklog);
-              s_walklog = NULL;
-            }
-
           /* 走查跑完就退出进程，把 console 还给 NSH。
            * 之前这里只把 s_walk_i 设成 -1，主循环照样转 —— 一个前台
            * 跑完的 --walk 会永远占着串口，后面所有命令都没人接。 */
@@ -1383,18 +1454,19 @@ static void walk_tick(void)
  * 四状态表本身已经把抖动滤掉了（只认合法的一步 + 累计两格才算一格），
  * 所以这里没有理由再套一层 12 ms 去抖。直接 lm_ui_post 一格一个事件，
  * 队列 16 深，一帧内连转三四格也不会丢。
- */
+ *
+ * **这里绝对不能 printf。** 曾经为了调试每格打一行 "enc: step N"，
+ * 结果转得快时几十行/秒往 /dev/ttyACM0 灌；对面没人读的时候发送缓冲
+ * 写满，printf 直接阻塞，主循环整条卡在 write() 里 —— 界面就冻住。
+ * 外部一读串口缓冲腾空，它又活过来两下，然后再次写满。症状是
+ * "操作一次 NSH 就好两下，转两圈又死"，和编码器本身毫无关系。
+ * 诊断这种行为请用 encprobe（它自己写 /ENCLOG），不要往控制台打。 */
 static void pump_encoder(void)
 {
   int step;
 
   while ((step = enc_step_pop()) != 0)
     {
-      if (s_enc_dbg)
-        {
-          printf("enc: step %d\n", step);
-        }
-
       lm_ui_post(&s_ui, step > 0 ? LM_KEY_NEXT : LM_KEY_PREV, LM_PRESS);
     }
 }
@@ -1413,7 +1485,7 @@ static uint8_t port_keys(void *ctx)
   return 0;
 }
 
-static void port_flush(void *ctx, const uint8_t *fb, uint8_t pages)
+static void port_flush(void *ctx, const uint8_t *fb, uint16_t pages)
 {
   (void)ctx;
   sh1107_flush_pages(fb, pages);
@@ -1516,10 +1588,6 @@ int main(int argc, char **argv)
         {
           s_dump = 1;
         }
-      else if (strcmp(argv[i], "--enc") == 0)
-        {
-          s_enc_dbg = 1;
-        }
       else if (strcmp(argv[i], "--walk") == 0)
         {
           s_walk = 1;
@@ -1534,6 +1602,11 @@ int main(int argc, char **argv)
     {
       return 1;
     }
+
+  /* 起屏之后主循环里一行 printf 都不能有：/dev/ttyACM0 的发送缓冲写满且
+   * 没人读时会阻塞 write()，主循环整条挂死，界面冻结。
+   * （曾经在这里加过 setvbuf(stdout,...,_IOLBF,0)，但 setvbuf 不在模块
+   *  可用的符号表里，ELF 加载直接失败 command not found。不要用。） */
 
   sh1107_clear();
 
@@ -1561,7 +1634,6 @@ int main(int argc, char **argv)
 
   if (s_walk)
     {
-      walk_open_log();
       walk_log("walk: %u steps", (unsigned)(sizeof(g_walk) / sizeof(g_walk[0])));
     }
 

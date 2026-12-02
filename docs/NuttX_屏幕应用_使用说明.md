@@ -265,3 +265,36 @@ void OLED_init(void)                { for (i=0;i<25;i++) send_cmd(OLED_init_cmd[
 | 四种旋转 | 0 / 90 / 180 / 270 全部走通 |
 | HID 上传 | 5392 字节 / 150 ms = 35 KB/s，`stat` 回读一致 |
 | HID 帧率 | `hidbench 2` → 5355 帧/s，fails=0 |
+
+---
+
+## 附：Status 页百分比重叠（2026-12-02 修）
+
+`st_render()` 里原来是这么画的：
+
+```c
+rw = lm_roll_width(&s->roll, g);
+lm_roll_draw(&s->roll, g, LM_W - 4 - rw, 62);   /* 数字 */
+lm_text(g, LM_W - 3 - rw, 64, "%");             /* % */
+```
+
+`"%"` 的 x 比 `roll_draw` 的 x **还小 1 像素**，也就是说 `%` 画在了数字的
+左边界上；数字本身也是按右边缘对齐的，于是两者叠在一起 —— 屏幕上是
+"37%" 的 7 和 % 糊成一团。
+
+正确做法是**两个元素各自右对齐到同一条边，中间留一个字符间隙**：
+
+```c
+float pw = (float)lm_char_w(g, '%');
+
+lm_text(g, LM_W - 3 - pw, 64, "%");                 /* % 先右对齐 */
+rw = (float)lm_roll_width(&s->roll, g);
+lm_roll_draw(&s->roll, g, LM_W - 3 - pw - 2 - rw, 62);  /* 数字在它左边 2px */
+```
+
+验证方式是走查截图 `WSHOT02`（Status 页）的 y=62..81、x=112..127 区域：
+现在能看到数字右端、一个空列、然后是 `%` 的两个圈，不再有交叠。
+
+同一个走查里还顺手把 `status page` 那一步的等待从 900 ms 提到 1400 ms ——
+Status 页有跑马灯 + 滚动数字 + 弹簧进度条三组动画，900 ms 时 spring 还没
+落到 rest 条件，`ASSERT settled` 会偶发失败。

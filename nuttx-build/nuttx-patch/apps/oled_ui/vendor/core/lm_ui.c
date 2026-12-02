@@ -579,12 +579,12 @@ static void present(lm_ui_t *ui, float level)
         ui->contrast_sent = (uint8_t)c;
     }
     const uint8_t *buf = lm_gfx_screen(&ui->gfx);
-    uint8_t dirty = 0;
+    uint16_t dirty = 0;
     for (int p = 0; p < LM_PAGES; p++) {
         uint32_t h = fnv(buf + p * LM_W, LM_W);
         if (ui->force_full || h != ui->page_hash[p]) {
             ui->page_hash[p] = h;
-            dirty |= (uint8_t)(1u << p);
+            dirty |= (uint16_t)(1u << p);
         }
     }
     if (dirty && ui->port.flush) ui->port.flush(ui->port.ctx, buf, dirty);   /* only dirty pages */

@@ -78,21 +78,73 @@ static void pin_to_sio_input(int pin)
 
 static int s_fd[3] = { -1, -1, -1 };
 
-/* 四状态表：把 (上次AB, 这次AB) 映射成 -1/0/+1。
- * 只认合法的一步（00->01->11->10 循环），跳两步说明漏了中间态，丢弃。 */
+/* 解码表照抄 PaulStoffregen/Encoder（MegaMIDI 用的就是它，硬件实测十几年）。
+ *
+ * 索引 = (本次AB << 2) | 上次AB，AB = (CLK << 1) | DT，值 = 四分之一步。
+ *
+ * 和原来那张 4x4 表的关键差别只有一条：**漏采中间态时不再丢弃**。
+ * 原来 00 -> 11 返回 0，等于"这一格没发生"；采样点挂在 I2C 段之间，
+ * 间隔本来就不均匀，手慢转时很容易正好跳过 01。丢掉的那一格就再也补不
+ * 回来了 —— 表现就是"扭一下没反应，再扭一下才过去"，末端最明显因为那里
+ * 转得最慢。这张表在同一位置给的是 +2/-2（"assume pin1 edges only"），
+ * 漏一个中间态照样把整格算上。
+ *
+ *           新   新   旧   旧
+ *           pin2 pin1 pin2 pin1  值
+ *           0    0    0    0      0
+ *           0    0    0    1     +1
+ *           0    0    1    0     -1
+ *           0    0    1    1     +2   <- 跳过了一个中间态
+ *           0    1    0    0     -1
+ *           0    1    0    1      0
+ *           0    1    1    0     -2   <- 跳过了一个中间态
+ *           0    1    1    1     +1
+ *           1    0    0    0     +1
+ *           1    0    0    1     -2
+ *           1    0    1    0      0
+ *           1    0    1    1     -1
+ *           1    1    0    0     +2
+ *           1    1    0    1     -1
+ *           1    1    1    0     +1
+ *           1    1    1    1      0
+ */
 
 static const int8_t g_quad[16] =
 {
-   0, -1,  1,  0,
-   1,  0,  0, -1,
-  -1,  0,  0,  1,
-   0,  1, -1,  0,
+   0, +1, -1, +2,
+  -1,  0, -2, +1,
+  +1, -2,  0, -1,
+  +2, -1, +1,  0,
 };
 
-#define ENC_STEPS_PER_DETENT 2
+/* EC11 一格机械定位 = 一个完整四相周期 = 4 个四分之一步。
+ *
+ * 关键在于这张表是**路径积分**：把一格的四次跳变加起来一定等于 ±4，
+ * 与中途有没有漏采无关。举例，顺时针一圈 11→01→00→10→11：
+ *
+ *     11→01  idx=7   +1
+ *     01→00  idx=1   +1
+ *     00→10  idx=8   +1
+ *     10→11  idx=14  +1      合计 +4
+ *
+ * 如果漏采了 01，只看到 11→00→10→11：
+ *
+ *     11→00  idx=3   +2      （"跳过了一个中间态"的补偿项）
+ *     00→10  idx=8   +1
+ *     10→11  idx=14  +1      合计 +4，一格仍然是一格
+ *
+ * 所以阈值必须是 4。旧代码阈值写 2、表里把跳态判 0，一格平均只累积到 2，
+ * 看起来能用，但漏采不均匀时就会"扭一下动、扭一下不动" —— 显示在列表
+ * 末端被注意到，只是因为那里手转得最慢、漏采最不均匀。
+ *
+ * 位置 s_pos 是四分之一步的整数累计，s_emitted 记已上报的整数，
+ * 差值 /4 就是要补的事件数；余数留在账上，下一格继续凑，永不丢账。 */
+
+#define QUARTERS_PER_DETENT 4
 
 static uint8_t s_prev_ab = 3;      /* 上拉，两相都高 */
-static int     s_accum;
+static int32_t s_pos;              /* 累计四分之一步 */
+static int32_t s_emitted;          /* 已经发出去的四分之一步 */
 
 static int open_pin(int pin)
 {
@@ -182,10 +234,22 @@ void enc_close(void)
     }
 }
 
+/* 采样一次，返回"应当上报、但还没上报"的格数（-N..+N）。
+ *
+ * 位置 s_pos 是四分之一步的累计整数；s_emitted 记录已经换算成事件报出去
+ * 的四分之一步。两者之差就是欠账：(s_pos - s_emitted) / 4 就是该发的格数，
+ * 余数留在账上，下一格继续凑 —— 这就是原来 s_accum = 0 硬清零丢掉的东西。
+ *
+ * 一格里如果只采到 3 个四分之一步（漏了一个），账上少 1，下一格自然补齐；
+ * 如果能采到 5 个（抖动多一个），账上多 1，下一格少算 1。长期不失步。
+ */
+
 int enc_poll(void)
 {
   uint8_t ab;
   int d;
+  int32_t due;
+  int32_t steps;
 
   if (s_fd[0] < 0 || s_fd[1] < 0)
     {
@@ -194,34 +258,27 @@ int enc_poll(void)
 
   ab = (uint8_t)((read_pin(s_fd[0]) << 1) | read_pin(s_fd[1]));
 
-  if (ab == s_prev_ab)
+  if (ab != s_prev_ab)
     {
-      return 0;
+      d = g_quad[((unsigned)ab << 2) | s_prev_ab];
+      s_prev_ab = ab;
+      s_pos += d;
     }
 
-  d = g_quad[(s_prev_ab << 2) | ab];
-  s_prev_ab = ab;
+  due = s_pos - s_emitted;
 
-  if (d == 0)
+  if (due >= QUARTERS_PER_DETENT)
     {
-      return 0;
+      steps = due / QUARTERS_PER_DETENT;
+      s_emitted += steps * QUARTERS_PER_DETENT;
+      return (int)steps;
     }
 
-  /* 一格机械定位通常走 4 个合法边沿，但也有只走 2 个的型号。
-   * 阈值放在 2，一格仍然只算一步；转得快时也跟得上。 */
-
-  s_accum += d;
-
-  if (s_accum >= ENC_STEPS_PER_DETENT)
+  if (due <= -QUARTERS_PER_DETENT)
     {
-      s_accum = 0;
-      return 2;
-    }
-
-  if (s_accum <= -ENC_STEPS_PER_DETENT)
-    {
-      s_accum = 0;
-      return -2;
+      steps = due / QUARTERS_PER_DETENT;   /* 负数向零截断，正好 */
+      s_emitted += steps * QUARTERS_PER_DETENT;
+      return (int)steps;
     }
 
   return 0;
@@ -258,18 +315,26 @@ static int s_q_tail;      /* 消费者写 */
 void enc_pump_hw(void)
 {
   int step = enc_poll();
+  int k;
 
   if (step == 0)
     {
       return;
     }
 
-  int h = s_q_head;
-  int n = (h + 1) % ENC_Q_LEN;
+  /* 一次可能欠好几格（快转），逐格入队，别把 N 压成 1 丢掉其余的。 */
 
-  if (n != s_q_tail)      /* 队列满就丢新的，绝不阻塞刷屏路径 */
+  for (k = 0; k < (step > 0 ? step : -step); k++)
     {
-      s_q[h] = step;
+      int h = s_q_head;
+      int n = (h + 1) % ENC_Q_LEN;
+
+      if (n == s_q_tail)      /* 队列满就丢，绝不阻塞刷屏路径 */
+        {
+          return;
+        }
+
+      s_q[h] = step > 0 ? 1 : -1;
       s_q_head = n;
     }
 }

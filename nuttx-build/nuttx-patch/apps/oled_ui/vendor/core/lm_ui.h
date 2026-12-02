@@ -50,8 +50,15 @@ typedef struct {
     /* ---- display: the port owns the panel driver and its transport ---- */
     /* send pages (bit p = page p) of fb (LM_FB_BYTES, page format) to the
      * panel. May return before the transfer ends, so it must copy what it
-     * needs; fb is overwritten by the next frame. NULL: nothing is shown. */
-    void     (*flush)(void *ctx, const uint8_t *fb, uint8_t pages);
+     * needs; fb is overwritten by the next frame. NULL: nothing is shown.
+     *
+     * The mask is 16 wide, not 8: LM_PAGES is LM_H/8, so a 128x128 panel has
+     * 16 pages. With a uint8_t the upper eight pages could never be marked
+     * dirty and the bottom half of the panel would simply never be sent --
+     * it looks like a rendering bug but the pixels are correct, they just
+     * never leave the framebuffer. On a 128x64 panel the high bits are
+     * always zero, so widening the type costs nothing there. */
+    void     (*flush)(void *ctx, const uint8_t *fb, uint16_t pages);
     void     (*set_contrast)(void *ctx, uint8_t level);  /* optional, 0..255 */
     void     (*set_power)(void *ctx, bool on);           /* optional, panel on/off */
     uint8_t  key_layout;                            /* lm_layout_t, 0 = 4 keys */
