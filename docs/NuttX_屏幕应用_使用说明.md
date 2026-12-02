@@ -1,7 +1,8 @@
 # NuttX 屏幕应用：SH1107 OLED 使用说明
 
-日期：2026-12-01
-适用固件：`nuttx-build/nuttx-usbnsh-all.uf2`，md5 **`9bda20a6dac66afef371fa1ee440a4e8`**
+日期：2026-12-02（v1.12）
+适用固件：`nuttx-build/nuttx-usbnsh-v112.uf2`，md5 **`1ee781f736ed9e3852306c84b0fd4e81`**
+适用应用：`apps/oled_ui`，md5 **`ab667fa57f838ed7bf98846d10a23091`**
 硬件：1.5 寸 128x128 SH1107，4 针 I2C，接 **SDA=GPIO20 / SCL=GPIO17（I2C0）**，地址 `0x3c`
 
 > 本文只讲怎么用。驱动为什么这么写（以及之前字形被横切的真正原因）在
@@ -159,6 +160,49 @@ oled_console: selftest, 16 pages of 0xff
 
 ---
 
+### 3.4 `oled_ui`：主界面（LUMEN）
+
+这是真正在用的那个 app，`oled_console` 只是驱动验证工具。
+
+```powershell
+# 上传（走 HID，禁止串口）
+.\build\rpfm_fs.exe put .\nuttx-build\tmp\oled_ui.elf /oled_ui
+```
+
+```
+nsh> /mnt/xipfs/oled_ui &            # 正常跑，旋钮可操作
+nsh> /mnt/xipfs/oled_ui --walk &     # 自动走查 79 步 + 20 张截图，跑完退出
+nsh> /mnt/xipfs/oled_ui --demo &     # 自走模式：不碰 GPIO，无限轮播所有页面
+nsh> /mnt/xipfs/oled_ui --dump &     # 每 50 帧把帧缓冲写成 /UILOG（ASCII）
+```
+
+| 按键 | 动作 |
+|---|---|
+| 旋转 | 轮播切换 / 菜单上下移动 / Console 页历史翻页 |
+| 短按（< 400 ms） | OK / 进入 |
+| 中按（400 ms–1.2 s） | BACK / 上一级 |
+| 长按（≥ 1.2 s） | 回主页；在主页上则休眠面板（发 `0xAE`） |
+
+按键时序来自 `lm_config.h`：`LM_KEY3_BACK_MS 400`、`LM_KEY3_HOME_MS 1200`。
+三条手势共用一个物理键，屏底部有一条进度条显示按住时长，刻度线标出
+"松手会变成 BACK"的位置。
+
+**五个轮播页**：Console / Status / Settings / Display / About。
+Settings 里是 Display(子菜单) / Toast / Reset defaults，
+Display 里是 Invert / Auto sleep / Motion / Brightness(滑条叠层)。
+
+### 3.5 停掉 app 之后必须立刻起回去
+
+面板是只写设备，没有进程刷屏就定格在最后一帧——看起来和死机完全一样。
+
+```bash
+nsh> kill 11 && sleep 1 && /mnt/xipfs/oled_ui &
+```
+
+判定顺序：先 `ps` 看那个 pid 在不在；不在就是没在跑，不是死机。
+
+---
+
 ## 4. 排版规则
 
 | 项 | 值 | 说明 |
@@ -221,6 +265,37 @@ wsl -d Ubuntu-24.04 -- bash /mnt/e/working/zcode-projects/spfm_sid6581/nuttx-bui
 
 ---
 
+### 6.1 重编 `oled_ui`
+
+```bash
+export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+wsl -u administrator -- bash /mnt/e/working/zcode-projects/spfm_sid6581/nuttx-build/tmp/mkapp.sh oled_ui
+export PATH=/d/msys64/ucrt64/bin:/d/msys64/usr/bin:$PATH
+arm-none-eabi-size nuttx-build/tmp/oled_ui.elf      # 必须看 bss
+```
+
+**每次改完都要看 `arm-none-eabi-size`。** bss 超过 18–23 KB 之间某个值时，
+NuttX 装载器会静默拒收，NSH 只打 `command not found`（详见
+`NuttX_应用开发全流程.md` §5.0b）。当前基线：`text 61,192 / data 3,048 /
+bss 18,388`。
+
+源码目录结构：
+
+| 文件 | 作用 |
+|---|---|
+| `oled_ui.c` | 五个页面、轮播、走查 `--walk`、自走 `--demo`、Console 历史 |
+| `sh1107_page.c` | 页刷新驱动：8 字节分段避开 I2C 无超时自旋、熔断、总线旁路、原始事务录制 |
+| `enc.c` | 编码器：直接写 IO_BANK0 补 FUNCSEL、路径积分解码 |
+| `vendor/core/` | LUMEN 框架（弹簧动画、脏页刷新、转场、叠层） |
+| `vendor/widget/` | 菜单、滚动数字、跑马灯、图标 |
+| `vendor/u8g2/` | 只留字体渲染，不含任何真实面板驱动 |
+
+两个 vendor 目录**改了要写注释说明为什么**：`lm_ui.c` 的脏页掩码从
+`uint8_t` 改成 `uint16_t` 就是一个例子（128x128 是 16 页，8 位装不下，
+屏下半截从第一版起就没发出去过）。
+
+---
+
 ## 7. 驱动是抄的，不是自创的
 
 参考代码：`refs/rp2350/模块-4针蓝板模块-SH1107/1.5寸4针参考代码/1.5GME128128-01-IIC4P`，
@@ -252,6 +327,10 @@ void OLED_init(void)                { for (i=0;i<25;i++) send_cmd(OLED_init_cmd[
 | `i2c_msg_s.frequency` 留 0 | 驱动算出的分频是垃圾，长包直接 `TX_ABRT` |
 | 改完 app 就烧固件 | app 层改动与固件无关，烧了毫无意义 |
 | `git add -A` | `refs/*.zip` 有 153 MB，push 必超时 |
+| **主循环里 `printf`** | 串口无流控，缓冲写满后 `write()` 阻塞 → 整个界面冻住 |
+| 主循环里 `setvbuf(stdout,...)` | `setvbuf` 不在模块符号表里，ELF 直接加载失败 |
+| `kill` 掉 app 不收尾 | 面板定格在最后一帧，看起来和死机一模一样 |
+| 加静态数组不看 bss | 超上限时装载器静默拒收，只报 `command not found` |
 
 ---
 
@@ -265,6 +344,18 @@ void OLED_init(void)                { for (i=0;i<25;i++) send_cmd(OLED_init_cmd[
 | 四种旋转 | 0 / 90 / 180 / 270 全部走通 |
 | HID 上传 | 5392 字节 / 150 ms = 35 KB/s，`stat` 回读一致 |
 | HID 帧率 | `hidbench 2` → 5355 帧/s，fails=0 |
+
+### 9.1 v1.12（2026-12-02）
+
+| 项 | 结果 |
+|---|---|
+| `--walk` 自动走查 | `WALK-OK shots=21 bad=0`，21 帧总线旁路 + 21 份原始 I2C 事务 |
+| 冻结复现与修复 | 根因是主循环 `printf` 写阻塞；删掉后 30 秒内每 3 秒敲回车，10/10 即时响应 |
+| 编码器解码 | 换路径积分表（跳态 ±2）；Python 覆盖所有采样密度，一格恒发一次 |
+| 编码器实机 | 用户确认"这一次不冻结了" |
+| `--demo` 自走 | 5 分 24 秒 ≈10 轮循环，控制台 18/18 即时响应；帧内容像素数 351..1411 连续变化 |
+| Console 页 | 64 行滚屏环；翻页前后帧摘要不同（1470 vs 1330 亮像素） |
+| bss 上限 | 16,952 / 18,372 可加载；23,244 / 29,244 报 `command not found` |
 
 ---
 

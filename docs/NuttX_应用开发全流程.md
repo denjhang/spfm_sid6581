@@ -62,6 +62,12 @@
 | 控制台 | `/dev/ttyACM0` / `/dev/console` | USB | **COM7** |
 | 看门狗 | `/dev/watchdog0` | — | 10 s 超时 |
 
+| 控制台镜像 | `/dev/conmon` | — | 只读；控制台 TX 字节流，4096 B 环形 |
+
+`/dev/conmon` 是给屏幕上做终端用的：任何任务把控制台输出抽干就能自己画。
+注意它是**流**，读过就没了 —— 想保留历史必须自己边读边存（见
+[`NuttX_控制台镜像_conmon与屏幕终端.md`](NuttX_控制台镜像_conmon与屏幕终端.md)）。
+
 **完整清单与引脚冲突处理见** [`NuttX_外设全开清单.md`](NuttX_外设全开清单.md)。
 
 ### 1.1 主机侧端口
@@ -312,7 +318,45 @@ nsh> /mnt/xipfs/oled_console --test
 
 ---
 
-## 5. 三个必踩的坑
+## 5. 必踩的坑
+
+### 5.0 主循环里一行 `printf` 都不能有
+
+这是本项目最贵的一课，症状极具迷惑性：**界面上转几圈就冻住，而敲一下串口
+它又活两下，然后再次冻住。**
+
+原因：`/dev/ttyACM0` 的发送缓冲有限，这颗板子的 USB 控制台**没有流控**。
+主循环里每转一格打一行调试信息，连转几圈就是几十行/秒；缓冲写满且对面
+没人读时，`write()` 直接阻塞——不是丢日志，是**整个任务停在 write() 里**。
+外部一读串口腾出空间，它又跑两帧，然后再次写满。
+
+判定方法：串口被读一下就活、没人读就冻 ⇒ 一定是写阻塞，不是死机。
+
+规矩：
+
+- 主循环（含任何被主循环调用的函数）**不准 printf**。日志写文件；
+- 要观察运行时行为，用专门的探针 app（如 `encprobe` 写 `/ENCLOG`）；
+- 不要试图 `setvbuf(stdout, NULL, _IOLBF, 0)`：`setvbuf` 不在模块可用的
+  符号表里，ELF 加载会直接 `command not found`（试过）。
+
+### 5.0b bss 上限：超了只报 `command not found`
+
+NuttX 的 ELF 装载器对模块的 bss 有上限，**超了一点错误信息都不给**，
+NSH 只打 `nsh: /mnt/xipfs/xxx: command not found`，看起来像文件不存在。
+（NSH 的 file-app 路径把加载失败的 errno 吞掉了；用 `runelf` 那个诊断 app
+可以拿到真实错误。）
+
+本项目实测（`oled_ui`，128x128 双缓冲 + 字体 + LUMEN）：
+
+| bss | 结果 |
+|---|---|
+| 16,952 B | 正常 |
+| 18,372 B | 正常 |
+| 23,244 B | command not found |
+| 29,244 B | command not found |
+
+上限落在 18–23 KB 之间。**给 app 加静态数组之前先跑 `arm-none-eabi-size`。**
+要更多空间只能 `malloc` 到堆上。
 
 ### 5.1 栈：必须 4096
 
@@ -336,7 +380,7 @@ nsh> /mnt/xipfs/oled_console --test
 
 ---
 
-## 6. 两条硬规矩
+## 6. 三条硬规矩
 
 ### 6.1 传文件只走 HID，禁止串口
 
@@ -351,7 +395,29 @@ nsh> dd if=/dev/console of=/mnt/xipfs/xxx bs=5392 count=1    # ❌ 禁止
 `dd` 一次没传够字节就**永久挂住**，NSH 只剩本地回显，只能重新烧录恢复。
 实测发生过一次，代价是一次烧录。
 
-### 6.2 本地路径：Git Bash 要关转换
+### 6.2 停掉 app 之后必须立刻起回去
+
+```bash
+nsh> kill 11        # 屏幕立刻定格在最后一帧
+nsh> ps             # 只有 nsh_main，oled_ui 没了
+```
+
+面板是**只写设备**，没有进程刷新就不会变。所以"kill 完现场清理"在用户眼里
+就是"死机"——它和崩溃、和总线挂死长得一模一样，但 `uptime` 是连续的、
+`ps` 里那个 pid 根本不存在。凡是停 app（调试、换版本、收尾），
+**同一条命令里把新实例拉起来**：
+
+```bash
+nsh> kill 11 && sleep 1 && /mnt/xipfs/oled_ui &
+```
+
+判定顺序（照 §4.4 推广）：
+
+1. `ps` 里有没有那个 pid → 没有就是没在跑，不是死机
+2. 有 pid 但 STATE 不是 Ready 很久 → 可能真挂住
+3. `cat /proc/uptime` 是否连续 → 单调说明没复位；归零过一次说明崩过
+
+### 6.3 本地路径：Git Bash 要关转换
 
 | 环境 | 写法 |
 |---|---|
@@ -388,8 +454,8 @@ python nuttx-build/make_release_gh.py
 |---|---|
 | `firmware/` | `nuttx-usbnsh-all.uf2`（现行）、`.config`、`nuttx-recovery-cdc-only.uf2`（救砖）、`prev-v1.3-heartbeat.uf2`（对照） |
 | `host/` | `rpfm_fs.exe`、`rpfm_bootsel.exe`、`hidbench.exe`、`qprobe.exe` |
-| `apps/` | 8 个已编好的 ELF：`hello` `gpiotest` `oled` `oled_console` `gpiodump` `ledoff` `ledprobe` `watch` |
-| `docs/` | 九份 NuttX 文档 |
+| `apps/` | 已编好的 ELF：`oled_ui`（屏幕 UI，含 `--walk`/`--demo`）+ `hello` `gpiotest` `oled` `oled_console` `oled_term` `oled_music` `gpiodump` `ledoff` `ledprobe` `watch` |
+| `docs/` | 全部 NuttX 文档 |
 
 ### 7.3 src 包里有什么
 
@@ -414,7 +480,34 @@ bash rp2350/scripts/build_probes.sh    # 再编各个工具
 `build_host.sh` 需要 `/d/msys64/mingw64/bin` 在 PATH 最前面
 （脚本里已经硬编码，因为 Windows 的 PATH 里有括号会让 WSL bash 报错）。
 
-### 7.5 提交纪律
+### 7.5 发版流程（2026-12-02 实测走通）
+
+```bash
+# 1. 打 tag 前先确认工作区干净
+git status --short
+
+# 2. 快照固件与应用（命名带版本号，make_zips.py 从这里取）
+cp nuttx-build/tmp/oled_ui.elf nuttx-build/tmp/oled_ui-v112.elf
+wsl -u administrator -- bash -lc   'cp ~/nuttx-ws/nuttx/nuttx.uf2 /mnt/e/.../nuttx-usbnsh-v112.uf2'
+wsl -u administrator -- bash -lc   'cp ~/nuttx-ws/nuttx/.config /mnt/e/.../nuttx-usbnsh-v112.config'
+
+# 3. 打 zip 并给 release 正文写文件（比在 python 里拼字符串可靠）
+python nuttx-build/make_zips.py
+
+# 4. 建/更新 release，替换资产
+#    删旧资产要按 asset id，API 用 releases/<id> 而不是 releases/tags/<tag>
+```
+
+**坑（都踩过）**：
+
+- `releases/tags/<tag>` 这个端点在 tag 指向的提交变动后可能 404；
+  稳定做法是先 `releases?per_page=5` 拿到 release **id**，再用 `releases/<id>`。
+- 替换资产要先 `DELETE` 再 `POST`，同名上传会被拒。
+- 正文里出现 Windows 路径要转义；**更省事的做法**：把正文写成
+  `nuttx-build/tmp/relnotes.md`，脚本读文件，不在代码里拼字符串。
+- 移动 tag 需要 `git push --force origin <tag>`；`main` 正常推。
+
+### 7.6 提交纪律
 
 - **绝不 `git add -A`**：`refs/*.zip` 有 153 MB，push 必超时。逐项 `git add`。
 - 提交前 `git status --short` 看一眼，确认没扫进 `nuttx-build/tmp/` 的二进制。
