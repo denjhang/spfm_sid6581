@@ -363,3 +363,83 @@ static uint32_t s_fed;          /* 已喂给屏幕的字节数 */
 `WSHOT01`（Console 页截图）从 **698 个亮像素、内容只占上半屏** 变成
 **1229 个亮像素、整屏到 y=100 都有内容**。用户要求"至少要保存一两 KB"，
 现在存的就是 2 KB。
+
+---
+
+## 附二：Console 页要能上下翻（2026-12-02 补完）
+
+用户原话：**"左右旋钮本来是上下滚动的，上下滚动也没做"**、**"触摸屏进去能
+进去、能退出、能滚动"**。之前 Console 页的功能只做了一半 —— 能进去、能看，
+但旋钮什么都不做。
+
+### 结构
+
+```c
+#define SB_LINES  64
+static char s_sb[SB_LINES][T_COLS + 1];   /* 滚屏环：被顶出去的行 */
+static char s_scr[T_ROWS][T_COLS + 1];    /* 当前视口 21 x 14 */
+static int  s_scroll;                     /* 往回翻了多远，0 = 跟随最新 */
+```
+
+- `hist_pump()`：主循环每轮把 `/dev/conmon` 抽干，字节**直接**喂进终端状态机
+  （没有中间缓冲 —— 见下面"bss 上限"那节）。
+- `t_scroll()`：视口顶行被挤出去时，先 `memcpy` 进 `s_sb` 环，再上卷视口。
+  **这就是"历史真的存下来了"**：64 行 × 22 字节 = 1408 B。
+- `term_key()`：上翻 `s_scroll++`，下翻 `s_scroll--`，夹紧在 `[0, s_sb_count]`。
+- `term_render()`：`first = (s_sb_count + T_ROWS) - T_ROWS - s_scroll`，
+  从逻辑流第 `first` 行开始画 14 行。`t_line(idx)` 负责把逻辑行号映射到
+  「环」或「视口」。
+
+翻页时右上角画一个 `-N` 指示（回退了几行），光标只在 `s_scroll == 0`
+（跟随最新）时才画 —— 翻历史时光标会指到错的行上，那比不画更糟。
+
+### bss 上限：NuttX ELF 装载器不会报错，只会说 command not found
+
+最初实现是**两份**缓冲：`hist[2048]` 字节流 + `sb[192][22]` 滚屏环。
+bss 从 16,956 涨到 **23,244**，`/mnt/xipfs/oled_ui` 直接
+`nsh: command not found` —— 一行错误都没有，看起来像文件不存在。
+
+合并成一份滚屏环（64 行）之后 bss 是 **18,372**，能加载。所以：
+
+| bss | 结果 |
+|---|---|
+| 16,952 | 正常 |
+| 18,372 | 正常 |
+| 23,244 | command not found |
+| 29,244 | command not found |
+
+上限落在 18–23 KB 之间。**凡是给这个 app 加静态数组，先看 `arm-none-eabi-size`。**
+想加更多历史就必须把缓冲挪到堆上（`malloc`），静态数组这条路走不通。
+
+### 走查覆盖
+
+`g_walk[]` 里 Console 页现在有六步：
+
+```
+OK on Console
+WK_CHECK  console page (depth=2, title=Console)
+WK_PREV   scroll up 1 (history)
+WK_PREV   scroll up 2
+WK_DUMP   console scrolled screenshot      <- WSHOT01
+WK_NEXT   scroll down 1
+WK_NEXT   scroll down 2 (back to live)
+WK_CHECK  console back to live
+WK_DUMP   console screenshot               <- WSHOT02
+```
+
+实测证据：
+
+| 截图 | 内容 | 亮像素 |
+|---|---|---|
+| WSHOT01 | 翻上去 2 行后的历史 | 1470 |
+| WSHOT02 | 回到最新，右上角有 `-2` 指示 | 1330 |
+
+两张内容不同、`wire` 摘要不同，说明翻页真的换了行，不是画了个装饰。
+
+### 旋钮退出 Console 页
+
+Console 页的 `term_key()` **只消费 `lm_ev_step()` 为真的方向事件**
+（`LM_PRESS` / `LM_REPEAT`），`LM_LONG` 原样放行给框架。所以长按回主页的
+手势仍然生效：`dispatch()` 里 `LM_KEY_BACK + LM_LONG` 在页面 key 之前处理。
+之前"进去出不来"是因为 `term_key` 干脆没实现，方向键也被 `return false`
+放给了默认逻辑 —— 现象是旋钮和长按都像死了一样。

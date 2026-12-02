@@ -91,26 +91,30 @@ static void status_bar(lm_ui_t *ui, lm_gfx_t *g, float y)
 #define T_COLS     (LM_W / T_CELL_W)
 #define T_ROWS     ((LM_H - 10) / T_CELL_H)
 
-/* 控制台历史缓冲（2 KB 环形）。
+/* 控制台：一个 64 行的滚屏环 + 14 行的当前视口。
  *
- * 为什么必须有这一层：`/dev/conmon` 是 4096 字节的**流**，读一次就没了；
- * 而屏幕只有 T_COLS x T_ROWS 个字符。原来 Console 页只在"进入页面那一刻"
- * 打开 conmon 并把自己的积压读掉扔掉 —— 进去之后没人再往控制台打东西，
- * 于是整页永远是空的（用户看到的"只有时间 + WiFi + 电池，底下全空"）。
+ * 历史怎么存的：`/dev/conmon` 是 4096 字节的**流**，读过就没了；屏幕只有
+ * T_COLS x T_ROWS 个字符。所以主循环每轮把 conmon 抽干、字节立刻喂进终端
+ * 状态机；`t_scroll()` 把顶行挤出视口时，那一行**存进滚屏环**而不是丢掉。
+ * 于是"最近 64 行"是真的保存下来了，Console 页任何时候进去都有内容，
+ * 旋钮上下翻的就是这个环。
  *
- * 现在改成：**开机就打开 conmon，主循环一直把它抽干**，字节全部进这个 2 KB
- * 环形缓冲。Console 页进入时把环形缓冲从头重放一遍（自然滚屏，留下最近一屏），
- * 之后增量重放新字节。所以历史是真的存下来了，任何时刻进去都看得到。 */
-#define HIST_MAX   2048
+ * 为什么只有一个环、没有第二份"历史缓冲"：早先实现过 hist[2048] + sb[192行]
+ * 两份，bss 从 16.9 KB 涨到 23.2 KB，NuttX 的 ELF 装载器直接拒收
+ * （表现是 `command not found`，一点错误都不报）。合并成一份之后同样能翻
+ * 64 行，bss 只增加不到 1 KB。
+ */
+#define SB_LINES   64
 
-static uint8_t  s_hist[HIST_MAX];
-static uint32_t s_hist_total;    /* 开机以来累计追加的字节数 */
-static uint32_t s_fed;           /* 已经喂给屏幕的字节数 */
+static char s_sb[SB_LINES][T_COLS + 1];
+static int  s_sb_count;     /* 环里现有多少行，<= SB_LINES */
+static int  s_sb_head;      /* 下一个写入槽 */
 
-static char s_scr[T_ROWS][T_COLS + 1];
+static char s_scr[T_ROWS][T_COLS + 1];   /* 当前视口 */
 static int  s_cx;
 static int  s_cy;
 static int  s_monfd = -1;
+static int  s_scroll;       /* 从最新往回翻多远，0 = 跟随最新 */
 
 static int  s_esc;
 static int  s_param;
@@ -118,7 +122,8 @@ static int  s_hasparam;
 
 static void t_feed(char ch);
 
-/* 把 conmon 抽干，字节进环形缓冲。主循环每轮调用。 */
+/* 把 conmon 抽干，字节直接喂进终端。主循环每轮调用 —— 这就是"一直存着"
+ * 的实现：不需要在进页面时才去抢一次。 */
 static void hist_pump(void)
 {
   char buf[64];
@@ -134,31 +139,22 @@ static void hist_pump(void)
     {
       for (i = 0; i < n; i++)
         {
-          s_hist[s_hist_total % HIST_MAX] = (uint8_t)buf[i];
-          s_hist_total++;
+          t_feed(buf[i]);
         }
-    }
-}
-
-/* 把 s_fed..s_hist_total 的字节喂给终端状态机。 */
-static void hist_replay(void)
-{
-  uint32_t start = s_hist_total > HIST_MAX ? s_hist_total - HIST_MAX : 0;
-
-  if (s_fed < start)
-    {
-      s_fed = start;             /* 这一段已经被环形缓冲淘汰了 */
-    }
-
-  while (s_fed < s_hist_total)
-    {
-      t_feed((char)s_hist[s_fed % HIST_MAX]);
-      s_fed++;
     }
 }
 
 static void t_scroll(void)
 {
+  /* 顶行挤出去之前先存进滚屏历史，不要直接丢掉 —— 这是 Console 页
+   * 上下翻页的数据来源。 */
+  memcpy(s_sb[s_sb_head], s_scr[0], (size_t)(T_COLS + 1));
+  s_sb_head = (s_sb_head + 1) % SB_LINES;
+  if (s_sb_count < SB_LINES)
+    {
+      s_sb_count++;
+    }
+
   memmove(s_scr[0], s_scr[1], (size_t)(T_ROWS - 1) * (T_COLS + 1));
   memset(s_scr[T_ROWS - 1], ' ', T_COLS);
   s_scr[T_ROWS - 1][T_COLS] = '\0';
@@ -303,12 +299,7 @@ static void term_enter(lm_page_t *p)
 
   s_cx = s_cy = 0;
   s_esc = s_param = s_hasparam = 0;
-
-  /* 从头把 2 KB 历史重放一遍：屏幕会自动滚屏，最后留下的正好是最近一屏。
-   * 这就是"NSH 内容保存下来"的实现 —— 历史在主循环里一直往环形缓冲里攒，
-   * 不是进页面时才去 conmon 抢一次。 */
-  s_fed = s_hist_total > HIST_MAX ? s_hist_total - HIST_MAX : 0;
-  hist_replay();
+  s_scroll = 0;              /* 进来时盯最新，历史还在环里，转上去才看 */
 }
 
 static void term_leave(lm_page_t *p)
@@ -319,9 +310,6 @@ static void term_leave(lm_page_t *p)
    * 关掉，结果离开 Console 页之后主循环就再也抽不到东西了，下次进来只能看到
    * 空白 —— 这正是"控制台一直空"的另一半原因。 */
   (void)p;
-
-  /* 记下已经喂到哪，下次进来接着喂（而不是重头再来一遍）。 */
-  s_fed = s_hist_total;
 }
 
 static void term_update(lm_page_t *p, float dt)
@@ -329,14 +317,79 @@ static void term_update(lm_page_t *p, float dt)
   (void)p;
   (void)dt;
 
-  hist_replay();
+  /* 翻页越界就地夹紧：滚屏环里有 s_sb_count 行，最多只能往回翻这么多行。 */
+  if (s_scroll > s_sb_count)
+    {
+      s_scroll = s_sb_count;
+    }
+  if (s_scroll < 0)
+    {
+      s_scroll = 0;
+    }
+}
+
+/* 旋钮：上 = 往回翻（看更早的），下 = 往新翻。翻到 0 就跟着最新输出走。 */
+static bool term_key(lm_page_t *p, lm_event_t e)
+{
+  (void)p;
+
+  if (!lm_ev_step(e))
+    {
+      return false;
+    }
+
+  if (e.key == LM_KEY_PREV)          /* 上 */
+    {
+      if (s_scroll < s_sb_count)
+        {
+          s_scroll++;
+        }
+      return true;
+    }
+
+  if (e.key == LM_KEY_NEXT)          /* 下 */
+    {
+      if (s_scroll > 0)
+        {
+          s_scroll--;
+        }
+      return true;
+    }
+
+  return false;
+}
+
+/* 取"逻辑第 idx 行"（0 = 保留的最早一行，未翻页时窗口对准末尾）。
+ * 逻辑流 = 滚屏历史(s_sb_count 行) + 当前一屏(T_ROWS 行)。 */
+static const char *t_line(int idx)
+{
+  if (idx < s_sb_count)
+    {
+      int slot = (s_sb_head - s_sb_count + idx + SB_LINES) % SB_LINES;
+      return s_sb[slot];
+    }
+
+  idx -= s_sb_count;
+  if (idx < T_ROWS)
+    {
+      return s_scr[idx];
+    }
+
+  return NULL;
 }
 
 static void term_render(lm_page_t *p, lm_gfx_t *g)
 {
+  int total = s_sb_count + T_ROWS;
+  int first = total - T_ROWS - s_scroll;
   int r;
   int c;
   char one[2] = { 0, 0 };
+
+  if (first < 0)
+    {
+      first = 0;
+    }
 
   status_bar(p->ui, g, 0);
   lm_dotted_hline(g, 0, 8, LM_W, 2);
@@ -345,10 +398,17 @@ static void term_render(lm_page_t *p, lm_gfx_t *g)
 
   for (r = 0; r < T_ROWS; r++)
     {
+      const char *line = t_line(first + r);
+
+      if (line == NULL)
+        {
+          continue;
+        }
+
       for (c = 0; c < T_COLS; c++)
         {
-          if (s_scr[r][c] == ' ' || s_scr[r][c] == '\0') continue;
-          one[0] = s_scr[r][c];
+          if (line[c] == ' ' || line[c] == '\0') continue;
+          one[0] = line[c];
           lm_text(g, (float)(c * T_CELL_W), (float)(10 + r * T_CELL_H), one);
         }
     }
@@ -358,13 +418,25 @@ static void term_render(lm_page_t *p, lm_gfx_t *g)
       lm_text_center(g, LM_W / 2.f, LM_H / 2.f, "no /dev/conmon");
     }
 
-  lm_hline(g, (float)(s_cx * T_CELL_W),
-           (float)(10 + s_cy * T_CELL_H + T_CELL_H - 1), (float)T_CELL_W);
+  /* 光标只在跟随最新时画；翻页看历史时不画，否则会指到错的行上。 */
+  if (s_scroll == 0)
+    {
+      lm_hline(g, (float)(s_cx * T_CELL_W),
+               (float)(10 + s_cy * T_CELL_H + T_CELL_H - 1), (float)T_CELL_W);
+    }
+  else
+    {
+      /* 翻页指示：右上角画个小三角 + 回退行数，免得用户以为卡住了 */
+      char ind[8];
+
+      snprintf(ind, sizeof(ind), "-%d", s_scroll);
+      lm_text(g, LM_W - 4 - lm_text_w(g, ind), 9, ind);
+    }
 }
 
 static const lm_page_ops_t term_ops =
 {
-  term_enter, NULL, term_leave, NULL, term_update, term_render, NULL, NULL
+  term_enter, NULL, term_leave, term_key, term_update, term_render, NULL, NULL
 };
 
 static lm_page_t term_page = { &term_ops, "Console", NULL, 0 };
@@ -1070,6 +1142,12 @@ static const wstep_t g_walk[] =
   /* sel 0 = Console */
   {  300, WK_OK,    "OK on Console" },
   { 1400, WK_CHECK, "console page",               2, "Console", 0 },
+  {  400, WK_PREV,  "scroll up 1 (history)" },
+  {  400, WK_PREV,  "scroll up 2" },
+  {  600, WK_DUMP,  "console scrolled screenshot" },
+  {  400, WK_NEXT,  "scroll down 1" },
+  {  400, WK_NEXT,  "scroll down 2 (back to live)" },
+  {  600, WK_CHECK, "console back to live",       2, "Console", 0 },
   {  600, WK_DUMP,  "console screenshot" },
   {  300, WK_BACK,  "BACK -> home" },
   {  900, WK_CHECK, "home, sel=0",                1, "SPFM", 0 },
