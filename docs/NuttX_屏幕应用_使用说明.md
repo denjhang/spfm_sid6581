@@ -298,3 +298,66 @@ lm_roll_draw(&s->roll, g, LM_W - 3 - pw - 2 - rw, 62);  /* 数字在它左边 2p
 同一个走查里还顺手把 `status page` 那一步的等待从 900 ms 提到 1400 ms ——
 Status 页有跑马灯 + 滚动数字 + 弹簧进度条三组动画，900 ms 时 spring 还没
 落到 rest 条件，`ASSERT settled` 会偶发失败。
+
+---
+
+## 附二：`--demo` 自走模式（模拟旋钮）
+
+```
+nsh> /mnt/xipfs/oled_ui --demo &
+oled_ui: DEMO mode (no encoder, self-driving)
+```
+
+不碰 GPIO，由软件往事件队列里投方向键/OK/BACK，把所有页面无限轮一遍。
+
+### 为什么不是固定步表
+
+第一版是一串 `{NEXT} {OK} {BACK}` 的硬编码步表，隐含"每轮都从 sel=0 开始"。
+但轮播的 sel 是**有状态**的：走完 About 之后 sel 停在 4，下一轮再 NEXT 就越界，
+`home_key()` 进入橡皮筋分支、sel 永远不会变——现象就是**停在最后一个条目上
+一直往右弹，怎么看都进不去**。
+
+现在的写法是**读状态、算差值**：
+
+1. 不在页面里却留在子页 → 发 BACK 收回
+2. 在主页但 `s_home.sel != target` → 按 `sign(target - sel)` 转一格
+3. `sel == target` → OK 进页面，跑该条目的内部脚本
+4. 内部脚本跑完 → `target = (target + 1) % N_ITEMS`
+
+任何一步跑偏，下一拍都会把状态拉回目标，不会一路错到底。
+
+另一个必须注意的分支：`if (!s_demo_inside && depth > 1)`。
+漏了 `!s_demo_inside`，内部脚本第一步还没发出去就被一条 BACK 收回去，
+页面永远进不去。
+
+### 条目账目（改菜单必须同步改这里）
+
+| 层 | 条目数 | 内容 |
+|---|---|---|
+| 轮播 `N_ITEMS` | 5 | Console / Status / Settings / Display / About |
+| Settings | 3 | Display(子菜单) / Toast / Reset defaults |
+| Display | 4 | Invert / Auto sleep / Motion / Brightness(叠层) |
+
+**故意不碰 Reset defaults**：它会写 flash，demo 跑几小时等于反复磨损同一个
+扇区。要覆盖对话框请用 `--walk`（只跑一遍）。
+
+### 每轮进出账
+
+| 轮播条目 | 怎么进 | 里面做什么 | 怎么出 |
+|---|---|---|---|
+| Console | OK | 上翻 2 行 → 下翻 2 行 | BACK |
+| Status | OK | 无按键，看一眼 | BACK |
+| Settings | OK | OK 进 Display 子菜单 → NEXT×2 → PREV×2 → BACK → NEXT 到 Toast → OK 弹 toast(等 2.6 s) → PREV → BACK | BACK |
+| Display | OK | NEXT×3 到 Brightness → OK 开叠层 → PREV×3 → NEXT×3 → OK 关 | BACK |
+| About | OK | OK（空操作，验证不炸） | BACK |
+
+### 验收
+
+```
+nsh> /mnt/xipfs/oled_ui --demo &
+t= 18s console=OK   ...   t=324s console=OK     （18/18）
+```
+
+5 分 24 秒、约 10 轮循环，控制台每 18 秒敲一次回车全部立即响应。
+另外用 `--demo --dump` 每 2.5 秒取一次帧缓冲，像素数在 351..1411 之间变化、
+标题行数在 4..8 之间变化 —— 页面确实在换，不是停在一页空转。

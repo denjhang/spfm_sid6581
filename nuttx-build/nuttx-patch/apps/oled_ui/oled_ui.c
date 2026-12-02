@@ -1634,6 +1634,230 @@ static uint8_t port_keys(void *ctx)
   return 0;
 }
 
+/****************************************************************************
+ * demo 模式：自己模拟旋钮
+ *
+ * `--demo` 之后完全不碰 GPIO，由软件按一个"脚本"往事件队列里投方向键，
+ * 把所有页面走一遍再退回来，无限循环。用途有两个：
+ *
+ *   1. 长时间稳定性——真旋钮只能在人工在场时转，demo 可以跑几小时；
+ *   2. 判断"冻结"到底来自编码器路径还是 UI/总线路径——demo 里没有
+ *      GPIO 读、没有 enc_burst_us 忙等，如果 demo 也冻，那就与编码器无关。
+ *
+ * 写法是**读状态、算差值**，不是硬编码步表。
+ *
+ * 上一版就是一串 `{NEXT,1} {OK} {BACK}` 的固定步表，隐含假设"每轮都从
+ * sel=0 开始"。可轮播的 sel 是**有状态**的：走完 About 之后 sel 停在 4，
+ * 下一轮再 NEXT 就越界，`home_key()` 走进橡皮筋分支、sel 永远不变 ——
+ * 表现就是"停在最后一个条目上一直往右弹，怎么看都进不去"。
+ *
+ * 现在的循环：
+ *
+ *   1. depth > 1 → 发 BACK，直到回主页（不管之前跑到哪一层，都能收回来）
+ *   2. depth == 1 且 sel != target → 按 sign(target-sel) 转一格
+ *      （轮播不循环，所以从 4 回 0 是 4 次 PREV，靠 sign 自然算出来）
+ *   3. sel == target → 发 OK 进页面，然后跑该目标的"内部脚本"
+ *   4. 内部脚本跑完 → target = (target+1) % N_ITEMS，回到 1
+ *
+ * 这样任何一步出了偏差，下一拍都会把状态拉回目标，不会像固定步表那样
+ * 一路错到底。
+ *
+ * 条目账目（必须和源码一致，改了菜单就得改这里）：
+ *   轮播  N_ITEMS = 5   Console / Status / Settings / Display / About
+ *   Settings        3   Display(子菜单) / Toast / Reset defaults
+ *   Display         4   Invert / Auto sleep / Motion / Brightness(叠层)
+ *
+ * **故意不碰 Reset defaults**：它会写 flash，demo 跑几小时等于反复磨损
+ * 同一个扇区。要覆盖对话框请用 --walk（它只跑一遍）。
+ */
+#define DEMO_STEP_MS  420      /* 相邻两个动作之间 */
+#define DEMO_INSIDE_MS 900     /* 页面内部动作之间（要等动画落定） */
+
+typedef enum
+{
+  DM_NEXT = 0,
+  DM_PREV,
+  DM_OK,
+  DM_BACK
+} demo_act_t;
+
+typedef struct
+{
+  uint8_t act;
+  uint8_t n;                   /* 连续发几次 */
+  uint16_t wait_ms;            /* 这一步之后额外等多久 */
+} demo_step_t;
+
+#define DEMO_END { 0xFF, 0, 0 }
+
+/* 每个轮播条目进去之后做什么。都得以 BACK 收尾（把这一层退掉）。 */
+static const demo_step_t g_in_console[] =
+{
+  { DM_PREV, 2, DEMO_INSIDE_MS },   /* 上翻两行历史 */
+  { DM_NEXT, 2, DEMO_INSIDE_MS },   /* 翻回最新 */
+  { DM_BACK, 1, 0 },
+  DEMO_END
+};
+
+static const demo_step_t g_in_status[] =
+{
+  /* Status 页没有按键处理，进去看一眼就退 */
+  { DM_BACK, 1, 0 },
+  DEMO_END
+};
+
+static const demo_step_t g_in_settings[] =
+{
+  { DM_OK,   1, DEMO_INSIDE_MS },   /* 进 Display 子菜单（sel=0） */
+  { DM_NEXT, 2, DEMO_INSIDE_MS },   /* Auto sleep / Motion */
+  { DM_PREV, 2, DEMO_INSIDE_MS },   /* 退回 Display 子菜单首项 */
+  { DM_BACK, 1, DEMO_INSIDE_MS },   /* 回 Settings */
+  { DM_NEXT, 1, DEMO_INSIDE_MS },   /* Toast */
+  { DM_OK,   1, 2600 },             /* 弹 toast，等它 1.8 s 自行消失 */
+  { DM_PREV, 1, DEMO_INSIDE_MS },   /* 回 Display 项 */
+  { DM_BACK, 1, 0 },                /* 回轮播 */
+  DEMO_END
+};
+
+static const demo_step_t g_in_display[] =
+{
+  { DM_NEXT, 3, DEMO_INSIDE_MS },   /* 走到 Brightness */
+  { DM_OK,   1, DEMO_INSIDE_MS },   /* 打开滑条叠层 */
+  { DM_PREV, 3, DEMO_INSIDE_MS },   /* 拉低 */
+  { DM_NEXT, 3, DEMO_INSIDE_MS },   /* 拉回 */
+  { DM_OK,   1, DEMO_INSIDE_MS },   /* 关叠层 */
+  { DM_BACK, 1, 0 },                /* 回轮播 */
+  DEMO_END
+};
+
+static const demo_step_t g_in_about[] =
+{
+  { DM_OK,   1, DEMO_INSIDE_MS },   /* About 上的 OK 是空的，验证不炸 */
+  { DM_BACK, 1, 0 },
+  DEMO_END
+};
+
+static const demo_step_t *const g_inside[N_ITEMS] =
+{
+  g_in_console, g_in_status, g_in_settings, g_in_display, g_in_about
+};
+
+static int      s_demo;
+static int      s_demo_target;   /* 这一轮要进的轮播条目 */
+static int      s_demo_step;     /* 内部脚本走到第几条 */
+static int      s_demo_sub;      /* 当前这一步还剩几次 */
+static int      s_demo_inside;   /* 1 = 已经在页面里，跑内部脚本 */
+static uint32_t s_demo_t;        /* 下次允许动作的时刻 */
+
+static void demo_post(uint8_t act)
+{
+  switch (act)
+    {
+      case DM_NEXT: lm_ui_post(&s_ui, LM_KEY_NEXT, LM_PRESS); break;
+      case DM_PREV: lm_ui_post(&s_ui, LM_KEY_PREV, LM_PRESS); break;
+      case DM_OK:   lm_ui_post(&s_ui, LM_KEY_OK,   LM_PRESS); break;
+      case DM_BACK: lm_ui_post(&s_ui, LM_KEY_BACK, LM_PRESS); break;
+      default: break;
+    }
+}
+
+static void demo_tick(uint32_t now)
+{
+  const demo_step_t *ins;
+
+  if (!s_demo)
+    {
+      return;
+    }
+
+  /* 转场在飞就等 —— 飞行中投的键会进 deferred 队列，节奏会乱。 */
+  if (s_ui.tr.active)
+    {
+      s_demo_t = now + DEMO_STEP_MS;
+      return;
+    }
+
+  if ((int32_t)(now - s_demo_t) < 0)
+    {
+      return;
+    }
+
+  /* ---- 1. 不在页面里、却还留在子页：退回去 ----
+   *
+   * 这个分支必须带 `!s_demo_inside`。漏了它就会把"正在页面里跑内部脚本"
+   * 当成"跑偏了"：内部脚本第一步还没发出去就被一条 BACK 收回去，
+   * 页面永远进不去——上一版就是这么把自己卡在轮播最右端的。 */
+  if (!s_demo_inside && s_ui.depth > 1)
+    {
+      demo_post(DM_BACK);
+      s_demo_t = now + DEMO_STEP_MS;
+      return;
+    }
+
+  /* ---- 2. 在主页、但还没走到目标条目 ---- */
+  if (!s_demo_inside)
+    {
+      if (s_home.sel != s_demo_target)
+        {
+          demo_post(s_demo_target > s_home.sel ? DM_NEXT : DM_PREV);
+          s_demo_t = now + DEMO_STEP_MS;
+          return;
+        }
+
+      /* 到位了，进去 */
+      demo_post(DM_OK);
+      s_demo_inside = 1;
+      s_demo_step = 0;
+      s_demo_sub = 0;
+      s_demo_t = now + DEMO_INSIDE_MS;
+      return;
+    }
+
+  /* ---- 3. 在页面里：跑内部脚本 ---- */
+
+  /* 本该在页面里，但栈已经回到主页了（脚本里的 BACK 生效、或者页面自己
+   * 弹掉）。这时不能继续发脚本动作，否则 BACK 会在主页上空转。 */
+  if (s_ui.depth <= 1)
+    {
+      s_demo_inside = 0;
+      s_demo_step = 0;
+      s_demo_sub = 0;
+      s_demo_target = (s_demo_target + 1) % N_ITEMS;
+      s_demo_t = now + DEMO_STEP_MS;
+      return;
+    }
+
+  ins = g_inside[s_demo_target];
+  if (ins == NULL || ins[s_demo_step].act == 0xFF)
+    {
+      /* 脚本跑完，切下一个目标 */
+      s_demo_inside = 0;
+      s_demo_step = 0;
+      s_demo_sub = 0;
+      s_demo_target = (s_demo_target + 1) % N_ITEMS;
+      s_demo_t = now + DEMO_STEP_MS;
+      return;
+    }
+
+  if (s_demo_sub == 0)
+    {
+      s_demo_sub = ins[s_demo_step].n > 0 ? ins[s_demo_step].n : 1;
+    }
+
+  demo_post(ins[s_demo_step].act);
+  s_demo_sub--;
+
+  if (s_demo_sub > 0)
+    {
+      s_demo_t = now + DEMO_STEP_MS;      /* 连发之间快一点 */
+    }
+  else
+    {
+      s_demo_t = now + DEMO_STEP_MS + ins[s_demo_step].wait_ms;
+      s_demo_step++;
+    }
+}
+
 static void port_flush(void *ctx, const uint8_t *fb, uint16_t pages)
 {
   (void)ctx;
@@ -1741,6 +1965,10 @@ int main(int argc, char **argv)
         {
           s_walk = 1;
         }
+      else if (strcmp(argv[i], "--demo") == 0)
+        {
+          s_demo = 1;
+        }
     }
 
   signal(SIGINT, on_signal);
@@ -1759,7 +1987,13 @@ int main(int argc, char **argv)
 
   sh1107_clear();
 
-  if (enc_open() < 0)
+  if (s_demo)
+    {
+      /* demo 模式完全不碰 GPIO：这样"冻不冻"只和 UI/总线有关，
+       * 一键排除编码器路径。 */
+      printf("oled_ui: DEMO mode (no encoder, self-driving)\n");
+    }
+  else if (enc_open() < 0)
     {
       printf("oled_ui: encoder unavailable (CLK=18 DT=19 SW=22)\n");
     }
@@ -1799,9 +2033,20 @@ int main(int argc, char **argv)
         /* 编码器采样点有两处：刷屏时挂在 I2C 段之间（sh1107_page 里），
          * 画面静止时靠下面这段忙采样。系统 tick 是 10 ms，usleep 拿不到
          * 亚毫秒粒度，只能这么干；长度压在 500 µs，既能采到慢转的每个
-         * 中间态，又不至于把 CPU 全吃掉（那会饿死 USB 那几个工作线程）。 */
-        enc_burst_us(500);
-        pump_encoder();
+         * 中间态，又不至于把 CPU 全吃掉（那会饿死 USB 那几个工作线程）。
+         *
+         * demo 模式下编码器根本没打开，这一段纯属浪费时间，跳过 ——
+         * 顺便让"demo 也冻"这件事可以直接归因到 UI/总线而不是这里。 */
+        if (!s_demo)
+          {
+            enc_burst_us(500);
+            pump_encoder();
+          }
+
+        if (s_demo)
+          {
+            demo_tick(port_millis(NULL));
+          }
 
         /* 抽干 conmon（非阻塞）。Console 页的历史就靠这一行一直积累。 */
         hist_pump();
@@ -1821,7 +2066,11 @@ int main(int argc, char **argv)
       }
   }
 
-  enc_close();
+  if (!s_demo)
+    {
+      enc_close();
+    }
+
   sh1107_close();
   printf("oled_ui: exit\n");
   return 0;
