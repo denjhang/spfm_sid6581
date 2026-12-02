@@ -340,14 +340,29 @@ static void st_enter(lm_page_t *p)
 
   lm_marquee_init(&s->marquee, LM_FONT_UI,
                   "SPFM SID 6581 - RP2350A - NuttX - LUMEN UI - ", LM_W - 2);
-  lm_roll_init(&s->roll, LM_FONT_MID, "0", 0.4f, 0.05f);
+
+  /* 滚动数字的时长必须长于"打字间距"，否则个位数永远滚不完。
+   *
+   * odometer 的每个字符是"从上一个字形滚到下一个字形"，行程一个字符高。
+   * 原来数值按 17/s 递增，个位数每 59 ms 就要换一次，而滚动时长是 400 ms
+   * —— 每次只滚到 15% 就被下一次 roll_set 覆盖，屏幕上那半个旧字形和半个
+   * 新字形一直冻在中间，看起来就是"个位数被卡成两半"。十位数 4 秒才换一次，
+   * 400 ms 能完整跑完，所以它看着正常。
+   *
+   * 现在：数值 2.5/s（每 400 ms 一格），动画 0.32 s —— 每次留 80 ms 静止，
+   * 个位数字形的移动速度（1 格 / 0.32 s）比十位数（1 格 / 0.32 s）相同、
+   * 而相对它的切换频率更高，视觉上是"稍快一点"。 */
+  lm_roll_init(&s->roll, LM_FONT_MID, "0", 0.32f, 0.05f);
   lm_spring_init(&s->bar, LM_MOTION_SMOOTH, 0, 1);
 }
 
 static void st_update(lm_page_t *p, float dt)
 {
   status_t *s = (status_t *)p;
-  int v = (int)(s->t * 17.f) % 101;
+
+  /* 2.5/s：每 400 ms 换一格，配合 0.32 s 的滚动时长，每格留 80 ms 静止。
+   * 原来 17/s（59 ms 一格）远快于滚动时长，个位数永远只滚到一小截。 */
+  int v = (int)(s->t * 2.5f) % 101;
 
   s->t += dt;
   s->phase += dt;
