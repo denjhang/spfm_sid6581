@@ -36,20 +36,38 @@
 //   .bin  = 板上录的 WTRACE 原始事务流 → 交给面板模型回放（和 h5 一样）
 //   其它   = 只记日志
 // 这个函数就是「h5 里那条载入路径」在 ImGui 这边的入口。
-static void OnFileSelected(const char *path)
+static bool EndsWithNoCase(const char *path, const char *ext)
 {
     size_t n = strlen(path);
-    bool isBin = (n > 4) && (path[n-4] == '.') &&
-                 (path[n-3] == 'b' || path[n-3] == 'B') &&
-                 (path[n-2] == 'i' || path[n-2] == 'I') &&
-                 (path[n-1] == 'n' || path[n-1] == 'N');
+    size_t m = strlen(ext);
+    if (n <= m) return false;
+    if (path[n - m - 1] != '.') return false;
+    for (size_t i = 0; i < m; i++) {
+        char a = path[n - m + i];
+        char b = ext[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
 
-    if (isBin) {
-        std::string err;
+static void OnFileSelected(const char *path)
+{
+    std::string err;
+
+    if (EndsWithNoCase(path, "bin")) {
         if (PanelReplay::Load(path, &err)) {
             LogPanel::Add("replay: %s", path);
         } else {
             LogPanel::Add("replay failed: %s (%s)", path, err.c_str());
+        }
+    } else if (EndsWithNoCase(path, "txt")) {
+        // WSHOTnn.txt —— 当对拍参考帧（对应 h5 里 txt 进 refs 列表）
+        if (PanelReplay::LoadReference(path, &err)) {
+            LogPanel::Add("reference: %s", path);
+        } else {
+            LogPanel::Add("reference rejected: %s (%s)", path, err.c_str());
         }
     } else {
         LogPanel::Add("selected: %s", path);

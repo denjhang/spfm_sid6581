@@ -38,6 +38,50 @@ const char *StatusLine();
 // 文件名
 const char *FileName();
 
+// ===== 面板寄存器状态（对应 h5 的 renderStat）=====
+
+struct PanelStat {
+    int on;
+    int contrast;
+    int addrMode;
+    int page;
+    int col;
+    int startLine;
+    int segRemap;
+    int comRemap;
+    int inverse;
+    int entireOn;
+    int mux;
+    int offset;
+    int chargePump;
+    unsigned segs;
+    unsigned dataBytes;
+    unsigned cmdBytes;
+    int litPixels;
+};
+
+void GetStat(PanelStat *out);
+
+// ===== 命令流（对应 h5 的 renderCmds）=====
+//
+// 返回条目数；第 i 条通过 out 填：
+//   isCmd=1 → bytes 里是 n 个命令字节
+//   isCmd=0 → page/col/n 是那一段 GRAM 数据
+int TraceCount();
+void TraceAt(int i, int *isCmd, int *page, int *col, int *n,
+             const unsigned char **bytes);
+
+// ===== 对拍（对应 h5 的 diffCurrent）=====
+//
+// 载入一份 WSHOTnn.txt 作为参考帧。成功返回 1。
+int LoadReference(const char *path, std::string *err);
+void ClearReference();
+bool HasReference();
+const char *ReferenceName();
+
+// 执行对拍，把结果写进 out 并返回 1（无参考帧时返回 0）。
+int Diff(int *total, int *outside, int marks[][2], int cap);
+
 } // namespace PanelReplay
 
 #endif

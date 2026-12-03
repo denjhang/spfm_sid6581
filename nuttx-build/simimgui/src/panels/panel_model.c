@@ -36,6 +36,17 @@ static void pm_commands(pm_t *pm, const uint8_t *bytes, int n)
     int i = 0;
     pm->cmdBytes += (uint32_t)n;
 
+    /* 记一条 cmd 摘要（给命令流面板） */
+    if (pm->traceLen < PM_TRACE_MAX) {
+        int k = pm->traceLen++;
+        pm->trace[k].t = 'c';
+        pm->trace[k].n = n;
+        pm->trace[k].page = pm->page;
+        pm->trace[k].col  = pm->col;
+        int m = n < PM_TRACE_CMDBYTES ? n : PM_TRACE_CMDBYTES;
+        for (int j = 0; j < m; j++) pm->trace[k].bytes[j] = bytes[j];
+    }
+
     while (i < n) {
         int c = bytes[i++];
 
@@ -82,6 +93,9 @@ static void pm_data(pm_t *pm, const uint8_t *bytes, int n)
 {
     pm->dataBytes += (uint32_t)n;
 
+    int col0 = pm->col;
+    int page0 = pm->page;
+
     for (int i = 0; i < n; i++) {
         if (pm->page < PM_PAGES && pm->col < PM_W) {
             pm->gram[pm->page * PM_W + pm->col] = bytes[i];
@@ -92,6 +106,15 @@ static void pm_data(pm_t *pm, const uint8_t *bytes, int n)
                 pm->page = (pm->page + 1) % PM_PAGES;
             }
         }
+    }
+
+    /* 记一条 data 摘要 */
+    if (pm->traceLen < PM_TRACE_MAX) {
+        int k = pm->traceLen++;
+        pm->trace[k].t    = 'd';
+        pm->trace[k].page = page0;
+        pm->trace[k].col  = col0;
+        pm->trace[k].n    = n;
     }
 }
 
@@ -167,4 +190,65 @@ void pm_to_logical_frame(const pm_t *pm, int rot, uint8_t *out_fb)
             out_fb[(ly >> 3) * PM_W + lx] |= (uint8_t)(1u << (ly & 7));
         }
     }
+}
+
+/* ===== 对拍（对应 JS parseAscii + diffCurrent）===== */
+
+int pm_parse_ascii(const char *text, int len, uint8_t *bm)
+{
+    int idx = 0;
+    int row = 0;
+    int col = 0;
+
+    memset(bm, 0, PM_W * PM_H);
+
+    while (idx < len && row < PM_H) {
+        char c = text[idx++];
+
+        if (c == '\n') {
+            if (col != PM_W) return 0;   /* 行长不是 128 —— 不是我们要的格式 */
+            row++;
+            col = 0;
+        } else if (c == '\r') {
+            /* 跳过 */
+        } else {
+            if (col >= PM_W) return 0;   /* 行太长 */
+            bm[row * PM_W + col] = (c == '#') ? 1 : 0;
+            col++;
+        }
+    }
+
+    return (row == PM_H) ? 1 : 0;
+}
+
+int pm_diff_against(const pm_t *pm, int rot, const uint8_t *ref_bm,
+                    int *outside, int marks[][2], int cap)
+{
+    int diff = 0;
+    int out = 0;
+
+    for (int row = 0; row < PM_H; row++) {
+        for (int col = 0; col < PM_W; col++) {
+            int lx, ly;
+            pm_to_logical(col, row, rot, &lx, &ly);
+
+            int a = pm_gram_bit(pm, col, row);
+            int b = ref_bm[ly * PM_W + lx];
+
+            if (a != b) {
+                diff++;
+                /* 右侧选项数值那一格随时间变化，截图时刻不同，不算转置错误 */
+                if (!(ly >= 78 && lx >= 92)) {
+                    if (marks && out < cap) {
+                        marks[out][0] = col;
+                        marks[out][1] = row;
+                    }
+                    out++;
+                }
+            }
+        }
+    }
+
+    if (outside) *outside = out;
+    return diff;
 }

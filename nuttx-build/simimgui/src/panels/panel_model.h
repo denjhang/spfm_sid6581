@@ -55,6 +55,19 @@ typedef struct {
     uint32_t segs;
     uint32_t dataBytes;
     uint32_t cmdBytes;
+
+    /* 事务摘要（给命令流面板用）—— 对应 JS 的 this.trace。
+     * 记的是解析过程中真正发生的事（含参数跨事务），不是再扫一遍原始字节。 */
+    #define PM_TRACE_MAX 400
+    #define PM_TRACE_CMDBYTES 32
+    struct {
+        int t;                    /* 'c' = cmd, 'd' = data */
+        int page;                 /* data: 起始页 */
+        int col;                  /* data: 起始列 */
+        int n;                    /* data: 字节数 / cmd: 命令字节数 */
+        uint8_t bytes[PM_TRACE_CMDBYTES];
+    } trace[PM_TRACE_MAX];
+    int traceLen;
 } pm_t;
 
 /* 复位成上电状态（GRAM 清空、页 0 列 0、开显示） */
@@ -76,6 +89,22 @@ void pm_to_logical(int col, int row, int rot, int *lx, int *ly);
 
 /* 把当前 GRAM 按 rot 转成逻辑帧（128x16 页格式），供与板上帧缓冲逐字节比 */
 void pm_to_logical_frame(const pm_t *pm, int rot, uint8_t *out_fb);
+
+/* ASCII 帧缓冲解析（对拍用）—— 对应 JS parseAscii()。
+ * 输入是 WSHOTnn.txt 的字节，输出 128x128 的 0/1 位图（调用方给 bm[16384]）。
+ * 返回 0 = 尺寸不对（不是 128x128）。 */
+int pm_parse_ascii(const char *text, int len, uint8_t *bm);
+
+/* 对拍：当前 GRAM 与参考帧逐像素比，返回差异数与格位外差异数。
+ * 和 JS diffCurrent() 的语义一致：
+ *   - 读**原始 GRAM**（不是 pm_pixel），因为要问的是"固件把逻辑像素搬到了
+ *     面板哪个地址"，而不是"面板怎么显示"；
+ *   - 右侧选项数值那一格（lx>=92 && ly>=78）随时间变化，不算转置错误，
+ *     计入 diff 但不计入 outside。
+ *
+ * out_marks 可为 NULL；否则填入格位外差异的 (x,y) 对，最多 cap 个。 */
+int pm_diff_against(const pm_t *pm, int rot, const uint8_t *ref_bm,
+                    int *outside, int marks[][2], int cap);
 
 #ifdef __cplusplus
 }

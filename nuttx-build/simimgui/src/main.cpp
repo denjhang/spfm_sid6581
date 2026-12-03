@@ -22,6 +22,7 @@
 #include "panels/browser_panels.h"
 #include "panels/oled_panel.h"
 #include "panels/panel_replay.h"
+#include "panels/debug_panels.h"
 #include "oled/host_enc.h"
 #include "oled/host_oled_ui.h"
 
@@ -95,7 +96,7 @@ static void RenderOledWindow() {
     ImGui::SameLine();
 
     ImGui::BeginChild("StatusArea", ImVec2(statusAreaWidth - 10, topSectionHeight), true);
-    ImGui::TextDisabled("panel status goes here (stage 2)");
+    DebugPanels::Render();
     ImGui::EndChild();
     // 下半：文件浏览器 | 日志 + 历史文件夹
     ImGui::BeginChild("BottomLeft", ImVec2(ImGui::GetContentRegionAvail().x * 0.5f, 0), true);

@@ -78,7 +78,36 @@ WTRACE20…27  → rot 0    diff 0
 1. `panel_model.c` 的事务解析（含命令参数跨事务、0x40 起始行、段重映射）是对的；
 2. 四个旋转角的映射和板上 `sh1107_page_bytes` 完全一致。
 
-## 4. 现在还没做的
+## 4. h5 的功能对照表
+
+h5 版（`nuttx-build/simh5/index.html`）右栏那三块，现在都在 StatusArea
+的 tab 里：
+
+| h5 | ImGui 版 | 状态 |
+|---|---|---|
+| 载入 `WTRACE*.BIN` | 点文件浏览器里的 `.bin` | ✅ |
+| 面板状态表 `renderStat` | tab「面板」 | ✅ 16 行全有 |
+| 命令流 `renderCmds` | tab「命令流」 | ✅ cmd/data 两类 + 「只看命令」 |
+| 载入 `WSHOT*.txt` 参考帧 | 点文件浏览器里的 `.txt` | ✅ |
+| 对拍 `diffCurrent` | tab「对拍」 | ✅ 总差异 / 格位外 / 一致-不一致 |
+| 差异红点 `renderDiffMarks` | 叠在屏幕格子上 | ✅ |
+| 反旋转 0/90/180/270 | LeftPane 里的单选 | ✅ |
+| 点对点整数倍放大 | `fitScale()` + 铺矩形 | ✅ |
+| 拖目录进来 | — | ❌ 未做（要 `WM_DROPFILES`） |
+| 导出 PNG | — | ❌ 未做 |
+
+对拍语义和 h5 完全一致：
+- 读**原始 GRAM**，不是 `pm_pixel`（前者回答"固件把逻辑像素放到哪个地址"，
+  后者回答"面板怎么显示"）
+- 右侧选项数值那一格（`lx>=92 && ly>=78`）随时间变，计入总差异但**不算**
+  格位外差异
+
+实测 5 组：WTRACE00/0°、14/90°、16/180°、18/270°、20/0°，全部
+`total=0 outside=0`。反例（故意配错）也验过：WTRACE00 vs WSHOT14 报
+`total=1847 outside=1790`，WSHOT00 + 90° 报 `total=1204 outside=1117`，
+说明对拍真的在比，不是恒返回 0。
+
+## 5. 现在还没做的
 
 - **按键**：`host_enc.c` 的接口齐全（`host_enc_post_steps` / `host_enc_set_sw`），
   ImGui 侧还没接按钮/键盘。要接时在 LeftPane 加「上一项 / OK / 下一项」三个按钮
@@ -91,7 +120,7 @@ WTRACE20…27  → rot 0    diff 0
 - **路径拖拽**：h5 支持把整个目录拖进窗口，ImGui 这边的文件浏览器只从 exe 所在
   目录起步，还没做拖拽（Win32 的 `WM_DROPFILES`）。
 
-## 5. 怎么用
+## 6. 怎么用
 
 ```powershell
 # 构建
@@ -109,7 +138,7 @@ cmake --build build -j8
 - 左下文件浏览器：进 `nuttx-build\walkout\trace`，点一个 `.bin` 就回放
 - 右下日志 + 历史文件夹
 
-## 6. 对拍脚本（不进 exe）
+## 7. 对拍脚本（不进 exe）
 
 `/tmp/pmtest.c` 和 `/tmp/rottest.c` 是一次性验证工具，做法是：
 `gcc -Isrc/panels /tmp/pmtest.c src/panels/panel_model.c` 编成小 exe，

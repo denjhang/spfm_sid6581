@@ -114,6 +114,7 @@ set(APP_SOURCES
     src/panels/oled_panel.cpp
     src/panels/panel_replay.cpp
     src/panels/panel_model.c
+    src/panels/debug_panels.cpp
 )
 
 add_executable(OledSimulator WIN32 ${APP_SOURCES})

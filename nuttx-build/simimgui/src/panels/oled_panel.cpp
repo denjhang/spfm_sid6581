@@ -13,6 +13,7 @@
 #include "oled/host_panel.h"
 #include "panel_model.h"
 #include "panel_replay.h"
+#include "debug_panels.h"
 
 #include "imgui/imgui.h"
 
@@ -37,8 +38,10 @@ int fitScale(float availW, float availH)
 }
 
 // 画一块 128x128 点阵。get_pixel(x,y) 返回 0/1。
+// 如果传了 marks，就在对应格子上叠红点（h5 的 renderDiffMarks）。
 template <typename Fn>
-void DrawPanel(int scale, Fn get_pixel)
+void DrawPanel(int scale, Fn get_pixel,
+               const int marks[][2] = nullptr, int markCount = 0)
 {
     const int px = 128 * scale;
 
@@ -79,6 +82,20 @@ void DrawPanel(int scale, Fn get_pixel)
     }
 
     dl->AddRect(origin, ImVec2(origin.x + px, origin.y + px), IM_COL32(0x3A, 0x4A, 0x5A, 0xFF));
+
+    // 差异点（h5 renderDiffMarks：红点，叠在格子上）
+    if (marks && markCount > 0) {
+        for (int i = 0; i < markCount; i++) {
+            int mx = marks[i][0];
+            int my = marks[i][1];
+            if (mx < 0 || mx >= 128 || my < 0 || my >= 128) continue;
+            dl->AddRectFilled(
+                ImVec2(origin.x + mx * scale, origin.y + my * scale),
+                ImVec2(origin.x + (mx + 1) * scale, origin.y + (my + 1) * scale),
+                IM_COL32(0xFF, 0x3C, 0x3C, 0xD9));
+        }
+    }
+
     ImGui::Dummy(ImVec2((float)px, (float)px));
 }
 
@@ -90,7 +107,16 @@ void OledPanel::Render()
     if (PanelReplay::IsLoaded()) {
         const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                    ImGui::GetContentRegionAvail().y);
-        DrawPanel(scale, [](int x, int y) { return PanelReplay::Pixel(x, y); });
+
+        // 有对拍结果就把差异点叠上去（h5 的 DIFF ✗ 红点）
+        static int marks[256][2];
+        int markCount = 0;
+        if (DebugPanels::HasDiff()) {
+            markCount = DebugPanels::DiffMarks(marks, 256);
+        }
+
+        DrawPanel(scale, [](int x, int y) { return PanelReplay::Pixel(x, y); },
+                  marks, markCount);
         ImGui::Spacing();
         ImGui::TextDisabled("REPLAY  %s", PanelReplay::StatusLine());
         return;
