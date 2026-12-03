@@ -1,0 +1,865 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SH1107 I2C 屏幕模拟器</title>
+<style>
+  :root{
+    --bg:#0e1014; --panel:#171a21; --line:#262b35; --fg:#c9d1de;
+    --dim:#78828f; --acc:#4ea1ff; --ok:#3fbf7f; --bad:#ff5d5d;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0;background:var(--bg);color:var(--fg);
+    font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    display:flex;flex-direction:column;overflow:hidden;
+  }
+  header{
+    display:flex;align-items:center;gap:10px;padding:8px 12px;
+    border-bottom:1px solid var(--line);background:var(--panel);flex:0 0 auto;
+    flex-wrap:wrap;
+  }
+  header h1{font-size:13px;font-weight:600;margin:0 12px 0 0;letter-spacing:.5px}
+  header h1 b{color:var(--acc)}
+  button,label.btn{
+    background:#20252f;color:var(--fg);border:1px solid var(--line);
+    border-radius:5px;padding:4px 9px;font:inherit;cursor:pointer;
+  }
+  button:hover,label.btn:hover{border-color:#3a4351;background:#252b36}
+  button:disabled{opacity:.4;cursor:default}
+  button.on{border-color:var(--acc);color:var(--acc)}
+  input[type=file]{display:none}
+  .spacer{flex:1}
+  #wrap{flex:1;display:flex;min-height:0}
+  #stage{
+    flex:1;display:flex;align-items:center;justify-content:center;
+    padding:16px;min-width:0;position:relative;overflow:auto;
+  }
+  #bezel{
+    padding:14px;border-radius:14px;background:#05070a;
+    box-shadow:0 0 0 1px #1b202a,0 12px 40px #000a;
+    position:relative;
+  }
+  #cv{display:block;image-rendering:pixelated;background:#000;border-radius:3px}
+  #grid{position:absolute;inset:14px;pointer-events:none;display:none}
+  #badge{
+    position:absolute;left:14px;bottom:-2px;transform:translateY(100%);
+    font-size:11px;color:var(--dim);white-space:nowrap;
+  }
+  aside{
+    width:330px;flex:0 0 330px;border-left:1px solid var(--line);
+    background:var(--panel);display:flex;flex-direction:column;min-height:0;
+  }
+  .tabs{display:flex;border-bottom:1px solid var(--line);flex:0 0 auto}
+  .tabs div{
+    flex:1;text-align:center;padding:7px 0;color:var(--dim);cursor:pointer;
+    border-bottom:2px solid transparent;font-size:12px;
+  }
+  .tabs div.sel{color:var(--fg);border-bottom-color:var(--acc)}
+  .body{flex:1;overflow:auto;padding:10px;min-height:0}
+  .pane{display:none}
+  .pane.sel{display:block}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  td{padding:3px 4px;border-bottom:1px solid #1e222b;vertical-align:top}
+  td.k{color:var(--dim);white-space:nowrap;width:44%}
+  td.v{text-align:right;color:var(--fg)}
+  .files{font-size:12px}
+  .files .f{
+    display:flex;gap:6px;align-items:center;padding:3px 5px;border-radius:4px;
+    cursor:pointer;
+  }
+  .files .f:hover{background:#20252f}
+  .files .f.sel{background:#1d2a3d;color:#dbe7f7}
+  .files .f span.n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .files .f span.s{color:var(--dim);font-size:11px}
+  .files .f.sel span.s{color:#8fa8c8}
+  #cmds{font-size:11.5px;line-height:1.45;white-space:pre;color:#9fb0c6}
+  .hint{color:var(--dim);font-size:12px;line-height:1.7}
+  .hint code{color:var(--acc);background:#101720;padding:0 3px;border-radius:3px}
+  .row{display:flex;gap:6px;align-items:center;margin:8px 0}
+  .row label{color:var(--dim);font-size:12px}
+  select{
+    background:#20252f;color:var(--fg);border:1px solid var(--line);
+    border-radius:5px;padding:3px 6px;font:inherit;
+  }
+  .drop{
+    position:fixed;inset:0;background:#0b1a2ccc;backdrop-filter:blur(2px);
+    display:none;align-items:center;justify-content:center;font-size:18px;
+    color:#cfe3ff;z-index:50;border:2px dashed var(--acc);margin:8px;
+    border-radius:12px;
+  }
+  .drop.show{display:flex}
+  .verdict{font-size:12px;padding:6px 8px;border-radius:5px;margin-top:8px}
+  .verdict.ok{background:#12301f;color:#7ee2ab;border:1px solid #1f5a3a}
+  .verdict.bad{background:#331616;color:#ff9a9a;border:1px solid #6b2626}
+  .seg{color:#5d6875}
+</style>
+</head>
+<body>
+
+<header>
+  <h1>SH1107 <b>I2C 屏幕模拟器</b></h1>
+  <label class="btn">打开文件<input type="file" id="fFile" multiple accept=".BIN,.bin,.txt"></label>
+  <label class="btn">打开目录<input type="file" id="fDir" webkitdirectory multiple></label>
+  <button id="bDemo" title="用内置的一帧示例数据">示例</button>
+  <span class="spacer"></span>
+  <button id="bPrev" title="上一个">◀</button>
+  <button id="bPlay">▶ 播放</button>
+  <button id="bNext" title="下一个">▶</button>
+  <select id="fps" title="播放帧率">
+    <option>1</option><option selected>2</option><option>5</option><option>10</option>
+  </select>
+  <button id="bPng" title="导出当前面板为 PNG">导出 PNG</button>
+</header>
+
+<div id="wrap">
+  <div id="stage">
+    <div id="bezel">
+      <canvas id="cv" width="384" height="384"></canvas>
+      <canvas id="grid" width="384" height="384"></canvas>
+      <div id="badge">等待数据</div>
+    </div>
+  </div>
+
+  <aside>
+    <div class="tabs">
+      <div data-tab="files" class="sel">帧列表</div>
+      <div data-tab="stat">面板状态</div>
+      <div data-tab="cmds">命令流</div>
+      <div data-tab="diff">对拍</div>
+      <div data-tab="help">说明</div>
+    </div>
+
+    <div class="body">
+      <div class="pane sel" id="pFiles">
+        <div class="row">
+          <label>缩放</label>
+          <select id="sScale">
+            <option>2</option><option selected>3</option><option>4</option><option>6</option>
+          </select>
+          <label><input type="checkbox" id="cGrid"> 像素网格</label>
+        </div>
+        <div class="files" id="fileList"><div class="hint">把 <code>WTRACE*.BIN</code> 拖进来，或点上面的「打开目录」选 <code>nuttx-build/walkout</code>。</div></div>
+      </div>
+
+      <div class="pane" id="pStat">
+        <table id="statTbl"></table>
+        <div class="row" style="margin-top:10px">
+          <button id="bReset">复位面板状态</button>
+        </div>
+        <div class="hint" style="margin-top:6px">复位只清 GRAM 和寄存器模型，不重放已加载的数据。</div>
+      </div>
+
+      <div class="pane" id="pCmds">
+        <div class="row">
+          <label><input type="checkbox" id="cOnlyCmd" checked> 只显示命令段</label>
+        </div>
+        <div id="cmds"></div>
+      </div>
+
+      <div class="pane" id="pDiff">
+        <div class="hint">
+          把固件自己算的逻辑帧 <code>WSHOTnn.txt</code> 和「面板实际收到的像素」逐点比。
+          面板按角度反旋转回逻辑方向后再比，能独立验证四向旋转的转置。<br><br>
+          先用「打开目录」把整个 <code>walkout</code> 载入（会同时拿到 <code>.txt</code> 和 <code>.BIN</code>）。
+        </div>
+        <div class="row">
+          <label>反旋转</label>
+          <select id="sRot">
+            <option>0</option><option selected>90</option><option>180</option><option>270</option>
+          </select>
+          <label>参考帧</label>
+          <select id="sRef"></select>
+        </div>
+        <div class="row"><button id="bDiff">对拍当前帧</button></div>
+        <div id="diffOut"></div>
+      </div>
+
+      <div class="pane" id="pHelp">
+        <div class="hint">
+          <b>它模拟的是什么</b><br>
+          固件 <code>sh1107_page.c</code> 在每次 <code>ioctl(I2CIOC_TRANSFER)</code> 成功后，
+          把真正发到总线上的字节按 <code>[len][ctrl][bytes...]</code> 录下来。
+          这里把这些字节按 SH1107 的协议重放一遍，落到 GRAM 上再画出来 ——
+          解析完全在这一侧做，所以它证明的是<b>固件真的发对了</b>，
+          而不是「固件认为自己画了什么」。<br><br>
+          <b>控制字节</b><br>
+          <code>0x00</code> 后面是命令（可以连续多条）<br>
+          <code>0x40</code> 后面是 GRAM 数据<br><br>
+          <b>页地址模式</b><br>
+          <code>0xB0|page</code> 定页，<code>0x10|hi</code> + <code>lo</code> 定列。<br>
+          数据写入后列地址自动 +1。<br><br>
+          <b>已实现的寄存器</b><br>
+          0xAE/0xAF 开关、0x81 对比度、0x20 寻址模式、0x40 起始行、
+          0xA0/A1 段重映射、0xA4/A5/A6/A7、0xA8 多路复用、
+          0xC0/C8 COM 扫描方向、0xD3 偏移、0xD5/0xD9/0xDA/0xDB、0x8D 电荷泵。<br>
+          段重映射和 COM 扫描方向会影响画面方向，和固件里 0/180 度用软件转置是两条独立的路。<br><br>
+          <b>帧率实测的注</b><br>
+          一帧 2640 B / 272 段 —— 这是 8 字节一段的产物，不是面板带宽不够。
+        </div>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<div class="drop" id="drop">松手载入</div>
+
+<script>
+"use strict";
+
+/* ============================================================ 面板模型 */
+
+/* 面板像素 (col, row) -> 它上面存的那个逻辑像素 (lx, ly)。
+ *
+ * 与固件 sh1107_page_bytes() 逐字对应（那里写的是「面板 (col, row) 放逻辑
+ * (lx, ly)」）：
+ *   90 : lx = row,      ly = 127 - col
+ *   180: lx = 127 - col,ly = 127 - row
+ *   270: lx = 127 - row,ly = col
+ *
+ * 对拍时按面板坐标遍历、用这个函数问"这里存的是哪个逻辑像素"，再和
+ * WSHOTnn.txt 那个点比 —— 不需要求逆，方向就不会搞反。（方向搞反的现象
+ * 是整屏糊掉，不是"转错 90 度"，非常难看出来。）
+ *
+ * 这个函数放在模型段里，simh5/test.js 会把它抠出来跑真实 WTRACE 数据，
+ * 所以它和界面上用的是同一份代码，不存在"测试过了但界面用另一份"。
+ */
+function panelToLogical(col, row, rot) {
+  switch (rot) {
+    case 90:  return [row, 127 - col];
+    case 180: return [127 - col, 127 - row];
+    case 270: return [127 - row, col];
+    default:  return [col, row];
+  }
+}
+
+class Panel {
+  constructor(w = 128, h = 128) {
+    this.w = w; this.h = h;
+    this.pages = h >> 3;
+    this.reset();
+  }
+
+  reset() {
+    this.gram = new Uint8Array(this.w * this.pages);
+    this.page = 0;
+    this.col = 0;
+    this.on = true;
+    this.contrast = 0x7f;
+    this.addrMode = 2;      // 0=水平 1=垂直 2=页
+    this.startLine = 0;
+    this.segRemap = false;  // 0xA1
+    this.comRemap = false;  // 0xC8
+    this.inverse = false;   // 0xA7
+    this.entireOn = false;  // 0xA5
+    this.mux = 0x7f;
+    this.offset = 0;
+    this.chargePump = 0x14;
+    this.cmdLog = [];
+    this.segs = 0;
+    this.dataBytes = 0;
+    this.cmdBytes = 0;
+    /* 命令参数是**跨事务**的：固件把 g_init 里的 25 个字节一条一条发
+     * （sh1107_open 里是 txn2(0x00, g_init[i]) 逐字节），所以 0xd5 和它的
+     * 参数 0x50 落在两笔不同的 I2C 事务里。面板内部会把还没收满参数的
+     * 命令挂着等下一个字节，解析器必须跟着挂状态 —— 否则 0x50 会被当成
+     * "设显示起始行 16"，整个画面整体上移 16 行。 */
+    this.argLeft = 0;
+    this.pendingCmd = 0;
+    /* 回放时顺手记一份"人看的"事务摘要，给命令流面板用。
+     * 记的是解析过程中真正发生的事（含参数跨事务），不是再扫一遍原始字节。 */
+    this.trace = [];
+  }
+
+  /* 吃一个参数字节（这条命令的最后一个参数） */
+  applyArg(cmd, v) {
+    switch (cmd) {
+      case 0x20: this.addrMode = v & 3; break;
+      case 0x81: this.contrast = v; break;
+      case 0x8d: this.chargePump = v; break;
+      case 0xa8: this.mux = v; break;
+      case 0xd3: this.offset = v & 0x3f; break;
+      default: break;   /* 0xd5/0xd9/0xda/0xdb 只影响面板观感 */
+    }
+  }
+
+  /* 一条命令段：控制字节 0x00 后可能跟多条命令 */
+  commands(bytes) {
+    let i = 0;
+    this.cmdBytes += bytes.length;
+    while (i < bytes.length) {
+      const c = bytes[i++];
+      this.cmdLog.push(c);
+
+      /* 上一条命令还在等参数：这个字节就是它的参数 */
+      if (this.argLeft > 0) {
+        this.argLeft--;
+        this.applyArg(this.pendingCmd, c);
+        continue;
+      }
+
+      if (c <= 0x0f) {                        // 低列地址
+        this.col = (this.col & 0xf0) | c;
+      } else if (c >= 0x10 && c <= 0x1f) {    // 高列地址
+        this.col = (this.col & 0x0f) | ((c & 0x0f) << 4);
+      } else if (c >= 0xb0 && c <= 0xbf) {    // 页地址
+        this.page = c & 0x0f;
+      } else if (c >= 0x40 && c <= 0x7f) {    // 显示起始行
+        this.startLine = c & 0x3f;
+      } else {
+        switch (c) {
+          case 0xa0: this.segRemap = false; break;
+          case 0xa1: this.segRemap = true;  break;
+          case 0xa4: this.entireOn = false; break;
+          case 0xa5: this.entireOn = true;  break;
+          case 0xa6: this.inverse = false;  break;
+          case 0xa7: this.inverse = true;   break;
+          case 0xae: this.on = false; break;
+          case 0xaf: this.on = true;  break;
+          case 0xc0: this.comRemap = false; break;
+          case 0xc8: this.comRemap = true;  break;
+          case 0x21:                              // SSD1306 列范围：两个参数
+            this.pendingCmd = c; this.argLeft = 2; break;
+          case 0x20: case 0x22: case 0x81: case 0x8d: case 0xa8:
+          case 0xd3: case 0xd5: case 0xd9: case 0xda: case 0xdb:
+            this.pendingCmd = c; this.argLeft = 1; break;
+          default: break;
+        }
+      }
+    }
+  }
+
+  data(bytes) {
+    this.dataBytes += bytes.length;
+    const col0 = this.col, page0 = this.page;
+    for (let n = 0; n < bytes.length; n++) {
+      if (this.page < this.pages && this.col < this.w) {
+        this.gram[this.page * this.w + this.col] = bytes[n];
+      }
+      if (++this.col >= this.w) {
+        this.col = 0;
+        if (this.addrMode !== 2) { this.page = (this.page + 1) % this.pages; }
+      }
+    }
+    if (this.trace.length < 400) {
+      this.trace.push({ t: 'data', page: page0, col: col0, n: bytes.length });
+    }
+  }
+
+  /* 回放一段 [len][bytes] 流。返回段数。 */
+  feed(raw) {
+    let i = 0, n = 0;
+    const dv = raw instanceof DataView ? raw : new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    while (i < dv.byteLength) {
+      const ln = dv.getUint8(i++);
+      if (i + ln > dv.byteLength) break;
+      const seg = new Uint8Array(dv.buffer, dv.byteOffset + i, ln);
+      i += ln; n++; this.segs++;
+      if (!ln) continue;
+      if (seg[0] & 0x40) {
+        this.data(seg.subarray(1));
+      } else {
+        this.trace.push({ t: 'cmd', bytes: Array.from(seg.subarray(1)) });
+        this.commands(seg.subarray(1));
+      }
+    }
+    return n;
+  }
+
+  /* 原始 GRAM 读取（不做起始行/COM/段重映射）。对拍用这个：它表示的
+   * 是"固件把逻辑像素放到了面板哪个地址"，与面板怎么显示无关。 */
+  gramBit(col, row) {
+    if (col < 0 || col >= this.w || row < 0 || row >= this.h) return 0;
+    return (this.gram[(row >> 3) * this.w + col] >> (row & 7)) & 1;
+  }
+
+  /* GRAM -> 面板实际显示，计入起始行/COM 扫描/段重映射。
+   * 和固件的软件转置是两条独立的路：0/180 度在固件里走软件转置，
+   * 这里是面板寄存器层面的另一层，默认两个都不开就是恒等。 */
+  pixel(x, y) {
+    if (this.entireOn) return true;
+    let yg = (y + this.startLine) % 128;
+    if (this.comRemap) yg = 127 - yg;
+    let c = this.segRemap ? (127 - x) : x;
+    if (c < 0 || c >= this.w || yg < 0 || yg >= this.h) return false;
+    const bit = (this.gram[(yg >> 3) * this.w + c] >> (yg & 7)) & 1;
+    return this.inverse ? bit === 0 : bit === 1;
+  }
+}
+
+/* ============================================================ 渲染 */
+
+const cv  = document.getElementById('cv');
+const gcv = document.getElementById('grid');
+const ctx = cv.getContext('2d');
+const gtx = gcv.getContext('2d');
+const badge = document.getElementById('badge');
+
+let scale = 3;
+const PANEL = 128;
+const ON  = '#e9eefc';
+const OFF = '#06090e';
+
+function fitCanvas() {
+  const px = PANEL * scale;
+  cv.width = cv.height = px;
+  gcv.width = gcv.height = px;
+  cv.style.width = cv.style.height = px + 'px';
+  gcv.style.width = gcv.style.height = px + 'px';
+  drawGrid();
+}
+
+function drawGrid() {
+  gtx.clearRect(0, 0, gcv.width, gcv.height);
+  if (!document.getElementById('cGrid').checked) { gcv.style.display = 'none'; return; }
+  gcv.style.display = 'block';
+  gtx.strokeStyle = 'rgba(255,255,255,0.055)';
+  gtx.lineWidth = 1;
+  for (let i = 0; i <= PANEL; i++) {
+    const p = i * scale + 0.5;
+    gtx.beginPath(); gtx.moveTo(p, 0); gtx.lineTo(p, gcv.height); gtx.stroke();
+    gtx.beginPath(); gtx.moveTo(0, p); gtx.lineTo(gcv.width, p); gtx.stroke();
+  }
+}
+
+function render(panel) {
+  const px = PANEL * scale;
+  ctx.fillStyle = OFF;
+  ctx.fillRect(0, 0, px, px);
+
+  if (!panel || !panel.on) {
+    return;
+  }
+
+  ctx.fillStyle = ON;
+  for (let y = 0; y < PANEL; y++) {
+    for (let x = 0; x < PANEL; x++) {
+      if (panel.pixel(x, y)) {
+        ctx.fillRect(x * scale, y * scale, scale, scale);
+      }
+    }
+  }
+}
+
+/* 叠加差异点（对拍用） */
+function renderDiffMarks(marks) {
+  const px = PANEL * scale;
+  ctx.fillStyle = 'rgba(255,60,60,0.85)';
+  for (const m of marks) {
+    ctx.fillRect(m.x * scale, m.y * scale, scale, scale);
+  }
+}
+
+/* ============================================================ 状态 */
+
+const state = {
+  panel: new Panel(),
+  files: [],      // {name, bytes:Uint8Array, size, kind}
+  idx: -1,
+  playing: false,
+  timer: 0,
+  compareDir: 270,
+};
+
+function stat(panel) {
+  let lit = 0;
+  for (let i = 0; i < panel.gram.length; i++) lit += popcnt(panel.gram[i]);
+  return lit;
+}
+function popcnt(v) {
+  v = v - ((v >> 1) & 0x55);
+  v = (v & 0x33) + ((v >> 2) & 0x33);
+  return (v + (v >> 4)) & 0x0f;
+}
+
+function fmt(n) { return n.toLocaleString('en-US'); }
+
+function showPanel(panel, label) {
+  render(panel);
+  badge.textContent = label || '';
+  renderStat(panel);
+  renderCmds(panel);
+}
+
+function renderStat(p) {
+  const t = document.getElementById('statTbl');
+  const lit = stat(p);
+  const rows = [
+    ['显示', p.on ? 'ON (0xAF)' : 'OFF (0xAE)'],
+    ['对比度', '0x' + p.contrast.toString(16).padStart(2, '0')],
+    ['寻址模式', ['水平', '垂直', '页', '?'][p.addrMode] || '?'],
+    ['当前页 / 列', p.page + ' / ' + p.col],
+    ['起始行', p.startLine],
+    ['段重映射 0xA1', p.segRemap ? '是' : '否'],
+    ['COM 扫描 0xC8', p.comRemap ? '是' : '否'],
+    ['反显 0xA7', p.inverse ? '是' : '否'],
+    ['整屏点亮 0xA5', p.entireOn ? '是' : '否'],
+    ['多路复用 0xA8', '0x' + p.mux.toString(16).padStart(2, '0')],
+    ['COM 偏移 0xD3', p.offset],
+    ['电荷泵 0x8D', '0x' + p.chargePump.toString(16).padStart(2, '0')],
+    ['——', '——'],
+    ['事务段数', fmt(p.segs)],
+    ['数据字节', fmt(p.dataBytes)],
+    ['命令字节', fmt(p.cmdBytes)],
+    ['点亮像素', fmt(lit) + ' / ' + fmt(128 * 128)],
+  ];
+  t.innerHTML = rows.map(([k, v]) =>
+    `<tr><td class="k">${k}</td><td class="v">${v}</td></tr>`).join('');
+}
+
+function hex2(b) { return b.toString(16).padStart(2, '0'); }
+
+function renderCmds(p) {
+  const out = document.getElementById('cmds');
+  if (!p || !p.trace || !p.trace.length) {
+    out.textContent = '（还没有载入数据）';
+    return;
+  }
+  const onlyCmd = document.getElementById('cOnlyCmd').checked;
+  const lines = [];
+  let idx = 0;
+  for (const e of p.trace) {
+    if (e.t === 'cmd') {
+      lines.push(`<span class="seg">${String(idx).padStart(4)}</span>  ` +
+        `<span style="color:#8fb6e8">cmd </span> ` +
+        e.bytes.map(b => hex2(b)).join(' '));
+    } else if (!onlyCmd) {
+      lines.push(`<span class="seg">${String(idx).padStart(4)}</span>  ` +
+        `<span style="color:#6f8f6f">data</span> 页${String(e.page).padStart(2)} ` +
+        `列${String(e.col).padStart(3)} × ${e.n}`);
+    }
+    idx++;
+  }
+  out.innerHTML = lines.join('\n');
+}
+
+/* ============================================================ 载入 */
+
+function kindOf(name) {
+  if (/\.txt$/i.test(name)) return 'text';
+  if (/\.bin$/i.test(name)) return 'bin';
+  return 'other';
+}
+
+async function addFiles(fileList) {
+  const added = [];
+  for (const f of fileList) {
+    const kind = kindOf(f.name);
+    if (kind === 'other') continue;
+    const buf = new Uint8Array(await f.arrayBuffer());
+    added.push({ name: f.name, bytes: buf, size: buf.length, kind });
+  }
+  // 目录里 WSHOTnn.txt 和 WTRACE nn.BIN 混在一起：\BIN 进帧列表，txt 进对拍参考
+  const bins = added.filter(f => f.kind === 'bin');
+  const txts = added.filter(f => f.kind === 'text');
+
+  if (bins.length) {
+    state.files = state.files.concat(bins).sort((a, b) => a.name.localeCompare(b.name));
+    rebuildFileList();
+    selectFile(state.files.findIndex(f => f.name === bins[0].name));
+  }
+  if (txts.length) {
+    state.refs = (state.refs || []).concat(txts).sort((a, b) => a.name.localeCompare(b.name));
+    rebuildRefSel();
+  }
+  if (!bins.length && !txts.length) {
+    badge.textContent = '没有可识别的文件';
+  }
+}
+
+function fmtSize(n) {
+  return n < 1024 ? n + ' B' : (n / 1024).toFixed(1) + ' KB';
+}
+
+function rebuildFileList() {
+  const box = document.getElementById('fileList');
+  if (!state.files.length) {
+    box.innerHTML = '<div class="hint">把 <code>WTRACE*.BIN</code> 拖进来，或点上面的「打开目录」选 <code>nuttx-build/walkout</code>。</div>';
+    return;
+  }
+  box.innerHTML = state.files.map((f, i) =>
+    `<div class="f" data-i="${i}"><span class="n">${f.name}</span>` +
+    `<span class="s">${fmtSize(f.size)}</span></div>`).join('');
+  box.querySelectorAll('.f').forEach(el => {
+    el.onclick = () => selectFile(+el.dataset.i);
+  });
+}
+
+function selectFile(i) {
+  if (i < 0 || i >= state.files.length) return;
+  state.idx = i;
+  document.querySelectorAll('#fileList .f').forEach((el, k) =>
+    el.classList.toggle('sel', k === i));
+
+  const f = state.files[i];
+  const p = new Panel();
+  const n = p.feed(f.bytes);
+
+  state.panel = p;
+  showPanel(p, `${f.name}  ·  ${n} 段  ·  ${fmtSize(f.size)}`);
+  document.getElementById('diffOut').innerHTML = '';
+}
+
+function hex(u8) {
+  return Array.from(u8).map(b => b.toString(16).padStart(2, '0')).join(' ');
+}
+
+/* ============================================================ 对拍 */
+
+function rebuildRefSel() {
+  const sel = document.getElementById('sRef');
+  const refs = state.refs || [];
+  sel.innerHTML = refs.map((f, i) =>
+    `<option value="${i}">${f.name}</option>`).join('');
+}
+
+/* ASCII 帧缓冲 -> 逻辑位图（'#' 点亮） */
+function parseAscii(bytes) {
+  const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  const rows = text.split(/\r?\n/).filter(l => l.length);
+  const h = rows.length;
+  const w = rows.reduce((m, r) => Math.max(m, r.length), 0);
+  const bm = new Uint8Array(w * h);
+  rows.forEach((r, y) => {
+    for (let x = 0; x < r.length; x++) bm[y * w + x] = r[x] === '#' ? 1 : 0;
+  });
+  return { w, h, bm };
+}
+
+function diffCurrent() {
+  const out = document.getElementById('diffOut');
+  const refs = state.refs || [];
+  const ri = +document.getElementById('sRef').value;
+  if (!refs.length || isNaN(ri) || !refs[ri]) {
+    out.innerHTML = '<div class="verdict bad">没有参考帧：先「打开目录」把 WSHOTnn.txt 也载进来。</div>';
+    return;
+  }
+  if (state.idx < 0) {
+    out.innerHTML = '<div class="verdict bad">先选一帧 WTRACE。</div>';
+    return;
+  }
+
+  const rot = +document.getElementById('sRot').value;
+  const p = state.panel;
+  const ref = parseAscii(refs[ri].bytes);
+  if (ref.w !== 128 || ref.h !== 128) {
+    out.innerHTML = `<div class="verdict bad">参考帧尺寸 ${ref.w}x${ref.h}，不是 128x128。</div>`;
+    return;
+  }
+
+  /* 读的是**原始 GRAM**，不是 pixel()。pixel() 会叠加起始行/COM 扫描/
+   * 段重映射，那是"面板怎么显示"；对拍要问的是"固件把逻辑像素搬到了
+   * 面板哪个地址"，只有原始 GRAM 能回答，也才能和 tracecheck.py 对齐。 */
+  const marks = [];
+  let diff = 0;
+  for (let row = 0; row < 128; row++) {
+    for (let col = 0; col < 128; col++) {
+      const [lx, ly] = panelToLogical(col, row, rot);
+      const a = p.gramBit(col, row);
+      const b = ref.bm[ly * 128 + lx];
+      if (a !== b) {
+        diff++;
+        /* 选项数值那一格随时间变化（截图时刻不同），不算转置错误 */
+        if (!(ly >= 78 && lx >= 92)) marks.push({ x: col, y: row });
+      }
+    }
+  }
+
+  // 选项数值那一格（走查里截图时刻不同，允许差异）；答案已在循环里过滤
+  renderDiffMarks(marks);
+
+  const cls = marks.length ? 'bad' : 'ok';
+  out.innerHTML =
+    `<div class="verdict ${cls}">` +
+    `反旋转 ${rot}°，参考 ${refs[ri].name}<br>` +
+    `总差异 ${diff} 像素，格位外 ${marks.length} 个 → ` +
+    `${marks.length ? '不一致' : '一致'}` +
+    `</div>`;
+  badge.textContent += marks.length ? '  ·  DIFF ✗' : '  ·  DIFF ✓';
+}
+
+/* ============================================================ 播放 */
+
+function play() {
+  state.playing = !state.playing;
+  document.getElementById('bPlay').classList.toggle('on', state.playing);
+  document.getElementById('bPlay').textContent = state.playing ? '❚❚ 暂停' : '▶ 播放';
+  clearInterval(state.timer);
+  if (state.playing) {
+    const ms = 1000 / (+document.getElementById('fps').value || 2);
+    state.timer = setInterval(() => {
+      if (!state.files.length) return;
+      selectFile((state.idx + 1) % state.files.length);
+    }, ms);
+  }
+}
+function step(d) {
+  if (!state.files.length) return;
+  const n = state.files.length;
+  selectFile(((state.idx + d) % n + n) % n);
+}
+
+/* ============================================================ 内置示例 */
+
+/* 现场生成一段合法的 SH1107 事务流：25 条初始化 + 16 页数据。
+ * 这样即使手边一份 WTRACE 都没有，也能验证解析链路本身是通的。 */
+function demoBuf() {
+  const out = [];
+  const seg = bytes => { out.push(bytes.length, ...bytes); };
+
+  const init = [0xae, 0xd5, 0x50, 0xa8, 0x7f, 0xd3, 0x00, 0x40,
+                0x8d, 0x14, 0x20, 0x02, 0xa0, 0xc0, 0xda, 0x12,
+                0x81, 0x50, 0xd9, 0x22, 0xdb, 0x37, 0xa4, 0xa6, 0xaf];
+  for (const c of init) seg([0x00, c]);
+
+  /* 每页画一条竖纹 + 左右边框，首末页各加一条横边。
+   * 落点错一列/错一页都能一眼看出来。 */
+  for (let page = 0; page < 16; page++) {
+    const row = new Array(128).fill(0);
+    for (let x = 0; x < 128; x++) {
+      if ((x + page * 8) % 16 < 8) row[x] |= 0x10;
+    }
+    row[0]   |= 0x80;
+    row[127] |= 0x80;
+    if (page === 0)  row.fill(0x01, 0, 128);
+    if (page === 15) row.fill(0x80, 0, 128);
+
+    /* 与固件一样按 8 字节一段发，这样页地址/列地址的往返也被走一遍 */
+    for (let off = 0; off < 128; off += 8) {
+      seg([0x00, 0xb0 | page, 0x10 | (off >> 4), off & 0x0f]);
+      seg([0x40, ...row.slice(off, off + 8)]);
+    }
+  }
+  return new Uint8Array(out);
+}
+
+/* ============================================================ 事件 */
+
+document.getElementById('fFile').onchange = e => addFiles(e.target.files);
+document.getElementById('fDir').onchange  = e => addFiles(e.target.files);
+
+document.getElementById('bDemo').onclick = () => {
+  const buf = demoBuf();
+  state.files = state.files.concat([{ name: 'DEMO.BIN', bytes: buf, size: buf.length, kind: 'bin' }]);
+  rebuildFileList();
+  selectFile(state.files.length - 1);
+};
+
+document.getElementById('bPrev').onclick = () => step(-1);
+document.getElementById('bNext').onclick = () => step(1);
+document.getElementById('bPlay').onclick = play;
+document.getElementById('fps').onchange = () => { if (state.playing) { play(); play(); } };
+
+document.getElementById('sScale').onchange = e => { scale = +e.target.value; fitCanvas(); render(state.panel); };
+document.getElementById('cGrid').onchange = drawGrid;
+document.getElementById('cOnlyCmd').onchange = () => renderCmds(state.panel);
+document.getElementById('bReset').onclick = () => {
+  const p = new Panel();
+  state.panel = p;
+  showPanel(p, '已复位');
+};
+document.getElementById('bDiff').onclick = diffCurrent;
+document.getElementById('sRot').onchange = () => { if (document.getElementById('diffOut').innerHTML) diffCurrent(); };
+document.getElementById('sRef').onchange = () => { if (document.getElementById('diffOut').innerHTML) diffCurrent(); };
+
+document.getElementById('bPng').onclick = () => {
+  const a = document.createElement('a');
+  a.download = (state.files[state.idx]?.name || 'panel').replace(/\.[^.]*$/, '') + '.png';
+  a.href = cv.toDataURL('image/png');
+  a.click();
+};
+
+document.querySelectorAll('.tabs div').forEach(t => {
+  t.onclick = () => {
+    document.querySelectorAll('.tabs div').forEach(x => x.classList.toggle('sel', x === t));
+    document.querySelectorAll('.pane').forEach(p =>
+      p.classList.toggle('sel', p.id === 'p' + t.dataset.tab[0].toUpperCase() + t.dataset.tab.slice(1)));
+  };
+});
+
+/* 拖放 */
+const drop = document.getElementById('drop');
+let dragDepth = 0;
+addEventListener('dragenter', e => { e.preventDefault(); if (++dragDepth) drop.classList.add('show'); });
+addEventListener('dragleave', e => { if (--dragDepth <= 0) { dragDepth = 0; drop.classList.remove('show'); } });
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', async e => {
+  e.preventDefault(); dragDepth = 0; drop.classList.remove('show');
+  const items = e.dataTransfer.items;
+  const files = [];
+  const walk = async entry => {
+    if (entry.isFile) {
+      files.push(await new Promise(r => entry.file(r)));
+    } else if (entry.isDirectory) {
+      const rd = entry.createReader();
+      const ents = await new Promise(r => rd.readEntries(r));
+      for (const en of ents) await walk(en);
+    }
+  };
+  if (items && items.length && items[0].webkitGetAsEntry) {
+    for (const it of items) {
+      const en = it.webkitGetAsEntry();
+      if (en) await walk(en);
+    }
+  } else {
+    for (const f of e.dataTransfer.files) files.push(f);
+  }
+  addFiles(files);
+});
+
+/* 键盘 */
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+  if (e.key === 'ArrowLeft')  { step(-1); e.preventDefault(); }
+  if (e.key === 'ArrowRight') { step(1);  e.preventDefault(); }
+  if (e.key === ' ')          { play();   e.preventDefault(); }
+});
+
+/* ============================================================ 启动 */
+
+fitCanvas();
+render(state.panel);
+renderStat(state.panel);
+document.getElementById('cmds').textContent = '（还没有载入数据）';
+
+/* 如果页面是从本地服务（simh5/serve.py）打开的，自动拉 walkout 里的证据。
+ * file:// 打开时这条会失败，属于预期 —— 那就手动拖文件。 */
+(async function autoLoad() {
+  if (location.protocol === 'file:') return;
+  try {
+    const r = await fetch('walkout.json', { cache: 'no-store' });
+    if (!r.ok) return;
+    const list = await r.json();
+    const got = [];
+    for (const rel of list) {
+      const name = rel.split('/').pop();          // 去掉 trace/ 前缀
+      const b = await fetch('walkout/' + encodeURIComponent(rel), { cache: 'no-store' });
+      if (!b.ok) continue;
+      got.push({ name, bytes: new Uint8Array(await b.arrayBuffer()) });
+    }
+    const bins = got.filter(f => /\.bin$/i.test(f.name))
+      .map(f => ({ ...f, size: f.bytes.length, kind: 'bin' }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const txts = got.filter(f => /\.txt$/i.test(f.name))
+      .map(f => ({ ...f, size: f.bytes.length, kind: 'text' }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    if (bins.length) {
+      state.files = bins;
+      rebuildFileList();
+      selectFile(0);
+    }
+    if (txts.length) {
+      state.refs = txts;
+      rebuildRefSel();
+      /* 默认参考帧挑 rot0 那张（走查里最后一张），对拍一开就能用 */
+      const i = txts.findIndex(f => /WSHOT20/.test(f.name));
+      if (i >= 0) document.getElementById('sRef').value = i;
+    }
+  } catch (e) { /* 离线/无服务：正常失败 */ }
+})();
+</script>
+</body>
+</html>
