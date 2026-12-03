@@ -349,15 +349,139 @@ retain the above copyright notice"），可以随产品走，只要保留声明�
 |---|---|
 | `simh5/` 回放模式 | ✅ 能用，四向旋转已对拍（格位外差异 0） |
 | `simh5/` 镜像模式 | ⬜ 没有。**没有 WASM，没有 `host_port.c`** |
-| 右面板收起 / 自动缩放 | ⚠️ **改了一半**：CSS 加了 `body.side-off` 和媒体查询，**但按钮和缩放 JS 还没写**，刷新页面看不到改善 |
+| M0 右面板收起 / 自动缩放 | ✅ **已做**。收起/展开与拖动调宽挂在同一根 12px 分隔条上（中间胶囊点切换、双击回 330、`←/→/Home/Enter` 键盘可达、宽度存 `localStorage`）；`ResizeObserver` 读 `#stage.clientWidth/Height` 算最大整数倍（1–8）；缩放下拉默认「自动」 |
+| M0 面板宽度可拖 | ✅ **已做**（修到第三轮才对，根因见 §11.2） |
+| M0 按键 = 编码器 | ✅ **已做**。`index.html` 里的 `Keys` 是 `vendor/core/lm_input.c` 的移植：3 键布局、12ms 去抖、420/110ms 自动重复、ENTER 三档（400/1200ms，长按档按住即发）。**与真 C 逐字节对拍**：`simh5/xcheck/run.sh` 喂 1563 拍电平，36 个事件完全一致 |
 | emscripten | ⬜ 未装（MSYS2 版已确认可装）；WSL 里那套已卸净 |
 | sysroot 冻结 | ⬜ 未做 |
 | Windows 编 app ELF | ⬜ 未验证 |
 | LUMEN 许可 | ⚠️ AGPL-3.0，商业化前必须决策（§9.1） |
 
+### 11.1 M0 的验收基线（可重跑）
+
+```
+bash nuttx-build/simh5/xcheck/run.sh      # 按键 FSM 对拍：36 events, 0 diff
+node nuttx-build/simh5/test.js            # 面板模型：四向旋转格位外差异 0
+node nuttx-build/simh5/check_ui.js        # 浏览器：DOM + 布局 + 按键（需先起 serve.py）
+```
+
+`check_ui.js` 的两条硬判据：
+
+- **布局**：600×800 下画面不溢出（`bezel.right <= stage.right`）且**最大**
+  （`stage.bottom - bezel.bottom < 128`，否则还能再进一档）
+- **按键**：ENTER 短按 / 700ms / 1400ms 三档分别落到 OK / BACK / HOME，
+  且 500ms 时状态**完全不动**、HOME 松手后不再补一次
+
+> 踩过的坑：`KEY.ENTER` 一开始没定义（`KEY` 里只写了 OK），于是 3KEY 分支
+> 永远进不去，现象是"短按正常、长按永远判不出来"。这正是必须有 C↔JS
+> 对拍的原因 —— 光点界面看不出来。
+>
+> 第二个坑：`xcheck` 里 `gcc` 必须以 `PATH=/d/msys64/mingw64/bin:$PATH` 调，
+> 只给绝对路径会以 `rc=1` 静默失败（`cc1.exe` 找不到 `libz-1.dll`，
+> 没有任何诊断输出）。
+
+### 11.2 复盘：一个"拖不动"为什么修了三轮
+
+结论先说：**前两轮修的是真 bug，但都不是他遇到的那个。** 三个 bug 叠在
+同一条线、同一个症状（"拖不动"）上，这是整整浪费两小时的直接原因。
+
+#### 三轮各自的病灶
+
+| 轮次 | 我改了什么 | 是不是真 bug | 是不是他的症状 |
+|---|---|---|---|
+| 1 | 把收起按钮从顶栏挪到分隔条中间 | 不是 bug，是可用性 | ❌ |
+| 2 | `pointerdown` 里遇到 `#bSide` 直接 `return` → 中线永远是胶囊，按它不开拖 | ✅ 真 bug | 部分（只在鼠标正好压在胶囊上时） |
+| 3 | `maxAsideW()` 在窄窗口下退化成 `== MIN_W`，可拖范围 **0** | ✅ 真 bug | ✅ **就是它** |
+
+#### 根因（第 3 轮才知道）
+
+```js
+const MIN_W = 180;
+function stageMin() { return 400; }                    // 写死
+return Math.max(MIN_W, Math.min(760, wrapW - 400));    // wrapW < 580 时 → 180
+```
+
+in-app 浏览器右栏的宽度就在 580 以下，于是上限被 `Math.max(MIN_W, …)`
+兜回 180，等于下限。`setAsideWidth()` 每次都把拖动结果夹回 180 ——
+**事件全都收到了，夹取函数每次都把它夹回同一个数**。所以现象是
+"纹丝不动 + 读数永远 180px"，而不是"没反应"。
+
+#### 为什么前两轮没抓到
+
+这是真正要记住的部分，三条都是方法论错误：
+
+1. **用合成事件测试合成事件**。`check_ui.js` 里拖拽是
+   `dispatchEvent(new PointerEvent('pointerdown', …))` —— 它绕过了
+   命中测试，所以 `e.target === bSide` 那条分支根本不会进去。
+   于是第 2 轮的 bug 在测试里永远是绿的。
+   现在改成 `Input.dispatchMouseEvent`（CDP 真鼠标），才第一次真实
+   走过 hit-test → pointerdown → window 监听这条完整链路。
+
+2. **断言写在"窗口够宽"的尺寸上**。第 2 轮的拖拽断言全在
+   `1400×1200` 下跑。而 bug 只在 `wrapW < 580` 出现。**断言必须扫
+   整个输入域**，不是挑一个舒服的点。
+   现在有一条专门的断言扫 340/400/460/520/600/700/800/1000/1260/1400
+   十个宽度，任何一个宽度下 `max - min < 40` 就红。
+
+3. **把"用户说的是什么"当成了"我以为的是什么"**。他说"拖不动"，
+   我第一反应是"拖的手势没接上"，于是两轮都在修手势。实际是他的
+   窗口窄，**夹取逻辑把操作吃掉了**。症状描述里"右上角还是显示 180 PX"
+   这句话我直到第三轮才当成线索 —— 那个读数只在 `body.resizing` 时
+   显示，它一直挂着说明状态机也在卡（顺带修了：`endDrag()` 现在无论
+   有没有拖动状态都清标记）。
+
+#### 沉淀成的规矩
+
+- **可用性改动 ≠ bug 修复**，别混在一个"修好了"里交代
+- **DOM 交互必须用 CDP 真事件测**，合成事件测不出命中测试和事件流转
+- **限幅类函数必须扫边界**：`min`、`max`、以及"两者相等"这种退化
+- **他的一句现象描述里往往就有判别信息**（"永远 180px"），先当数据用
+
+#### 现在的实现要点（三轮累计）
+
+```js
+// 上限永远比下限大 80 —— 任何窗口下都能拖
+function maxAsideW() {
+  return Math.max(MIN_W + 80, Math.min(760, wrapW - stageMin()));
+}
+```
+
+- 起点不限位置（整条 12px 含胶囊）；位移 < 3px 才算"点击胶囊"
+- 监听挂 `window` 的捕获阶段，不用 `setPointerCapture`（实测真鼠标
+  `gotpointercapture` 之后立刻 `lostpointercapture`，后续 move 全被
+  `#wrap` 接走 —— 这是第 2 轮里另一个真 bug）
+- pointer / mouse / touch 三套都挂，按起点坐标去重
+- 宽度 = `起点宽度 - Δx`（不用"窗口宽 - clientX"，后者按下第一下跳 6px）
+- 分隔条顶部常显当前宽度，`title` 里写明可拖范围 —— 下次范围退化成 0
+  会立刻看见，不用再猜两小时
+
+回归断言（`check_ui.js`，全部用真鼠标）：
+
+```
+width range is never degenerate (any viewport):
+  340:160-240 400:160-240 460:160-253 520:160-286 600:160-330
+  700:160-385 800:160-440 1000:160-580 1260:160-760 1400:160-760
+drag works in a 520px viewport: 200 -> 275
+drag on the line itself works: 330 -> 450
+drag starting ON the capsule resizes, not collapses: 450 -> 550
+click the capsule collapses / click again expands
+no stuck resizing state after drag
+width tooltip hidden when not dragging
+```
+
 ---
 
-## 12. 下一步（等你点头）
+## 12. 下一步
 
-按 §8 的 M0→M1→M2 顺序。其中 **M0 和 M1 与 SDK 设计无关，可以先做**，
-M2 之后才是真正的投入。是否先只做 M0 + M1，把 M2 的边界和判据再确认一次？
+M0 已完成（见 §11.1，三个脚本可重跑）。剩下 M1→M4：
+
+1. **M1**：`pacman -S mingw-w64-ucrt-x86_64-emscripten`，编一个 hello.wasm
+2. **M2**：写 `host_port.c`（九根指针）+ 把 LUMEN 原样编成 WASM，
+   画出一帧和 `WSHOT20.txt` 逐点一致的静图 —— **不加 `-ffast-math`**
+3. **M3**：把已经对拍过的 `Keys` 接到 `lm_keys_scan()` 的 WASM 导出上，
+   按键序列必须和板上 `--walk` 走同一套页面栈
+4. **M4**：冻结 sysroot，Windows 上编 app ELF 上板
+
+**M1 之前有个决策要落**：LUMEN 是 AGPL-3.0，SDK 要对外分发就必须先定
+换掉 / 买授权 / 只内部用（§9.1）。M1 本身不受影响，但 M2 之后写多少
+页面代码都建立在这个内核上，越晚决策代价越大。

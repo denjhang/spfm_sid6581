@@ -8,6 +8,7 @@
   :root{
     --bg:#0e1014; --panel:#171a21; --line:#262b35; --fg:#c9d1de;
     --dim:#78828f; --acc:#4ea1ff; --ok:#3fbf7f; --bad:#ff5d5d;
+    --aside-w:330px;          /* 右面板宽度，由分隔条拖拽改写 + 持久化 */
   }
   *{box-sizing:border-box}
   html,body{height:100%}
@@ -32,39 +33,160 @@
   button.on{border-color:var(--acc);color:var(--acc)}
   input[type=file]{display:none}
   .spacer{flex:1}
-  #wrap{flex:1;display:flex;min-height:0}
+  #wrap{flex:1;display:flex;min-height:0;position:relative}
+  /* 舞台必须能自己撑满：flex:1 + min-width/height:0 才会在窗口变小时收缩，
+   * overflow:hidden 是为了让"算出尺寸"这件事有唯一真源 —— 只要允许滚动，
+   * 用户就能把窗口拖到比内容还小，画面就被挤出去了。 */
   #stage{
-    flex:1;display:flex;align-items:center;justify-content:center;
-    padding:16px;min-width:0;position:relative;overflow:auto;
+    flex:1 1 auto;display:flex;align-items:center;justify-content:center;
+    padding:16px;min-width:0;min-height:0;position:relative;overflow:hidden;
   }
   #bezel{
     padding:14px;border-radius:14px;background:#05070a;
     box-shadow:0 0 0 1px #1b202a,0 12px 40px #000a;
-    position:relative;
+    position:relative;flex:0 0 auto;
   }
   #cv{display:block;image-rendering:pixelated;background:#000;border-radius:3px}
   #grid{position:absolute;inset:14px;pointer-events:none;display:none}
   #badge{
-    position:absolute;left:14px;bottom:-2px;transform:translateY(100%);
+    position:absolute;left:14px;top:calc(100% + 6px);
     font-size:11px;color:var(--dim);white-space:nowrap;
   }
   aside{
-    width:330px;flex:0 0 330px;border-left:1px solid var(--line);
+    width:var(--aside-w,330px);flex:0 0 var(--aside-w,330px);
     background:var(--panel);display:flex;flex-direction:column;min-height:0;
+    min-width:0;
   }
-  .tabs{display:flex;border-bottom:1px solid var(--line);flex:0 0 auto}
+  /* 分隔条 = 可拖拽的分界线 + 竖直居中的收起按钮。
+   *
+   * 上一版失败的原因很具体：条只有 6px 宽、颜色和背景几乎一样，
+   * 按钮做在顶栏里 —— 结果"看不见能拖"也"看不见能收"。
+   * 这一版给三样东西：
+   *   1. 10px 的命中区（视觉上仍是一条 1px 线，hover 变蓝并加粗）
+   *   2. 上下两组三点抓手，明确告诉人"这儿能拖"
+   *   3. 竖直正中的圆形箭头按钮，收起/展开都点它（Tab 同效）
+   */
+  #splitter{
+    flex:0 0 12px;position:relative;cursor:col-resize;
+    background:transparent;z-index:3;touch-action:none;
+    user-select:none;-webkit-user-select:none;-webkit-user-drag:none;
+  }
+  #splitter:hover,#splitter.drag{background:rgba(78,161,255,.06)}
+  #splitter::before{
+    content:'';position:absolute;top:0;bottom:0;left:50%;
+    width:1px;margin-left:-.5px;background:var(--line);
+  }
+  #splitter:hover::before,#splitter.drag::before{
+    background:var(--acc);width:2px;margin-left:-1px;
+  }
+  #splitter:focus-visible{outline:2px solid var(--acc);outline-offset:-2px}
+  /* 三点抓手：上下各一组，避开中间那颗按钮 */
+  #splitter .grip{
+    position:absolute;left:50%;transform:translateX(-50%);
+    display:flex;flex-direction:column;gap:3px;pointer-events:none;
+  }
+  #splitter .grip.up{top:18%}
+  #splitter .grip.dn{bottom:18%}
+  #splitter .grip i{
+    display:block;width:3px;height:3px;border-radius:50%;
+    background:#3b4553;transition:background .1s;
+  }
+  #splitter:hover .grip i,#splitter.drag .grip i{background:var(--acc)}
+  body.resizing{cursor:col-resize;user-select:none}
+  /* 拖动时把舞台的命中屏蔽掉：鼠标划过 canvas 会被它抢走事件，
+   * 一松手就在 canvas 上，pointerup 收不到，条会卡在"拖动中"。 */
+  body.resizing #stage{pointer-events:none}
+  /* 命中区扩展：视觉上仍是 1px 线，但左右各多 4px 都能抓到。
+   * 不加这个的话，用户瞄准那条线的成功率很低 —— 他第一次报"拖不动"
+   * 有一半就是瞄不准（另一半是真 bug，见 pointerdown 里的注释）。 */
+  #splitter::after{
+    content:'';position:absolute;top:0;bottom:0;left:-4px;right:-4px;
+    cursor:col-resize;
+  }
+  #bSide{
+    position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);
+    width:22px;height:52px;padding:0;border-radius:11px;
+    display:flex;align-items:center;justify-content:center;
+    background:#1e2430;border:1px solid #333c4a;color:#9fb0c6;
+    font:600 13px/1 ui-monospace,monospace;z-index:4;pointer-events:none;
+    box-shadow:0 2px 8px #0007;transition:background .1s,color .1s,border-color .1s;
+  }
+  #splitter:hover #bSide,#splitter.drag #bSide{
+    background:#26313f;border-color:#46536a;color:#dbe6f5;
+  }
+  /* 收起：面板整个不参与布局，舞台自动占满。分隔条留着当"展开"入口，
+   * 这时窗口只剩一条 14px 的窄边，所以把条加宽一点好点。 */
+  body.side-off aside{display:none}
+  body.side-off #splitter{flex-basis:16px;cursor:default}
+  body.side-off .grip{display:none}
+  /* 拖动中浮一个宽度读数，拖到多少一眼看见。
+   * 另外鼠标停在分隔条上也显示 —— 否则用户不知道为什么这条线"没反应"：
+   * 上一版这里只在拖动中显示，而拖动因为限幅算错根本没发生，于是屏幕上
+   * 出现的是"一直挂着 180 px 的读数、怎么拖都不变"。 */
+  #wTip{
+    position:fixed;top:14px;right:14px;z-index:60;pointer-events:none;
+    padding:3px 8px;border-radius:5px;background:#0b1220ee;
+    border:1px solid var(--acc);color:var(--acc);
+    font:600 12px/1.4 ui-monospace,monospace;display:none;
+  }
+  body.resizing #wTip{display:block}
+  /* 面板宽度的常显读数：放在分隔条顶部，跟着拖动实时变，
+   * 并显示当前可拖范围，直接暴露"范围是 0"这种问题。 */
+  #wRange{
+    position:absolute;top:6px;left:50%;transform:translateX(-50%);
+    padding:1px 5px;border-radius:4px;background:#0e1520cc;border:1px solid #2b3546;
+    color:#7d8a9c;font:600 10px/1.5 ui-monospace,monospace;white-space:nowrap;
+    pointer-events:none;
+  }
+  body.side-off #wRange{display:none}
+  /* 按键电平表：回放模式下把"按下/抬起"可视化。
+   * 放在舞台左下角，不参与布局，所以不会影响自动缩放的可用面积。 */
+  #hud{
+    position:absolute;left:12px;bottom:10px;display:flex;gap:6px;
+    font-size:11px;pointer-events:none;user-select:none;
+  }
+  #hud .k{
+    position:relative;padding:3px 8px;border:1px solid var(--line);
+    border-radius:4px;background:#0f131a;color:var(--dim);overflow:hidden;
+    transition:border-color .08s,color .08s;
+  }
+  #hud .k.on{border-color:var(--acc);color:var(--acc);background:#132233}
+  #hud .k i{
+    position:absolute;left:0;bottom:0;height:2px;width:0;
+    background:var(--acc);display:block;
+  }
+  /* ENTER 的"退一级"门槛（400/1200 = 33.3%）标出来，长按两级就能看见在哪一格 */
+  #hud .k[data-k="enter"]::after{
+    content:'';position:absolute;left:33.333%;bottom:0;width:1px;height:100%;
+    background:#33465e;
+  }
+  /* 窗口窄的时候**不再**把面板浮到画面上 —— 那是上一版的错：浮层会让面板
+   * 脱离布局，宽度、缩放、命中区全乱，用户以为"宽度不能调了"。
+   * 正确做法是让 aside 自己收缩（flex-basis 跟着 --aside-w 但受 min/max 夹住），
+   * 同时把分隔条的拖拽范围也一起夹住，宽度永远是一个可以调的数。 */
+  /* 标签条：面板被拖窄时**横向滚动**，不挤压文字。
+   * 上一版是 flex:1 平分，拖到 180px 时五个标签各 36px，
+   * "面板状态"四个字直接压成一团 —— 这就是"做得像屎"的那类细节。
+   * 现在每个标签按内容定宽（flex:0 0 auto），条自己滚，滚动条隐藏。 */
+  .tabs{
+    display:flex;border-bottom:1px solid var(--line);flex:0 0 auto;
+    overflow-x:auto;overflow-y:hidden;scrollbar-width:none;
+  }
+  .tabs::-webkit-scrollbar{height:0}
   .tabs div{
-    flex:1;text-align:center;padding:7px 0;color:var(--dim);cursor:pointer;
-    border-bottom:2px solid transparent;font-size:12px;
+    flex:0 0 auto;white-space:nowrap;padding:7px 11px;color:var(--dim);
+    cursor:pointer;border-bottom:2px solid transparent;font-size:12px;
   }
   .tabs div.sel{color:var(--fg);border-bottom-color:var(--acc)}
-  .body{flex:1;overflow:auto;padding:10px;min-height:0}
+  /* 只允许纵向滚动。面板拖窄时如果 body 也能横滚，会出现一条"整块内容
+   * 左右晃"的横条，看着像布局崩了。长行的横向滚动交给各自的容器（#cmds）。 */
+  .body{flex:1;overflow-y:auto;overflow-x:hidden;padding:10px;min-height:0}
   .pane{display:none}
   .pane.sel{display:block}
   table{width:100%;border-collapse:collapse;font-size:12px}
   td{padding:3px 4px;border-bottom:1px solid #1e222b;vertical-align:top}
   td.k{color:var(--dim);white-space:nowrap;width:44%}
-  td.v{text-align:right;color:var(--fg)}
+  td.v{text-align:right;color:var(--fg);word-break:break-all}
   .files{font-size:12px}
   .files .f{
     display:flex;gap:6px;align-items:center;padding:3px 5px;border-radius:4px;
@@ -73,16 +195,22 @@
   .files .f:hover{background:#20252f}
   .files .f.sel{background:#1d2a3d;color:#dbe7f7}
   .files .f span.n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .files .f span.s{color:var(--dim);font-size:11px}
+  .files .f span.s{color:var(--dim);font-size:11px;white-space:nowrap}
   .files .f.sel span.s{color:#8fa8c8}
-  #cmds{font-size:11.5px;line-height:1.45;white-space:pre;color:#9fb0c6}
+  /* 命令流是等宽长行，面板拖窄后自己横向滚，不能把面板撑出横向滚动条 */
+  #cmds{
+    font-size:11.5px;line-height:1.45;white-space:pre;color:#9fb0c6;
+    overflow-x:auto;overflow-y:hidden;
+  }
   .hint{color:var(--dim);font-size:12px;line-height:1.7}
-  .hint code{color:var(--acc);background:#101720;padding:0 3px;border-radius:3px}
-  .row{display:flex;gap:6px;align-items:center;margin:8px 0}
-  .row label{color:var(--dim);font-size:12px}
+  .hint code{color:var(--acc);background:#101720;padding:0 3px;border-radius:3px;word-break:break-all}
+  /* 一行放不下就换行：180px 宽的面板里"缩放 [自动] □像素网格"必须能折成两行，
+   * 否则 select 会被压扁或被裁掉一半。 */
+  .row{display:flex;gap:6px;align-items:center;margin:8px 0;flex-wrap:wrap}
+  .row label{color:var(--dim);font-size:12px;white-space:nowrap}
   select{
     background:#20252f;color:var(--fg);border:1px solid var(--line);
-    border-radius:5px;padding:3px 6px;font:inherit;
+    border-radius:5px;padding:3px 6px;font:inherit;max-width:100%;
   }
   .drop{
     position:fixed;inset:0;background:#0b1a2ccc;backdrop-filter:blur(2px);
@@ -121,6 +249,19 @@
       <canvas id="grid" width="384" height="384"></canvas>
       <div id="badge">等待数据</div>
     </div>
+    <div id="hud">
+      <div class="k" data-k="prev">↑ ←<i></i></div>
+      <div class="k" data-k="next">↓ →<i></i></div>
+      <div class="k" data-k="enter">ENTER<i></i></div>
+    </div>
+  </div>
+
+  <div id="splitter" tabindex="0"
+       title="拖动调整宽度 · 点中间箭头收起/展开（Tab）· 双击回到 330px">
+    <span id="wRange">330</span>
+    <div class="grip up"><i></i><i></i><i></i></div>
+    <button id="bSide" title="收起 / 展开右侧面板（Tab）">▸</button>
+    <div class="grip dn"><i></i><i></i><i></i></div>
   </div>
 
   <aside>
@@ -137,7 +278,9 @@
         <div class="row">
           <label>缩放</label>
           <select id="sScale">
-            <option>2</option><option selected>3</option><option>4</option><option>6</option>
+            <option value="auto" selected>自动</option>
+            <option value="2">2</option><option value="3">3</option>
+            <option value="4">4</option><option value="6">6</option>
           </select>
           <label><input type="checkbox" id="cGrid"> 像素网格</label>
         </div>
@@ -179,6 +322,18 @@
 
       <div class="pane" id="pHelp">
         <div class="hint">
+          <b>按键 = 编码器（'lm_input.c' 移植）</b><br>
+          <code>↑ ←</code> / <code>↓ →</code> 当 PREV/NEXT：按下立刻走一格，
+          按住 420ms 起每 110ms 重复，超 1.5s 提速到每 55ms。<br>
+          <code>Enter</code> 按三档（<b>抬起时</b>判定，长按那档是按住就发）：<br>
+          &nbsp;· &lt;400ms → OK（播放/暂停）<br>
+          &nbsp;· 400~1200ms → BACK（收起面板）<br>
+          &nbsp;· ≥1200ms → HOME（展开 + 回第一帧）<br>
+          左下角的电平表显示按住进度，竖线是 400ms 那道门槛。
+          这套常数和判定顺序是从 <code>vendor/core/lm_input.c</code> 一比一搬的，
+          <code>xcheck/run.sh</code> 用真 C 实现和这份 JS 对拍（36 个事件逐字节相同）。<br><br>
+          <code>Tab</code> 收起/展开右侧面板，<code>空格</code> 播放/暂停，<br>
+          <code>←</code>/<code>→</code> 在 Node 名单外也能翻帧（就是上面的 PREV/NEXT）。<br><br>
           <b>它模拟的是什么</b><br>
           固件 <code>sh1107_page.c</code> 在每次 <code>ioctl(I2CIOC_TRANSFER)</code> 成功后，
           把真正发到总线上的字节按 <code>[len][ctrl][bytes...]</code> 录下来。
@@ -205,6 +360,7 @@
 </div>
 
 <div class="drop" id="drop">松手载入</div>
+<div id="wTip">330 px</div>
 
 <script>
 "use strict";
@@ -398,11 +554,35 @@ const gtx = gcv.getContext('2d');
 const badge = document.getElementById('badge');
 
 let scale = 3;
+let autoScale = true;      // 手动选过缩放就一直是手动，直到再选 auto
 const PANEL = 128;
 const ON  = '#e9eefc';
 const OFF = '#06090e';
 
+/* 自动缩放：算出"能放下的最大整数倍"。
+ *
+ * 为什么必须自动：面板宽 128，3 倍是 384。窗口拖窄到 600 px 时舞台还剩
+ * 约 520 px，3 倍放得下；但一旦右侧面板展开或窗口再窄，384+边距就溢出，
+ * 而 #stage 是 overflow:hidden —— 溢出不是出现滚动条，是画面被切掉一截。
+ *
+ * 这里从布局里**读**可用空间（clientWidth/Height），不去猜 CSS 的加和，
+ * 所以 padding/bezel 改了也不会算错。
+ *
+ * 预留：stage padding 16×2、bezel padding 14×2、badge 那行约 20 px。
+ * 全部减掉之后再 floor，宁可少一档也不让画面贴边。
+ */
+const STAGE_PAD = 16, BEZEL_PAD = 14, BADGE_H = 20;
+
+function autoFitScale() {
+  const st = document.getElementById('stage');
+  const availW = st.clientWidth  - STAGE_PAD * 2 - BEZEL_PAD * 2;
+  const availH = st.clientHeight - STAGE_PAD * 2 - BEZEL_PAD * 2 - BADGE_H;
+  const n = Math.floor(Math.min(availW, availH) / PANEL);
+  return Math.max(1, Math.min(8, n || 1));
+}
+
 function fitCanvas() {
+  if (autoScale) scale = autoFitScale();
   const px = PANEL * scale;
   cv.width = cv.height = px;
   gcv.width = gcv.height = px;
@@ -410,6 +590,216 @@ function fitCanvas() {
   gcv.style.width = gcv.style.height = px + 'px';
   drawGrid();
 }
+
+/* 窗口尺寸变化只需重算，不用管别的 */
+addEventListener('resize', () => {
+  const old = scale;
+  fitCanvas();
+  if (scale !== old) render(state.panel);
+});
+
+/* ============================================================ 面板宽度 / 收起
+
+ * 桌面工具的常规三分法：左舞台、中间一条可拖的分隔条、右面板。
+ * 分隔条上挂一颗箭头胶囊做收起 —— 收起后条还在，所以"展开"的入口不会丢。
+ *
+ * 三个细节，缺一个手感就不对：
+ *   1. 拖拽时把 width 写进 CSS 变量，aside 用 var() 取，DOM 只写一个地方
+ *   2. 拖动中给 body 加 .resizing（禁选中、舞台 pointer-events:none），
+ *      否则鼠标划到 canvas 上会被它吃掉，一松手就丢事件
+ *   3. 夹在 [MIN_W, maxW] 之间，maxW 是"舞台至少还剩 260px"，
+ *      不夹的话可以把面板拖到占满整屏，舞台变 0 宽
+ */
+const MIN_W = 160;
+const STATE_KEY = 'simh5.layout';
+
+/* 舞台至少留多少宽度。这里踩过一个"纹丝不动"的坑：
+ * 原来写死 400，窗口只有 520px 时 wrapW-400=120 < MIN_W，于是
+ * maxAsideW() 返回 Math.max(MIN_W, 120) = MIN_W = 180 —— **上下限相等，
+ * 可拖范围是 0**，用户怎么拖都停在同一格，读数永远 180px（这就是现场）。
+ * 现在按窗口比例算（45%，夹在 160~420），窄窗口里舞台让位，永远留得下余量。 */
+function stageMin() {
+  const wrapW = document.getElementById('wrap').clientWidth || 800;
+  return Math.round(Math.max(160, Math.min(420, wrapW * 0.45)));
+}
+
+function maxAsideW() {
+  const wrapW = document.getElementById('wrap').clientWidth || 800;
+  /* 上限永远至少比下限大 80，保证"任何窗口尺寸下都能拖" */
+  return Math.max(MIN_W + 80, Math.min(760, wrapW - stageMin()));
+}
+
+function setAsideWidth(w, persist) {
+  w = Math.round(Math.max(MIN_W, Math.min(maxAsideW(), w)));
+  document.documentElement.style.setProperty('--aside-w', w + 'px');
+  const tip = document.getElementById('wTip');
+  if (tip) tip.textContent = w + ' px';
+  const rng = document.getElementById('wRange');
+  if (rng) rng.textContent = w;
+  if (persist) saveLayout();
+  const old = scale;
+  fitCanvas();
+  if (scale !== old) render(state.panel);
+  return w;
+}
+
+function asideWidth() {
+  const v = getComputedStyle(document.documentElement).getPropertyValue('--aside-w');
+  return parseInt(v, 10) || 330;
+}
+
+/* 收起 / 展开。收起时面板不参与布局（display:none），舞台自动吃满，
+ * 自动缩放会跟着变大一档 —— 这也是唯一能确认"收起真的生效"的判据。 */
+function setSide(off, persist) {
+  document.body.classList.toggle('side-off', off);
+  const b = document.getElementById('bSide');
+  b.textContent = off ? '◂' : '▸';
+  b.title = (off ? '展开' : '收起') + '右侧面板（Tab）';
+  if (persist !== false) saveLayout();
+  const old = scale;
+  fitCanvas();
+  if (scale !== old) render(state.panel);
+}
+
+function saveLayout() {
+  try {
+    localStorage.setItem(STATE_KEY, JSON.stringify({
+      w: asideWidth(),
+      off: document.body.classList.contains('side-off'),
+    }));
+  } catch (e) { /* 隐私模式：忽略 */ }
+}
+
+function loadLayout() {
+  let st = null;
+  try { st = JSON.parse(localStorage.getItem(STATE_KEY) || 'null'); } catch (e) { st = null; }
+  if (st && typeof st.w === 'number') setAsideWidth(st.w, false);
+  if (st && st.off) setSide(true, false);
+}
+
+/* ============================================================ 拖拽调宽
+ *
+ * 这里被用户报过两次"拖不动"，所以实现按"最坏情况也能动"来写：
+ *
+ *   1. 起点不限位置 —— 整条 12px 都行，正中那颗胶囊也算（老版本在胶囊上
+ *      直接 return，而胶囊恰好就在视觉中线，于是"拖这条线"永远没反应）
+ *   2. 监听挂在 window 上 —— 不用 setPointerCapture。实测真鼠标按下后
+ *      captured 立刻 lostcap，后续 pointermove 全被 #wrap 接走，条收不到。
+ *      挂 window 就不依赖捕获活着，鼠标跑到 aside 或 canvas 上都照样收。
+ *   3. 同时挂 pointer / mouse / touch 三套 —— webview 或某些合成输入只发
+ *      mouse 不发 pointer 时仍然能拖。dragState 做去重，重复进来直接忽略。
+ *   4. 位移用"起点宽度 - Δx"，不用"窗口宽 - clientX"（后者按下第一下就跳 6px）
+ */
+let dragState = null;
+const splitter = document.getElementById('splitter');
+const capBtn = document.getElementById('bSide');
+
+function beginDrag(e) {
+  const pt0 = e.touches && e.touches[0] ? e.touches[0] : e;
+  if (dragState) {
+    /* pointerdown 和 mousedown 会紧接着对同一次按下各来一发 —— 坐标相同，
+     * 直接忽略。只有坐标变了才算"上一次没收尾"，那时先收尾再开新的，
+     * 否则一条漏掉的 pointerup 会让整条线永久拖不动。 */
+    if (dragState.x0 === pt0.clientX && dragState.y0 === pt0.clientY) return;
+    endDrag();
+  }
+  if (e.button !== undefined && e.button !== 0) return;
+  if (e.cancelable) e.preventDefault();
+
+  const x0 = pt0.clientX, y0 = pt0.clientY;
+  const cap = capBtn.getBoundingClientRect();
+  dragState = {
+    x0, y0,
+    w0: asideWidth(),
+    moved: 0,
+    onCap: x0 >= cap.left && x0 <= cap.right && y0 >= cap.top && y0 <= cap.bottom,
+  };
+  splitter.classList.add('drag');
+  document.body.classList.add('resizing');
+  splitter.focus({ preventScroll: true });
+}
+
+function dragMove(e) {
+  const st = dragState;
+  if (!st) return;
+  if (e.cancelable) e.preventDefault();
+  const pt = e.touches && e.touches[0] ? e.touches[0] : e;
+  const dx = pt.clientX - st.x0;
+  st.moved = Math.max(st.moved, Math.abs(dx), Math.abs(pt.clientY - st.y0));
+  if (st.moved >= 3) setAsideWidth(st.w0 - dx, false);
+}
+
+function endDrag() {
+  const st = dragState;
+  dragState = null;
+  /* 不管有没有拖动状态，都把两个"拖动中"的标记清掉。
+   * 现场症状：右上角那块 180 px 读数永远挂着 —— 那玩意只在
+   * body.resizing 时显示。说明松手事件丢了、状态卡死，界面一直以为
+   * 在拖，于是后续每次 pointerdown 都被 `if (dragState) return` 挡回去，
+   * 这条线就真的"纹丝不动"了。 */
+  splitter.classList.remove('drag');
+  document.body.classList.remove('resizing');
+  if (!st) return;
+  if (st.moved < 3 && st.onCap) {
+    setSide(!document.body.classList.contains('side-off'));
+  } else if (st.moved >= 3) {
+    saveLayout();
+  }
+}
+
+splitter.addEventListener('pointerdown', beginDrag);
+/* 不判断 window.PointerEvent —— 有些内嵌 webview 有 PointerEvent 却只派发
+ * mouse 事件。两套都挂，谁先来谁开始，重复的 beginDrag 会因为坐标相同无害。 */
+splitter.addEventListener('mousedown', beginDrag);
+splitter.addEventListener('dragstart', e => e.preventDefault());
+window.addEventListener('pointermove', dragMove, true);
+window.addEventListener('pointerup', endDrag, true);
+window.addEventListener('pointercancel', endDrag, true);
+window.addEventListener('mousemove', dragMove, true);
+window.addEventListener('mouseup', endDrag, true);
+window.addEventListener('touchstart', beginDrag, { capture: true, passive: false });
+window.addEventListener('touchmove', dragMove, { capture: true, passive: false });
+window.addEventListener('touchend', endDrag, true);
+window.addEventListener('touchcancel', endDrag, true);
+/* 窗口失焦（切标签、弹窗）时必须收尾，否则回来还停在拖动态 */
+window.addEventListener('blur', endDrag);
+
+/* 双击分隔条 = 恢复默认宽度（330）。比"双击切换收起"更符合直觉：
+ * 收起已经有胶囊按钮和 Tab 了，双击留给"手滑拖坏了怎么回去"。 */
+splitter.addEventListener('dblclick', () => setAsideWidth(330, true));
+
+/* 键盘可达：聚焦分隔条后左右箭头调宽，Home 收回默认，Enter/Space 收起 */
+splitter.tabIndex = 0;
+splitter.addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft')  { setAsideWidth(asideWidth() + 24, true); e.preventDefault(); }
+  if (e.key === 'ArrowRight') { setAsideWidth(asideWidth() - 24, true); e.preventDefault(); }
+  if (e.key === 'Home')       { setAsideWidth(330, true); e.preventDefault(); }
+  if (e.key === 'Enter' || e.key === ' ') { setSide(!document.body.classList.contains('side-off')); e.preventDefault(); }
+});
+
+/* 胶囊本身 pointer-events:none（拖动不能被打断），鼠标点它是靠上面 pointerdown
+ * 里的坐标判定。但 <button> 仍可 Tab 聚焦、回车/空格触发 click，所以这里保留
+ * onclick —— 键盘可达 + 检查脚本可以直接 .click() 调它。 */
+document.getElementById('bSide').onclick = () => {
+  setSide(!document.body.classList.contains('side-off'));
+};
+/* 窗口尺寸变了要两件事：宽度重新夹一次（否则记住的大宽度把舞台挤没），
+ * 以及把可拖范围读数刷新 —— 窗口变窄时上限会变小，读数不刷新就骗人。 */
+addEventListener('resize', () => {
+  if (!document.body.classList.contains('side-off')) setAsideWidth(asideWidth(), false);
+  refreshRangeLabel();
+});
+
+function refreshRangeLabel() {
+  const rng = document.getElementById('wRange');
+  if (!rng) return;
+  const w = asideWidth();
+  rng.textContent = w;
+  rng.title = `面板 ${w}px（可拖范围 ${MIN_W}–${maxAsideW()}px）`;
+}
+
+/* loadLayout() 在文件末尾的「启动」里调 —— 这里 state 还没定义（const，TDZ），
+ * 而 setAsideWidth() 会碰 render(state.panel)。 */
 
 function drawGrid() {
   gtx.clearRect(0, 0, gcv.width, gcv.height);
@@ -701,6 +1091,184 @@ function step(d) {
   selectFile(((state.idx + d) % n + n) % n);
 }
 
+/* ============================================================ 按键电平
+
+ * 这一节是 lm_input.c 的 1:1 移植（trimes, 2026-12-03）。为什么在 JS 里再写
+ * 一遍：LUMEN 自己也不看"事件"，它吃的是**原始电平掩码**，在自家 FSM 里按
+ * now_ms 算短按 / 长按 / 自动重复。
+ *
+ *   ENTER 抬起时判：<400ms → OK PRESS；400..1200 → BACK PRESS；≥1200 → BACK LONG
+ *   （≥1200 是**按住就触发**，不等抬起，所以两级不会叠在一起）
+ *   ↑↓ 按下即 PRESS，静默 420ms 后每 110ms 一个 REPEAT，按住超 1.5s 提速到 55ms
+ *   所有电平变化先要稳定 12ms 才算数（去抖）
+ *
+ * 所以这里必须复刻同一套常数和判定顺序，否则 M3 拿它喂 WASM 时，长按那两级
+ * 在镜像里永远出不来 —— 而这正是要用模拟器验的东西。常数直接抄
+ * vendor/core/lm_config.h，改那边就要改这里。
+ */
+/* KEY 是逻辑键（和 lm_key_t 同序）；ENTER 只是 OK 在 3 键布局里的别名，
+ * 但必须有这一项 —— 少了它 KEY.ENTER 是 undefined，3 键分支永远进不去，
+ * 表现就是“短按正常、长按永远判不出来”。xcheck/keys_js.js 覆盖这一条。 */
+const KEY = { PREV: 0, NEXT: 1, OK: 2, BACK: 3, COUNT: 4 };
+KEY.ENTER = KEY.OK;
+const K = {
+  DEBOUNCE_MS: 12, REPEAT_MS: 420, REPEAT_RATE_MS: 110,
+  LONG_MS: 600, BACK_MS: 400, HOME_MS: 1200, EVQ_SIZE: 16,
+};
+const K_UP = 1 << KEY.PREV, K_DOWN = 1 << KEY.NEXT, K_ENTER = 1 << KEY.OK;
+
+class Keys {
+  constructor(layout3 = true) {
+    this.layout = layout3 ? 3 : 4;
+    this.stable = 0; this.raw_last = 0; this.raw_since = 0;
+    this.down_at = new Array(KEY.COUNT).fill(0);
+    this.next_rep = new Array(KEY.COUNT).fill(0);
+    this.long_fired = 0;
+    this.now = 0;
+  }
+
+  /* 喂一次原始掩码，返回这一拍产生的逻辑事件 */
+  scan(raw, now) {
+    this.now = now;
+    if (this.layout === 3) raw &= (K_UP | K_DOWN | K_ENTER);
+    if (raw !== this.raw_last) { this.raw_last = raw; this.raw_since = now; }
+    const prev = this.stable;
+    if (raw !== prev && (now - this.raw_since) >= K.DEBOUNCE_MS) this.stable = raw;
+    const cur = this.stable;
+
+    const ev = [];
+    const bit = i => 1 << i;
+    for (let i = 0; i < KEY.COUNT; i++) {
+      if (this.layout === 3 && i === KEY.ENTER) { this._enter3(prev, cur, now, ev); continue; }
+      const b = bit(i);
+      const was = !!(prev & b), is = !!(cur & b);
+      const nav = (i === KEY.PREV || i === KEY.NEXT);
+      if (is && !was) {
+        this.down_at[i] = now; this.long_fired &= ~b;
+        if (nav) { ev.push({ key: i, kind: 'PRESS' }); this.next_rep[i] = now + K.REPEAT_MS; }
+      } else if (is && was) {
+        const held = now - this.down_at[i];
+        if (nav) {
+          if (now - this.next_rep[i] >= 0) {
+            ev.push({ key: i, kind: 'REPEAT' });
+            this.next_rep[i] = now + (held > 1500 ? K.REPEAT_RATE_MS / 2 : K.REPEAT_RATE_MS);
+          }
+        } else if (!(this.long_fired & b) && held >= K.LONG_MS) {
+          this.long_fired |= b; ev.push({ key: i, kind: 'LONG' });
+        }
+      } else if (!is && was) {
+        if (!nav && !(this.long_fired & b)) ev.push({ key: i, kind: 'PRESS' });
+      }
+    }
+    return ev;
+  }
+
+  _enter3(prev, cur, now, ev) {
+    const i = KEY.ENTER, b = 1 << i;
+    const was = !!(prev & b), is = !!(cur & b);
+    if (is && !was) { this.down_at[i] = now; this.long_fired &= ~b; }
+    else if (is && was) {
+      if (!(this.long_fired & b) && (now - this.down_at[i]) >= K.HOME_MS) {
+        this.long_fired |= b; ev.push({ key: KEY.BACK, kind: 'LONG' });
+      }
+    } else if (!is && was) {
+      if (this.long_fired & b) return;
+      ev.push({ key: (now - this.down_at[i]) >= K.BACK_MS ? KEY.BACK : KEY.OK, kind: 'PRESS' });
+    }
+  }
+
+  /* 按住进度 0..1（HUD 用），到终级后归零 */
+  hold(key, now) {
+    const b = 1 << key;
+    if (!(this.stable & b) || (this.long_fired & b)) return 0;
+    if (key === KEY.PREV || key === KEY.NEXT) return 0;
+    const full = (this.layout === 3 && key === KEY.ENTER) ? K.HOME_MS : K.LONG_MS;
+    return Math.min(1, (now - this.down_at[key]) / full);
+  }
+
+  holdMark(key) {
+    return (this.layout === 3 && key === KEY.ENTER) ? K.BACK_MS / K.HOME_MS : 0;
+  }
+}
+
+const keys = new Keys(true);
+let rawMask = 0;
+let keyLoop = 0;
+
+/* 回放模式下这三个手势干什么。镜像模式（M3）里这套映射整个不用 ——
+ * 事件原样进 LUMEN，由页面自己决定。这里的映射只为让"按下/长按"现在就能验。 */
+function onKeyEvents(evs) {
+  let stepped = false;
+  for (const e of evs) {
+    if (e.key === KEY.PREV && (e.kind === 'PRESS' || e.kind === 'REPEAT')) { step(-1); stepped = true; }
+    if (e.key === KEY.NEXT && (e.kind === 'PRESS' || e.kind === 'REPEAT')) { step(1); stepped = true; }
+    if (e.key === KEY.OK   && e.kind === 'PRESS') play();
+    /* 长按 400ms = 退一级 → 收起面板；长按 1200ms = 回主页 → 回第一帧 */
+    if (e.key === KEY.BACK && e.kind === 'PRESS') setSide(true);
+    if (e.key === KEY.BACK && e.kind === 'LONG') {
+      setSide(false);
+      if (state.files.length) selectFile(0);
+    }
+  }
+  if (stepped) syncHud();
+}
+
+function syncHud() {
+  const now = performance.now();
+  document.querySelectorAll('#hud .k').forEach(el => {
+    const k = el.dataset.k;
+    const idx = k === 'prev' ? KEY.PREV : k === 'next' ? KEY.NEXT : KEY.ENTER;
+    const bit = 1 << idx;
+    const down = !!(rawMask & bit) || !!(keys.stable & bit);
+    el.classList.toggle('on', down);
+    const p = keys.hold(idx, now);
+    el.querySelector('i').style.width = (p * 100).toFixed(1) + '%';
+  });
+}
+
+/* 只在有键按下时跑循环，松手就停 —— 空闲时不该有 60fps 的定时器烧 CPU。
+ *
+ * 停止条件只能看 rawMask 和 stable：一旦两者都归零，scan() 再也不可能
+ * 产生事件（事件全部由电平跳变或按住时长驱动）。**不要**把 long_fired
+ * 算进条件 —— C 版的 FSM 在长按触发后不清这一位（等下次按下才清），
+ * 照抄进 JS 会让循环永远停不下来。
+ */
+function pumpKeys() {
+  if (keyLoop) return;
+  const tick = () => {
+    const now = performance.now();
+    const evs = keys.scan(rawMask, now);
+    if (evs.length) onKeyEvents(evs);
+    syncHud();
+    if (rawMask === 0 && keys.stable === 0) {
+      keyLoop = 0;
+      return;
+    }
+    keyLoop = requestAnimationFrame(tick);
+  };
+  keyLoop = requestAnimationFrame(tick);
+}
+
+const KEYMAP = { ArrowUp: K_UP, ArrowLeft: K_UP, ArrowDown: K_DOWN, ArrowRight: K_DOWN, Enter: K_ENTER };
+
+addEventListener('keydown', e => {
+  if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
+  const b = KEYMAP[e.key];
+  if (b) {
+    if (!e.repeat) { rawMask |= b; pumpKeys(); }
+    e.preventDefault();
+    return;
+  }
+  if (e.key === ' ')   { play(); e.preventDefault(); }
+  if (e.key === 'Tab') { setSide(!document.body.classList.contains('side-off')); e.preventDefault(); }
+});
+addEventListener('keyup', e => {
+  const b = KEYMAP[e.key];
+  if (b) { rawMask &= ~b; pumpKeys(); e.preventDefault(); }
+});
+/* 失焦时按键抬起事件会丢，电平必须归零，否则会卡在"按住"状态里一直重复 */
+addEventListener('blur', () => { rawMask = 0; pumpKeys(); });
+
 /* ============================================================ 内置示例 */
 
 /* 现场生成一段合法的 SH1107 事务流：25 条初始化 + 16 页数据。
@@ -752,7 +1320,11 @@ document.getElementById('bNext').onclick = () => step(1);
 document.getElementById('bPlay').onclick = play;
 document.getElementById('fps').onchange = () => { if (state.playing) { play(); play(); } };
 
-document.getElementById('sScale').onchange = e => { scale = +e.target.value; fitCanvas(); render(state.panel); };
+document.getElementById('sScale').onchange = e => {
+  if (e.target.value === 'auto') { autoScale = true; }
+  else { autoScale = false; scale = +e.target.value; }
+  fitCanvas(); render(state.panel);
+};
 document.getElementById('cGrid').onchange = drawGrid;
 document.getElementById('cOnlyCmd').onchange = () => renderCmds(state.panel);
 document.getElementById('bReset').onclick = () => {
@@ -809,16 +1381,13 @@ addEventListener('drop', async e => {
   addFiles(files);
 });
 
-/* 键盘 */
-addEventListener('keydown', e => {
-  if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return;
-  if (e.key === 'ArrowLeft')  { step(-1); e.preventDefault(); }
-  if (e.key === 'ArrowRight') { step(1);  e.preventDefault(); }
-  if (e.key === ' ')          { play();   e.preventDefault(); }
-});
+/* 键盘在「按键电平」一节里统一处理（方向键/回车走 lm_input 移植，空格播放） */
 
 /* ============================================================ 启动 */
 
+/* 布局先恢复：改宽度和收起状态都会触发 fitCanvas，必须在 state 建好之后 */
+loadLayout();
+refreshRangeLabel();
 fitCanvas();
 render(state.panel);
 renderStat(state.panel);
