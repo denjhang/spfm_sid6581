@@ -76,6 +76,29 @@ static int ui_rot(void)
   return (int)lm_get(&s_ui.settings, S_ROTATION);
 }
 
+/* 换角度必须整屏重发。
+ *
+ * present() 只重画"逻辑页哈希变了"的页，而旋转是在**落盘那一步**才做的：
+ * 换了角度之后，面板上每一个像素都还停在旧角度上，可逻辑页一个都没变，
+ * 于是一页都不会重发。画面上于是混着两种朝向 —— 几条新写的字是正的，
+ * 状态栏和图标的另一半还是旧角度，看着就像"状态栏跑到中间、图标被切开"。
+ *
+ * 这个坑在 --walk 里看不到：walk_dump() 每次都强制 0xffff 整屏发，
+ * 正好把平时的脏页路径整个盖住。所以走查里另加了 WK_SNAP，专门在
+ * 切完角度之后、不做任何强制刷新，直接核对面板里到底是不是一帧完整的
+ * 新朝向。 */
+static void app_setting_changed(void *ctx, int id, int32_t old_v, int32_t new_v)
+{
+  (void)ctx;
+  (void)old_v;
+  (void)new_v;
+
+  if (id == S_ROTATION)
+    {
+      s_ui.force_full = true;
+    }
+}
+
 /****************************************************************************
  * 状态栏
  ****************************************************************************/
@@ -1129,7 +1152,7 @@ static uint32_t port_millis(void *ctx)
 enum
 {
   WK_HOME, WK_NEXT, WK_PREV, WK_OK, WK_BACK, WK_BACKLONG,
-  WK_DUMP, WK_CHECK, WK_END
+  WK_DUMP, WK_SNAP, WK_CHECK, WK_END
 };
 
 typedef struct
@@ -1220,18 +1243,25 @@ static const wstep_t g_walk[] =
   {  300, WK_OK,    "close sheet" },
   {  900, WK_CHECK, "sheet closed",               3, "Display", 0 },
 
-  /* Display: 4 Rotation —— 依次转 90 / 180 / 270 / 回 0，每一档都截一张。
-   * 截图脚本会自动把它转回逻辑方向，所以四张图应该和 0 度那张一模一样；
-   * 不一样就说明转置写错了。 */
+  /* Display: 4 Rotation —— 依次转 90 / 180 / 270 / 回 0。
+   *
+   * 每一步都做两件事：
+   *   WK_SNAP  不强制刷新，核对面板里此刻真的是完整的新朝向（判据）
+   *   WK_DUMP  整屏重发，留一张和 0 度可逐像素比的完整帧（证据）
+   * 只做 WK_DUMP 是验不出"换角度漏整屏重发"的，因为它自己就会补全。 */
   {  300, WK_NEXT,  "sel Rotation" },
   {  300, WK_OK,    "rotation -> 90" },
-  {  700, WK_DUMP,  "rot90 screenshot" },
+  {  500, WK_SNAP,  "rot90 panel as-is" },
+  {  300, WK_DUMP,  "rot90 screenshot" },
   {  300, WK_OK,    "rotation -> 180" },
-  {  700, WK_DUMP,  "rot180 screenshot" },
+  {  500, WK_SNAP,  "rot180 panel as-is" },
+  {  300, WK_DUMP,  "rot180 screenshot" },
   {  300, WK_OK,    "rotation -> 270" },
-  {  700, WK_DUMP,  "rot270 screenshot" },
+  {  500, WK_SNAP,  "rot270 panel as-is" },
+  {  300, WK_DUMP,  "rot270 screenshot" },
   {  300, WK_OK,    "rotation -> 0" },
-  {  700, WK_DUMP,  "rot0 screenshot again" },
+  {  500, WK_SNAP,  "rot0 panel as-is" },
+  {  300, WK_DUMP,  "rot0 screenshot again" },
 
   {  300, WK_BACK,  "BACK -> Settings" },
   {  900, WK_CHECK, "settings again",             2, "Settings", 0 },
@@ -1320,7 +1350,27 @@ static void walk_log(const char *fmt, ...)
   fflush(stdout);
 }
 
+static void walk_shoot(int force);
+
 static void walk_dump(void)
+{
+  walk_shoot(1);
+}
+
+/* 不做任何强制刷新的快照：只读旁路缓冲，看面板里**此刻真的是什么**。
+ *
+ * walk_dump 每次都强制整屏发（为了得到完整的一帧），这正好把平时的脏页
+ * 路径盖住 —— 换旋转角度的那个 bug 就是这样在走查里活了很久：整屏强制
+ * 一刷，混着两种朝向的画面立刻被覆盖成正的。所以切完角度要额外做一次
+ * WK_SNAP，既不发全屏也不改状态，只核对面板内容。 */
+static void walk_snap(void)
+{
+  walk_shoot(0);
+}
+
+/* 走查的关键屏截图。force=1 时先整屏重发再取旁路，得到完整一帧；
+ * force=0 时只取当前旁路，用来验证"不强制刷新会怎样"。 */
+static void walk_shoot(int force)
 {
   /* 截的是**总线旁路**，不是帧缓冲。
    *
@@ -1352,9 +1402,13 @@ static void walk_dump(void)
    * 为什么必须整屏发：平时是脏页刷新，没变的页根本不上总线，旁路里还是
    * 上一次的内容，直接截会得到半新半旧的图。 */
   /* 录制这一屏的原始 I2C 事务，给上位机从机模拟器回放用 */
-  sh1107_trace_begin();
-  sh1107_flush_pages(fb, 0xffff, ui_rot());   /* 16 页全发；0xff 只覆盖上半屏 */
-  sh1107_trace_end();
+  if (force)
+    {
+      sh1107_trace_begin();
+      sh1107_flush_pages(fb, 0xffff, ui_rot());   /* 16 页全发 */
+      sh1107_trace_end();
+    }
+
   sh1107_wire_snapshot(wire, &valid);
 
   snprintf(path, sizeof(path), WALK_SHOT "%02d", s_walk_shots);
@@ -1442,11 +1496,25 @@ static void walk_dump(void)
              s_walk_shots, path, valid, (unsigned long)digest,
              (unsigned long)fbd, stale, (int)sh1107_suspended(),
              sh1107_errors());
+
+    /* 不强制刷新的快照必须 stale=0。
+     *
+     * 这条是整个旋转功能唯一真正的判据：它证明"面板里现在这一帧是完整的
+     * 新朝向"，而不是混着旧角度的一半。强制刷新的 walk_dump 永远 stale=0，
+     * 所以它验不出换角度漏整屏重发这个 bug。 */
+    if (!force && stale != 0)
+      {
+        s_walk_bad++;
+        walk_log("FAIL: snap stale=%d, panel not fully at rot %d",
+                 stale, ui_rot());
+      }
   }
 
   /* 每张截图附一份原始事务流 /WTRACE00 .. 。
    * 上位机 simulator.py 直接吃这个文件，按协议自己解析命令和数据，
-   * 不依赖 MCU 算好的位图 —— 这样"模拟器"才是真的从机模拟。 */
+   * 不依赖 MCU 算好的位图 —— 这样"模拟器"才是真的从机模拟。
+   * 不强制刷新的快照没有新事务，跳过。 */
+  if (force)
   {
     uint16_t n = 0;
     const uint8_t *trace = sh1107_trace_data(&n);
@@ -1532,6 +1600,7 @@ static void walk_tick(void)
    * 整个脚本就和小键盘对不上了 —— 之前 walk 中途"退了两层"就是这么来的。
    * 所以按键必须等画面落定。 */
   if (s_ui.tr.active && g_walk[s_walk_i].act != WK_DUMP &&
+      g_walk[s_walk_i].act != WK_SNAP &&
       g_walk[s_walk_i].act != WK_CHECK &&
       g_walk[s_walk_i].act != WK_END)
     {
@@ -1578,6 +1647,7 @@ static void walk_tick(void)
       case WK_BACK:     lm_ui_post(&s_ui, LM_KEY_BACK, LM_PRESS); break;
       case WK_BACKLONG: lm_ui_post(&s_ui, LM_KEY_BACK, LM_LONG);  break;
       case WK_DUMP:     walk_dump(); break;
+      case WK_SNAP:     walk_snap(); break;
 
       case WK_CHECK:
         {
@@ -2096,6 +2166,7 @@ int main(int argc, char **argv)
   port.key_layout   = LM_LAYOUT_3KEY;
 
   lm_ui_init(&s_ui, &port, g_defaults, S_COUNT);
+  lm_subscribe(&s_ui.settings, app_setting_changed, NULL);
 
   /* --rot=NN 要在 lm_ui_start 之前写进设置：start 会立刻唤醒并整屏刷新，
    * 晚一步就会先按 0 度画一帧再翻过来，看得出跳一下。 */

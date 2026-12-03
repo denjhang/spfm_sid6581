@@ -31,6 +31,9 @@ static int s_fd = -1;
 static int s_errors;
 static bool s_suspended;
 static uint32_t s_retry_ms;
+static int s_fails;          /* 连续失败的重试探路轮数 */
+static bool s_recovering;    /* 正在做深度恢复，期间绕过熔断 */
+static bool s_need_full;     /* 深度恢复把 GRAM 清了，下一帧必须整屏重发 */
 
 /* 总线旁路记录。
  *
@@ -343,6 +346,11 @@ int sh1107_suspended(void)
   return s_suspended ? 1 : 0;
 }
 
+int sh1107_fail_streak(void)
+{
+  return s_fails;
+}
+
 /* 参考代码的 25 条初始化命令，顺序一致 */
 static const uint8_t g_init[] =
 {
@@ -388,6 +396,47 @@ int sh1107_open(void)
   return 0;
 }
 
+/* 深度恢复：把面板当成刚上电重新初始化一遍。
+ *
+ * 普通熔断（flush_guard）只是"停一秒再试"，它假设总线自己会好。但静电
+ * 打一下、面板供电瞬间塌陷之后，面板内部的电荷泵和 GRAM 状态都可能乱，
+ * 这时候继续按脏页刷新只会一直失败 —— 表现就是"画面定住了再也不动"。
+ *
+ * 这里做三件事：重发 25 条初始化命令（相当于 0xAE → 配置 → 0xAF）、
+ * 清 GRAM、把错误计数和熔断状态全部归零。调用方拿到 0 之后应该置
+ * force_full 让下一帧整屏重发。
+ *
+ * 返回 0 表示恢复后总线是通的（至少最后一条命令发出去了）。 */
+int sh1107_recover(void)
+{
+  size_t i;
+
+  if (s_fd < 0 && sh1107_open() < 0)
+    {
+      return -1;
+    }
+
+  s_recovering = true;
+  s_errors     = 0;
+
+  for (i = 0; i < sizeof(g_init); i++)
+    {
+      txn2(0x00, g_init[i]);
+    }
+
+  sh1107_clear();
+
+  s_suspended  = false;
+  s_fails      = 0;
+  s_recovering = false;
+
+  /* 重初始化把 GRAM 清了，下一帧必须整屏重发，否则屏上是黑的。
+   * 这里不依赖调用方记得置 force_full —— flush 自己认这个标志。 */
+  s_need_full  = true;
+
+  return s_errors == 0 ? 0 : -1;
+}
+
 void sh1107_close(void)
 {
   if (s_fd >= 0)
@@ -431,20 +480,23 @@ static uint32_t now_ms(void)
   return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
 
-/* 只写 pages 位掩码里点到的页。整页 128 字节写满，一次定位。
+/* 总线熔断 + 三级退避。
  *
- * 失败 3 次就暂停写入：I2C 一旦进入"每笔都等满 20 ms 看门狗"的状态，
- * 一页 16 笔 × 20 ms = 320 ms，整屏 16 页 5 秒，看上去就是应用死了，
- * 而实际上主循环还在转。
+ * I2C 一旦进入"每笔都等满 20 ms 看门狗"的状态，一页 16 笔 × 20 ms = 320 ms，
+ * 整屏 16 页 5 秒，看上去就是应用死了，而实际上主循环还在转。
  *
- * **暂停必须是暂停，不能永久锁死。** 早先这里写成一旦 s_errors>=3 就永远
- * return，结果只要开机阶段碰到一次瞬时错误，这一整次运行就再也不写屏了：
- * 应用活着、屏幕定在最后一帧，从外面看就是"卡死"。现在改成停 1 秒之后
- * 放行一次试探，坏的总线最多让画面变卡，不会变哑。 */
-/* 总线熔断：一笔失败三次就暂停 1 秒，之后放行一次试探。
+ * **熔断必须是"暂停"而不是"锁死"。** 早先这里写成一旦 s_errors>=3 就永远
+ * return，结果开机阶段碰到一次瞬时错误，这一整次运行就再也不写屏了：
+ * 应用活着、屏幕定在最后一帧，从外面看就是"卡死"。
  *
- * 暂停必须是暂停，不能永久锁死（见下面 flush 的旧注释）。返回 1 表示
- * 这一轮不该继续写。 */
+ * 三级响应（s_fails = 连续探测失败的轮数）：
+ *
+ *   1 轮    停 1 秒再试                    瞬时干扰
+ *   2 轮    停 3 秒再试                    线还在抖
+ *   >=3 轮  整片重新初始化 + 清屏 + 整屏重发   面板内部状态乱了
+ *
+ * 计数在"这一轮真的写出去了"时清零，所以偶发错误永远不会累积到深度恢复。
+ */
 static int flush_guard(void)
 {
   if (s_errors < 3)
@@ -454,11 +506,18 @@ static int flush_guard(void)
 
   s_suspended = true;
   s_retry_ms  = now_ms();
+
+  if (s_fails < 3)
+    {
+      s_fails++;
+    }
+
   return 1;
 }
 
 void sh1107_flush_pages(const uint8_t *fb, uint16_t pages, int rot)
 {
+  static const uint16_t backoff_ms[] = { 1000, 3000, 3000 };
   uint8_t tmp[OLED_COLS];
   int p;
   int q;
@@ -468,15 +527,34 @@ void sh1107_flush_pages(const uint8_t *fb, uint16_t pages, int rot)
       return;
     }
 
-  if (s_suspended)
+  /* 深度恢复把 GRAM 清了，这一帧无论 pages 说什么都得整屏重发。 */
+  if (s_need_full)
     {
-      if ((uint32_t)(now_ms() - s_retry_ms) < 1000u)
+      s_need_full = false;
+      pages       = 0xffff;
+    }
+
+  if (s_suspended && !s_recovering)
+    {
+      int idx = s_fails < 1 ? 0 : (s_fails > 3 ? 2 : s_fails - 1);
+
+      if ((uint32_t)(now_ms() - s_retry_ms) < backoff_ms[idx])
         {
           return;
         }
 
-      s_suspended = false;
-      s_errors    = 0;
+      if (s_fails >= 3)
+        {
+          /* 连续三轮都失败：不能只"再试一次"了，面板的电荷泵/GRAM 状态
+           * 可能已经乱了。整片重初始化，调用方会在下一次 tick 看到
+           * force_full 并整屏重发。 */
+          sh1107_recover();
+        }
+      else
+        {
+          s_suspended = false;
+          s_errors    = 0;
+        }
     }
 
   switch (rot)
@@ -516,7 +594,7 @@ void sh1107_flush_pages(const uint8_t *fb, uint16_t pages, int rot)
 
                     if (flush_guard())
                       {
-                        return;
+                        goto done;
                       }
 
                     q = q0 + 1;
@@ -547,14 +625,14 @@ void sh1107_flush_pages(const uint8_t *fb, uint16_t pages, int rot)
 
                     if (flush_guard())
                       {
-                        return;
+                        goto done;
                       }
 
                     q = q0 - 1;
                   }
               }
           }
-        return;
+        break;
 
       case 180:
         /* 整页落到对面一页，页号与 bit 顺序都反了；掩码仍然精确。 */
@@ -571,10 +649,10 @@ void sh1107_flush_pages(const uint8_t *fb, uint16_t pages, int rot)
 
             if (flush_guard())
               {
-                return;
+                goto done;
               }
           }
-        return;
+        break;
 
       default:
         for (p = 0; p < OLED_PAGES; p++)
@@ -589,9 +667,17 @@ void sh1107_flush_pages(const uint8_t *fb, uint16_t pages, int rot)
 
             if (flush_guard())
               {
-                return;
+                goto done;
               }
           }
-        return;
+        break;
+    }
+
+done:
+  /* 这一轮真的写出去了就把连续失败计数清零 —— 熔断必须能自愈，
+   * 否则攒够三次就永远走深度恢复那条路。 */
+  if (s_errors < 3)
+    {
+      s_fails = 0;
     }
 }
