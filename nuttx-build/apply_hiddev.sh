@@ -194,6 +194,12 @@ fi
 echo "==> keeping the onboard LED dark"
 python3 "$PATCH/boards/arm/rp23xx/ledoff_patch.py"
 
+echo "==> bounding the I2C FIFO waits (a stuck slave must not hang the CPU)"
+python3 "$PATCH/boards/arm/rp23xx/rp23xx_i2c_fifo_bound.py"
+
+echo "==> auto-starting the UI after enumeration + reset forensics"
+python3 "$PATCH/boards/arm/rp23xx/rp23xx_ui_autostart.py"
+
 echo "==> registering in Make.defs"
 if ! grep -q 'CONFIG_USBHIDDEV' "$NUTTX/drivers/usbdev/Make.defs"; then
     python3 - "$NUTTX/drivers/usbdev/Make.defs" <<'PY'
