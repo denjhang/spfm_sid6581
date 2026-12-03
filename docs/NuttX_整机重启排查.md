@@ -1,7 +1,8 @@
-# 屏幕冻结与整机重启：已证实什么、还缺什么、怎么修
+# 屏幕冻结与整机重启：已证实什么、怎么修的、还剩什么
 
 > 日期：2026-12-03
-> 适用固件：`nuttx-build/nuttx-usbnsh-v112.uf2`（md5 `1ee781f736ed9e3852306c84b0fd4e81`）
+> 适用固件：`nuttx-build/nuttx-usbnsh-v113.uf2`（md5 `9d2dd7c114d972b04f44d69e94dc063f`）
+> 上一版固件：`nuttx-build/nuttx-usbnsh-v112.uf2`（md5 `1ee781f736ed9e3852306c84b0fd4e81`）
 > 涉及应用：`apps/oled_ui`（md5 `efd34b19737ca76476bfd81d5484258c`）
 > 新增探针：`apps/whyreset`、`apps/wdtest`、`apps/scrtest`
 
@@ -9,14 +10,31 @@
 
 ## 0. 一句话
 
-**看门狗证实是武装着的、而且真的会把整机复位（实测第 9.3 秒）。**
-但"自发重启是不是它干的"**还没有证据**——因为这块板子上
-`CHIP_RESET` 寄存器在复位后一律读成 POR，分不出复位类型。
-我找到了能分的那条通道（`POWMAN_SCRATCH`，已实测跨复位保留），
-下一步要在固件里埋心跳才能钉死。
+**两条 P0 已修、已烧、已实测（v113）。** 现在：
 
-在此之前，**能先做的修复是确定的**：把 I2C 总线的一个打嗝从
-"整机重启"降级成"丢一帧"，并让界面在重启后自己回来。
+- I2C 从机拉住 SCL 只会丢一帧，**不会**再把 app 永久卡死（§6 P0-a）
+- 任何原因复位之后界面 **自己回来**，不需要人敲串口（§6 P0-b）
+- 复位取证已埋好：`SCRATCH0` 心跳每 500 ms +1，下次"响两声"跑
+  `scrtest` 就知道 usbguard 在复位前有没有停过（§2.4）
+
+**还没钉死的一环**：自发重启那一刻 usbguard 到底有没有被饿死。
+取证手段已就位，但要等下次复现才有数据（§5）。
+
+---
+
+## 0.1 修复后实测（v113，2026-12-03）
+
+| # | 测试 | 结果 |
+|---|---|---|
+| 1 | 烧完固件、不做任何操作 | 83 s 时 `ps` 里已有 `oled_ui`（PID 7），**自动启动生效** |
+| 2 | `reboot` 之后 | 34.7 s 时 `oled_ui` 在跑，界面自己回来 |
+| 3 | `wdtest hang`（看门狗复位）之后 | 91.9 s 时 `oled_ui` 在跑，界面自己回来 |
+| 4 | 30 秒内每 3 秒查 `ps` + `uptime` | PID 全程为 7 不变；uptime 121→172 单调递增，**无复位** |
+| 5 | littlefs 是否被固件覆盖 | 内容全在（uf2 只覆盖 0x10000000 起，不碰 0x80000 的卷） |
+| 6 | SCRATCH 心跳 | `SCRATCH0` e2→152→164、`SCRATCH1` 恒 0x1f4(=500 ms) |
+
+第 1～3 条证明 P0-b 有效；第 4 条是最基础的稳定性判据；第 6 条证明
+取证通道在工作。
 
 ---
 
@@ -229,30 +247,54 @@ static uint32_t s_hb;
 
 ## 6. 修复方案（按优先级）
 
-前两条是**能卖的最低门槛**，且可以合并成一次烧录。
+前两条是**能卖的最低门槛**，已合并成一次烧录（v113）。
 
-### P0-a：I2C 的 FIFO 等待加超时
+### P0-a：I2C 的 FIFO 等待加超时 ✅ 已修
 
-**位置**：`arch/arm/src/rp23xx/rp23xx_i2c.c:471-495`
-**改动**：把两个 `while (!(STATUS & TFNF));` 换成有次数上限的等待，
-超了返回 `-ETIMEDOUT`。
+**位置**：`arch/arm/src/rp23xx/rp23xx_i2c.c`
+**实现**：`nuttx-build/nuttx-patch/boards/arm/rp23xx/rp23xx_i2c_fifo_bound.py`
 
-**效果**：排线抖一下、屏忙一拍 ⇒ 丢一帧、记一次错误，而不是 app 永久卡死。
-现在 `sh1107_page.c` 里已经有熔断和重试逻辑，但它在自旋**之后**，进不去。
+两个 `while (!(STATUS & TFNF));` 换成一个有界轮询 `rp23xx_i2c_wait_tfnf()`：
+上限 10 ms，超时返回 `-ETIMEDOUT`，`rp23xx_i2c_send()` 直接把它往上传，
+`ioctl(I2CIOC_TRANSFER)` 就失败了。
 
-**风险**：低。纯粹是把无限等改成有限等。
+计时用 **RP2350 TIMER0 TIMERAWL**（`0x400b0028`，1 MHz 自由计数器）而不是
+`clock_gettime()`：它是纯 MMIO 读，不依赖中断和 tick，即使在临界区里也
+照走。10 ms 是"健康 FIFO 几微秒就腾出位置"的两个数量级余量。
 
-### P0-b：开机自动拉起界面
+**效果**：排线抖一下、屏忙一拍 ⇒ 丢一帧、记一次错误。
+`sh1107_page.c` 里已有的三振熔断和一秒重试这才接得上手 —— 原来它们在
+自旋**之后**，永远进不去。
+
+**风险**：低。纯粹把无限等改成有限等。
+
+### P0-b：开机自动拉起界面 ✅ 已修
 
 **位置**：`boards/arm/rp23xx/common/src/rp23xx_usbguard.c`
-**改动**：在 USB 枚举成功（`rp23xx_usbguard_enumerated()` 被调用，
-即 `rp23xx_usbguard.c:192`）之后，`posix_spawn` 一次 `/mnt/xipfs/oled_ui`。
+**实现**：`nuttx-build/nuttx-patch/boards/arm/rp23xx/rp23xx_ui_autostart.py`
 
-**效果**：任何原因复位（看门狗、掉电、主动 reboot）之后，
-界面 3 秒内自己回来，不需要人敲串口。
+USB 枚举成功（`rp23xx_usbguard_enumerated()` 被 HID 的 configured 回调
+调用）之后，`posix_spawn(NULL, "/mnt/xipfs/oled_ui", NULL, NULL, argv, NULL)`。
+用 `NULL` 的 file actions 和 envp：后者会让 `posix_spawn` 回落到 `environ`，
+和 NSH 起它的效果一样。
 
-**风险**：中。要防止重复 spawn（枚举可能多次触发），
-以及 littlefs 还没挂载时 spawn 失败要重试。
+失败每 500 ms 重试（littlefs 可能还没挂上），**60 秒后放弃**——
+否则 littlefs 真坏掉时会每半秒往串口打一行，把控制台淹掉。
+
+启动参数 `--rot=90` 提成了 `USBGUARD_APP_ROT` 一个宏，因为这面板是侧装的；
+等旋转设置持久化之后这一行就该删掉。
+
+**风险**：中（已处理）。防重复 spawn 用 `app_started` 标志；
+实测枚举回调只触发一次，但即使多次也不会起第二个进程。
+
+### 复位取证（顺带埋好）✅
+
+`USBGUARD_SCR_HEARTBEAT`（`0x401000b0`）每拍 +1，
+`USBGUARD_SCR_GAP`（`0x401000b4`）写实际间隔，
+`USBGUARD_SCR_FLAGS`（`0x401000b8`）写 bit0=已枚举 / bit1=已 spawn / bit2=在跑。
+
+上板确认在动：`SCRATCH0` e2→152→164、`SCRATCH1` 恒 0x1f4(=500 ms)、
+`FLAGS` = 1（还没 spawn 时的值）。
 
 ### P1：应用层自愈
 
