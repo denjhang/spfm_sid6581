@@ -27,6 +27,7 @@ set(COMMON_INCLUDES
     ${CMAKE_SOURCE_DIR}/src/file_browser
     ${CMAKE_SOURCE_DIR}/src/panels
     ${CMAKE_SOURCE_DIR}/src/oled
+    ${CMAKE_SOURCE_DIR}/src/mirror
     ${CMAKE_SOURCE_DIR}
 )
 
@@ -123,6 +124,9 @@ set(APP_SOURCES
     src/panels/panel_model.c
     src/panels/debug_panels.cpp
     src/panels/input_panel.cpp
+    src/panels/replay_panel.cpp
+    src/panels/mirror_panel.cpp
+    src/mirror/mirror_client.cpp
     src/core/host_dropfiles.cpp
     src/core/png_write.c
 )

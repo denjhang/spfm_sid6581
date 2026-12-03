@@ -24,6 +24,9 @@
 #include "panels/panel_replay.h"
 #include "panels/debug_panels.h"
 #include "panels/input_panel.h"
+#include "panels/replay_panel.h"
+#include "panels/mirror_panel.h"
+#include "mirror/mirror_client.h"
 #include "oled/host_enc.h"
 #include "oled/host_oled_ui.h"
 
@@ -50,26 +53,10 @@ static void RenderOledWindow() {
     // ---- Left pane：回放时给旋转控制，live 时给旋钮/SW ----
     ImGui::BeginChild("LeftPane", ImVec2(300, 0), true);
 
-    if (PanelReplay::IsLoaded()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "REPLAY mode");
-        ImGui::TextWrapped("%s", PanelReplay::FileName());
-        ImGui::Spacing();
-
-        int rot = PanelReplay::Rotation();
-        ImGui::Text("Recorded rotation");
-        if (ImGui::RadioButton("0", rot == 0))    { PanelReplay::SetRotation(0); }
-        ImGui::SameLine();
-        if (ImGui::RadioButton("90", rot == 90))  { PanelReplay::SetRotation(90); }
-        ImGui::SameLine();
-        if (ImGui::RadioButton("180", rot == 180)) { PanelReplay::SetRotation(180); }
-        ImGui::SameLine();
-        if (ImGui::RadioButton("270", rot == 270)) { PanelReplay::SetRotation(270); }
-
-        ImGui::Spacing();
-        if (ImGui::Button("Back to LIVE", ImVec2(-1, 0))) {
-            PanelReplay::Unload();
-            LogPanel::Add("replay unloaded, back to live");
-        }
+    if (MirrorClient::IsOpen()) {
+        MirrorPanel::Render();
+    } else if (PanelReplay::IsLoaded()) {
+        ReplayPanel::Render();
     } else {
         InputPanel::Render();
     }
@@ -271,6 +258,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         // 键盘灌进编码器替身（旋钮格数 / SW 电平）
         InputPanel::PumpKeyboard();
 
+        // 实时镜像：抽干串口并解析帧包
+        if (MirrorClient::IsOpen()) {
+            MirrorClient::Poll();
+        }
+
+        // 回放播放定时器（h5 的 play() + fps）
+        {
+            static double lastT = 0.0;
+            double now = (double)GetTickCount64() / 1000.0;
+            double dt = (lastT > 0.0) ? (now - lastT) : 0.0;
+            if (dt > 0.25) dt = 0.25;   // 窗口被拖住时别一次跳太多
+            lastT = now;
+            ReplayPanel::Tick(dt);
+        }
+
         // ===== DockSpace host window（照抄第 241-303 行）=====
         ImGuiViewport* viewport = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(viewport->WorkPos);
@@ -327,6 +329,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
+    MirrorClient::Close();
     host_oled_ui_stop();
     ImGui::DestroyContext();
     CleanupDeviceD3D();

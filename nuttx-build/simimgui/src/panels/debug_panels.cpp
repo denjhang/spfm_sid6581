@@ -10,6 +10,7 @@
 
 #include "debug_panels.h"
 #include "panel_replay.h"
+#include "mirror/mirror_client.h"
 
 #include "imgui/imgui.h"
 #include "core/log_panel.h"
@@ -200,8 +201,35 @@ static void RenderDiffPanel()
 
 // ===== 入口 =====
 
+// 镜像模式下只显示串口统计（寄存器/命令流是 .bin 解析出来的，
+// 实时流里没有这些中间量）
+static void RenderMirrorInfo()
+{
+    ImGui::Text("Live Mirror");
+    ImGui::Separator();
+    ImGui::Text("port    %s", MirrorClient::PortName());
+    ImGui::Text("baud    %d", MirrorClient::Baud());
+    ImGui::Spacing();
+    ImGui::Text("frames  %u", MirrorClient::Frames());
+    ImGui::Text("bad     %u", MirrorClient::BadPackets());
+    ImGui::Text("dropped %u", MirrorClient::Drops());
+    ImGui::Spacing();
+    ImGui::Text("rot     %d", MirrorClient::Rotation());
+    ImGui::Text("power   %s", MirrorClient::DisplayOn() ? "on" : "off");
+
+    if (!MirrorClient::HaveFrame()) {
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.4f, 1.0f), "no frame yet");
+    }
+}
+
 void Render()
 {
+    if (MirrorClient::IsOpen()) {
+        RenderMirrorInfo();
+        return;
+    }
+
     if (ImGui::BeginTabBar("##debugtabs")) {
         if (ImGui::BeginTabItem("面板")) {
             RenderStatTable();

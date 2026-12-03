@@ -12,6 +12,9 @@ MAINSRC   = oled_ui.c
 
 CSRCS  = sh1107_page.c
 CSRCS += enc.c
+# 实时镜像：每帧把画面打成 2058 字节的包从 /dev/ttyGS0 发出去。
+# 协议定义在 simimgui/src/mirror/mirror_proto.h（PC 端同一份）。
+CSRCS += mirror_stream.c
 
 # LUMEN（core + widget + fonts）
 CSRCS += vendor/core/lm_anim.c
@@ -46,6 +49,8 @@ CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/vendor/core
 CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/vendor/widget
 CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/vendor/fonts
 CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/vendor/u8g2
+# 实时镜像协议头（mirror_proto.h）与 PC 端共用同一个文件，不复制
+CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/../../../../../simimgui/src/mirror
 CFLAGS += -DLM_USER_CONFIG
 CFLAGS += -fsingle-precision-constant
 

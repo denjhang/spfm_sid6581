@@ -1,15 +1,19 @@
-// panel_replay.h - 把 .bin 文件（板上录的 WTRACE 原始事务流）回放进面板模型
+// panel_replay.h - .bin（板上 WTRACE 原始事务流）载入 + 回放
 //
-// 这是 simh5 里「载入 WTRACE*.BIN」那条路径的 PC 版：
-//   1. 读文件
-//   2. pm_feed 逐段解析（[len][bytes]，0x40 开头是 GRAM 数据，否则是命令）
-//   3. 面板模型自己维护 page/col/起始行/段重映射
+// 对应 simh5/index.html 的「载入」一节，逐项对齐：
 //
-// **旋转角是必须的**：WTRACE 录的是**面板**坐标下的事务流，而 WSHOT 存的是
-// **逻辑**帧（永远是正的）。WALKLOG 里那段 rot0/90/180/270 的走查证明了两者
-// 的关系 —— 实测 24 对 trace/shot，只要把旋转角带上，全部 0 差异：
-//   WTRACE14 → rot 90、WTRACE16 → rot 180、WTRACE18 → rot 270，其余全是 0。
-// 所以回放时要用和录制时相同的角度做一次反变换，屏幕上才是"当时人看到的画面"。
+//   h5                              →  这里
+//   ---------------------------------------------------------------
+//   addFiles() 多个 .bin 进列表      →  Add(path)
+//   state.files / rebuildFileList()  →  Count() / NameAt() / SizeAt()
+//   selectFile(i)                    →  Select(i) / Selected()
+//   step(-1) / step(1)               →  Step(d)
+//   play() + fps 定时器              →  SetPlaying() / Tick(dt)
+//   bDemo → demoBuf()                →  AddDemo()
+//
+// 注意 h5 里每个文件是独立 `new Panel()` + `feed(bytes)`，所以列表里
+// 每一份都保留**自己的**解析结果，来回切换不用重新喂。这里同样如此：
+// 每个 entry 存自己的 pm_t（9 KB 一份，24 个文件也就 220 KB）。
 
 #ifndef PANEL_REPLAY_H
 #define PANEL_REPLAY_H
@@ -18,27 +22,47 @@
 
 namespace PanelReplay {
 
-// 载入 .bin 并回放。成功返回 true，失败时 err 里带原因。
-bool Load(const char *path, std::string *err);
+// ===== 载入列表（对应 h5 的 state.files）=====
 
-// 卸载（回到 live 模式）
-void Unload();
+// 追加一个 .bin 文件并选中它。已存在同路径则只切换过去。
+bool Add(const char *path, std::string *err);
+
+// 生成 h5 的 DEMO.BIN（25 条初始化 + 16 页竖纹图案）并选中
+void AddDemo();
+
+int  Count();
+const char *NameAt(int i);
+unsigned    SizeAt(int i);
+
+int  Selected();
+void Select(int i);
+
+// 前后翻（自动绕回，和 h5 的 step() 一样）
+void Step(int d);
+
+// ===== 播放（对应 h5 的 play() + fps）=====
+
+void SetPlaying(bool playing);
+bool IsPlaying();
+void SetFps(int fps);
+int  Fps();
+
+// 每帧调一次（dt 秒）。按 fps 到点就 Step(+1)。
+void Tick(double dt);
+
+// ===== 当前选中的那一份 =====
 
 bool IsLoaded();
+void Unload();           // 清空整个列表并回到 live
 
-// 逻辑像素（0/1）。录制时的旋转角由 SetRotation 指定。
-int Pixel(int x, int y);
+int  Pixel(int x, int y);
 
 void SetRotation(int rot);   // 0 / 90 / 180 / 270
 int  Rotation();
 
-// 状态文字（段数 / 数据字节 / 命令字节）
 const char *StatusLine();
 
-// 文件名
-const char *FileName();
-
-// ===== 面板寄存器状态（对应 h5 的 renderStat）=====
+// ===== 面板寄存器状态（对应 h5 renderStat）=====
 
 struct PanelStat {
     int on;
@@ -62,24 +86,19 @@ struct PanelStat {
 
 void GetStat(PanelStat *out);
 
-// ===== 命令流（对应 h5 的 renderCmds）=====
-//
-// 返回条目数；第 i 条通过 out 填：
-//   isCmd=1 → bytes 里是 n 个命令字节
-//   isCmd=0 → page/col/n 是那一段 GRAM 数据
+// ===== 命令流（对应 h5 renderCmds）=====
+
 int TraceCount();
 void TraceAt(int i, int *isCmd, int *page, int *col, int *n,
              const unsigned char **bytes);
 
-// ===== 对拍（对应 h5 的 diffCurrent）=====
-//
-// 载入一份 WSHOTnn.txt 作为参考帧。成功返回 1。
-int LoadReference(const char *path, std::string *err);
+// ===== 对拍（对应 h5 diffCurrent）=====
+
+int  LoadReference(const char *path, std::string *err);
 void ClearReference();
 bool HasReference();
 const char *ReferenceName();
 
-// 执行对拍，把结果写进 out 并返回 1（无参考帧时返回 0）。
 int Diff(int *total, int *outside, int marks[][2], int cap);
 
 } // namespace PanelReplay

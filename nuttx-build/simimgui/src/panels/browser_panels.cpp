@@ -57,7 +57,9 @@ static void OnFileSelected(const char *path)
     std::string err;
 
     if (EndsWithNoCase(path, "bin")) {
-        if (PanelReplay::Load(path, &err)) {
+        // 用 Add 而不是 Load：h5 的语义是"追加到列表然后切过去"，
+        // 这样 < > 和 Play 能在多个 .bin 之间翻
+        if (PanelReplay::Add(path, &err)) {
             LogPanel::Add("replay: %s", path);
         } else {
             LogPanel::Add("replay failed: %s (%s)", path, err.c_str());

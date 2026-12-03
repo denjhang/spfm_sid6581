@@ -50,6 +50,18 @@ nuttx-build/simimgui/
 直接往 draw list 里铺矩形，整数倍放大（`fitScale()` 取整）。和 h5 的
 `render()` 一致：一个源像素 = N×N 个屏幕像素，硬边。
 
+## 2.1 三种数据源（优先级从高到低）
+
+| 模式 | 数据从哪来 | 要板子 | 要重烧 |
+|---|---|---|---|
+| **MIRROR** | 串口每帧 2060 字节的包 | 要 | 要（`mirror_stream.c`） |
+| REPLAY | `.bin`（WTRACE 原始事务流） | 不要 | 不要 |
+| LIVE | PC 上跑同一份 `oled_ui.c` | 不要 | 不要 |
+
+MIRROR 接上之后屏幕面板显示的就是**板子上的实时画面**，右侧换成串口统计
+（frames / bad pkt / dropped / rot）。协议和板端接法见
+[实时镜像协议.md](实时镜像协议.md)。
+
 ## 3. 已验证
 
 | 项 | 结果 |

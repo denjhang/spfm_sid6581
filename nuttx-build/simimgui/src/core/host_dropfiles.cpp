@@ -62,7 +62,7 @@ int host_dropfiles_handle(WPARAM wParam)
         }
 
         if (ends_with_no_case(path, "bin")) {
-            if (PanelReplay::Load(path, &err)) LogPanel::Add("drop: replay %s", path);
+            if (PanelReplay::Add(path, &err)) LogPanel::Add("drop: replay %s", path);
             else                               LogPanel::Add("drop failed: %s", err.c_str());
         } else if (ends_with_no_case(path, "txt")) {
             if (PanelReplay::LoadReference(path, &err)) LogPanel::Add("drop: reference %s", path);

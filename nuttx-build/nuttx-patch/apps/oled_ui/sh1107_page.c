@@ -22,6 +22,7 @@
 
 #include "enc.h"
 #include "sh1107_page.h"
+#include "mirror_stream.h"
 
 #define OLED_ADDR   0x3c
 #define OLED_COLS   128
@@ -674,6 +675,16 @@ void sh1107_flush_pages(const uint8_t *fb, uint16_t pages, int rot)
     }
 
 done:
+  /* 实时镜像：把这一帧整幅发出去。
+   *
+   * 放在 done 之后（熔断跳过来的地方）是故意的 —— 即使 I2C 挂了，
+   * 也要让 PC 端看到"画面停在最后一帧"，那本身就是诊断信息：
+   * 屏上不动的同一时刻 PC 端也不动，就能确认主板全会（不是 UI 卡）。
+   *
+   * 这里传的是**整幅 fb** 而不是脏页：协议是整帧自愈的，
+   * 发脏页反而要在 PC 端维护状态、丢一个包就永久花屏。 */
+  mirror_stream_push(fb, rot);
+
   /* 这一轮真的写出去了就把连续失败计数清零 —— 熔断必须能自愈，
    * 否则攒够三次就永远走深度恢复那条路。 */
   if (s_errors < 3)

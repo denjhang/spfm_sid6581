@@ -14,6 +14,7 @@
 #include "panel_model.h"
 #include "panel_replay.h"
 #include "debug_panels.h"
+#include "mirror/mirror_client.h"
 #include "core/png_write.h"
 #include "core/log_panel.h"
 
@@ -113,15 +114,17 @@ static void ExportPng()
     static uint8_t rgba[128 * 128 * 4];
     static uint8_t pages[16][128];
 
+    int isMirror = (MirrorClient::IsOpen() && MirrorClient::HaveFrame()) ? 1 : 0;
     int isReplay = PanelReplay::IsLoaded() ? 1 : 0;
 
-    if (!isReplay) {
+    if (!isMirror && !isReplay) {
         for (int p = 0; p < 16; p++) host_panel_page(p, pages[p]);
     }
 
     for (int y = 0; y < 128; y++) {
         for (int x = 0; x < 128; x++) {
-            int on = isReplay ? PanelReplay::Pixel(x, y)
+            int on = isMirror ? MirrorClient::Pixel(x, y)
+                   : isReplay ? PanelReplay::Pixel(x, y)
                               : ((pages[y >> 3][x] >> (y & 7)) & 1);
             uint8_t *px = rgba + (size_t)(y * 128 + x) * 4;
             if (on) { px[0] = 0xD0; px[1] = 0xEE; px[2] = 0xFF; px[3] = 255; }
@@ -143,7 +146,19 @@ static void ExportPng()
 
 void OledPanel::Render()
 {
-    // 回放模式优先
+    // 优先级：MIRROR（实时串口） > REPLAY（.bin） > LIVE（PC 上跑 oled_ui）
+    if (MirrorClient::IsOpen() && MirrorClient::HaveFrame()) {
+        const int scale = fitScale(ImGui::GetContentRegionAvail().x,
+                                   ImGui::GetContentRegionAvail().y);
+        DrawPanel(scale, [](int x, int y) { return MirrorClient::Pixel(x, y); });
+        ImGui::Spacing();
+        ImGui::TextDisabled("MIRROR  %s", MirrorClient::StatusLine());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Export PNG")) ExportPng();
+        return;
+    }
+
+    // 回放模式
     if (PanelReplay::IsLoaded()) {
         const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                    ImGui::GetContentRegionAvail().y);
