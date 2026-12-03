@@ -1,0 +1,135 @@
+cmake_minimum_required(VERSION 3.16)
+project(OledSimulator CXX C)
+
+set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_C_STANDARD 99)
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
+
+# -------------------------------------------------------
+# 目录
+# -------------------------------------------------------
+# 结构照参考工程 CMakeLists.txt，只留下本项目要的：
+#   imgui/   —— 参考工程原样（6 个 .cpp）
+#   src/     —— 骨架 + 文件浏览器 + 日志 + 三个面板
+#
+# 参考工程里的 libvgm-modizer/、midifile/、ftdi_driver/ 都**不复制**：
+#   - libvgm-modizer 是别人项目的声音核心，参考工程自己也是链接
+#     build/bin/*.a 预编译库，从不参与编译；我们的仿真器不需要它
+#   - midifile 只服务 MIDI 播放，本项目没有播放器
+#   - ftdi_driver 是硬件传输层，PC 端仿真不碰
+# -------------------------------------------------------
+
+set(COMMON_INCLUDES
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/src/core
+    ${CMAKE_SOURCE_DIR}/src/file_browser
+    ${CMAKE_SOURCE_DIR}/src/panels
+    ${CMAKE_SOURCE_DIR}/src/oled
+    ${CMAKE_SOURCE_DIR}
+)
+
+# -------------------------------------------------------
+# 板上那份 oled_ui.c + LUMEN（**不复制，直接编原目录的文件**）
+#
+# 判据就是这一条：同一份 C 源码，板子和 PC 编的是同一个文件。
+# 复制一份到 simimgui/ 下就变成两份实现，早晚会分叉。
+# -------------------------------------------------------
+set(OLED_UI_DIR ${CMAKE_SOURCE_DIR}/../nuttx-patch/apps/oled_ui)
+
+set(OLED_SOURCES
+    ${OLED_UI_DIR}/oled_ui.c
+    ${OLED_UI_DIR}/vendor/core/lm_anim.c
+    ${OLED_UI_DIR}/vendor/core/lm_gfx.c
+    ${OLED_UI_DIR}/vendor/core/lm_input.c
+    ${OLED_UI_DIR}/vendor/core/lm_math.c
+    ${OLED_UI_DIR}/vendor/core/lm_overlay.c
+    ${OLED_UI_DIR}/vendor/core/lm_settings.c
+    ${OLED_UI_DIR}/vendor/core/lm_ui.c
+    ${OLED_UI_DIR}/vendor/widget/lm_icons.c
+    ${OLED_UI_DIR}/vendor/widget/lm_menu.c
+    ${OLED_UI_DIR}/vendor/widget/lm_widgets.c
+    ${OLED_UI_DIR}/vendor/fonts/u8g2_fonts_subset.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8g2_setup.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8g2_font.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8g2_ll_hvline.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8g2_hvline.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8g2_intersection.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8g2_kerning.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8x8_setup.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8x8_display.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8x8_cad.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8x8_byte.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8x8_gpio.c
+    ${OLED_UI_DIR}/vendor/u8g2/u8x8_8x8.c
+    # 平台层替身（顶替 sh1107_page.c + enc.c）
+    src/oled/host_sh1107.c
+    src/oled/host_enc.c
+    src/oled/host_panel.c
+    src/oled/host_oled_ui.c
+)
+
+add_library(oled_ui_lib STATIC ${OLED_SOURCES})
+target_include_directories(oled_ui_lib PRIVATE
+    ${OLED_UI_DIR}
+    ${OLED_UI_DIR}/vendor
+    ${OLED_UI_DIR}/vendor/core
+    ${OLED_UI_DIR}/vendor/widget
+    ${OLED_UI_DIR}/vendor/fonts
+    ${OLED_UI_DIR}/vendor/u8g2
+    ${CMAKE_SOURCE_DIR}/src/oled
+)
+# -Dmain=oled_ui_main：把 oled_ui.c 的 main 改名，由 host_oled_ui.c 调
+# -DLM_USER_CONFIG：启用 lm_user_config.h（128x128）
+# -include host_posix.h：补 O_NONBLOCK 等 Windows 缺的 POSIX 宏
+# 不加 -ffast-math：浮点必须逐位可复现
+target_compile_definitions(oled_ui_lib PRIVATE main=oled_ui_main LM_USER_CONFIG)
+target_compile_options(oled_ui_lib PRIVATE -O2 -w -include host_posix.h)
+
+# -------------------------------------------------------
+# ImGui —— 与参考工程 CMakeLists.txt 第 48-57 行完全一致
+# -------------------------------------------------------
+add_library(imgui_lib STATIC
+    imgui/imgui.cpp
+    imgui/imgui_draw.cpp
+    imgui/imgui_tables.cpp
+    imgui/imgui_widgets.cpp
+    imgui/imgui_impl_win32.cpp
+    imgui/imgui_impl_dx11.cpp
+)
+target_include_directories(imgui_lib PRIVATE ${COMMON_INCLUDES})
+target_compile_options(imgui_lib PRIVATE -O2)
+
+# -------------------------------------------------------
+# 应用源码
+# -------------------------------------------------------
+set(APP_SOURCES
+    src/main.cpp
+    src/app_icon.rc
+    src/core/gui_renderer.cpp
+    src/core/log_panel.cpp
+    src/file_browser/file_browser.cpp
+    src/panels/browser_panels.cpp
+    src/panels/oled_panel.cpp
+    src/panels/panel_replay.cpp
+    src/panels/panel_model.c
+)
+
+add_executable(OledSimulator WIN32 ${APP_SOURCES})
+target_include_directories(OledSimulator PRIVATE ${COMMON_INCLUDES})
+target_compile_options(OledSimulator PRIVATE -Wall -Wextra -O2)
+target_link_options(OledSimulator PRIVATE -static)
+
+target_link_libraries(OledSimulator PRIVATE
+    imgui_lib
+    oled_ui_lib
+    d3d11
+    dxgi
+    d3dcompiler
+    dwmapi
+    gdi32
+    comdlg32
+    ole32
+    uuid
+)
