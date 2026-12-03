@@ -13,6 +13,7 @@
  * 三档就全退化成"每次按下都算 OK"。
  */
 #include <stdint.h>
+#include <windows.h>
 
 #include "enc.h"
 #include "host_enc.h"
@@ -24,27 +25,22 @@ static volatile int s_sw_down;
 #define QCAP 256
 
 static volatile int s_q[QCAP];
-static volatile int s_head;
-static volatile int s_tail;
+static volatile LONG s_head;
+static volatile LONG s_tail;
 
 void host_enc_post_steps(int n)
 {
-    int i;
+    if (n == 0) return;
 
-    if (n > 0) {
-        for (i = 0; i < n; i++) {
-            int next = (s_tail + 1) % QCAP;
-            if (next == s_head) break;      /* 满了就丢，和板上一样不阻塞 */
-            s_q[s_tail] = 1;
-            s_tail = next;
-        }
-    } else {
-        for (i = 0; i < -n; i++) {
-            int next = (s_tail + 1) % QCAP;
-            if (next == s_head) break;
-            s_q[s_tail] = -1;
-            s_tail = next;
-        }
+    int v = (n > 0) ? 1 : -1;
+    int cnt = (n > 0) ? n : -n;
+
+    for (int i = 0; i < cnt; i++) {
+        LONG tail = s_tail;
+        LONG next = (tail + 1) % QCAP;
+        if (next == s_head) break;          /* 满了就丢，和板上一样不阻塞 */
+        s_q[tail] = v;
+        InterlockedExchange(&s_tail, next);
     }
 }
 
@@ -55,7 +51,7 @@ void host_enc_set_sw(int down)
 
 int host_enc_pending(void)
 {
-    int n = s_tail - s_head;
+    int n = (int)(s_tail - s_head);
     if (n < 0) n += QCAP;
     return n;
 }
@@ -70,10 +66,13 @@ void enc_pump_hw(void) {}
 
 int enc_step_pop(void)
 {
-    if (s_head == s_tail) return 0;
-    int v = s_q[s_head];
-    s_head = (s_head + 1) % QCAP;
-    return v;
+    for (;;) {
+        LONG head = s_head;
+        if (head == s_tail) return 0;
+        int v = s_q[head];
+        LONG next = (head + 1) % QCAP;
+        if (InterlockedCompareExchange(&s_head, next, head) == head) return v;
+    }
 }
 
 int enc_sw_pressed(void)

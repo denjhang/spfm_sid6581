@@ -23,6 +23,7 @@
 #include "panels/oled_panel.h"
 #include "panels/panel_replay.h"
 #include "panels/debug_panels.h"
+#include "panels/input_panel.h"
 #include "oled/host_enc.h"
 #include "oled/host_oled_ui.h"
 
@@ -46,12 +47,8 @@ static void RenderOledWindow() {
     ImGui::SetNextWindowDockID(ImGui::GetID("MainDockSpace"), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("OLED Simulator")) { ImGui::End(); return; }
 
-    // ---- Left pane：占位（第 2 阶段放屏幕/按键控制）----
+    // ---- Left pane：回放时给旋转控制，live 时给旋钮/SW ----
     ImGui::BeginChild("LeftPane", ImVec2(300, 0), true);
-    ImGui::Text("OLED Simulator");
-    ImGui::Separator();
-    ImGui::TextDisabled("SH1107 128x128");
-    ImGui::Spacing();
 
     if (PanelReplay::IsLoaded()) {
         ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "REPLAY mode");
@@ -74,9 +71,9 @@ static void RenderOledWindow() {
             LogPanel::Add("replay unloaded, back to live");
         }
     } else {
-        ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "LIVE mode");
-        ImGui::TextWrapped("Click a .bin file in the browser to replay it.");
-    }    ImGui::EndChild();
+        InputPanel::Render();
+    }
+    ImGui::EndChild();
 
     ImGui::SameLine();
 
@@ -150,6 +147,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         nullptr, nullptr, wc.hInstance, nullptr);
 
     FileBrowser::g_mainWindow = hwnd;
+
+    /* 拖放：把 .bin / .txt / 目录拖进窗口（h5 版是网页拖拽，Win32 对等物） */
+    extern void host_dropfiles_accept(HWND hwnd);
+    host_dropfiles_accept(hwnd);
+
     if (!CreateDeviceD3D(hwnd)) {
         CleanupDeviceD3D();
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
@@ -225,12 +227,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     LogPanel::Add("OLED Simulator started");
 
     // 起板上那份 oled_ui.c（独立线程，一行不改）
+    // 默认 --demo：第一次跑起来屏上就有东西在动，方便确认链路是通的。
+    // LeftPane 里的勾去掉就重启成真实输入模式（旋钮 + SW）。
     {
         static const char *argv[] = { "oled_ui", "--demo", NULL };
         if (host_oled_ui_start(argv, 2) != 0) {
             LogPanel::Add("failed to start oled_ui");
         } else {
-            LogPanel::Add("oled_ui started (--demo)");
+            LogPanel::Add("oled_ui started (demo)");
         }
     }
 
@@ -263,6 +267,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         ImGui_ImplDX11_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::NewFrame();
+
+        // 键盘灌进编码器替身（旋钮格数 / SW 电平）
+        InputPanel::PumpKeyboard();
 
         // ===== DockSpace host window（照抄第 241-303 行）=====
         ImGuiViewport* viewport = ImGui::GetMainViewport();

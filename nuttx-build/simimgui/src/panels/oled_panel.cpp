@@ -14,6 +14,8 @@
 #include "panel_model.h"
 #include "panel_replay.h"
 #include "debug_panels.h"
+#include "core/png_write.h"
+#include "core/log_panel.h"
 
 #include "imgui/imgui.h"
 
@@ -99,6 +101,44 @@ void DrawPanel(int scale, Fn get_pixel,
     ImGui::Dummy(ImVec2((float)px, (float)px));
 }
 
+// 导出当前画面为 128x128 PNG（1:1 像素，不放大）。
+// 文件名放 exe 旁边：panel_<序号>.png。h5 版有同样的功能。
+//
+// 两个数据源都支持：live 用 host_panel_page（已含旋转），
+// replay 用 PanelReplay::Pixel（已含反旋转），所以导出的都是"人看到的画面"。
+static void ExportPng()
+{
+    static int seq = 0;
+
+    static uint8_t rgba[128 * 128 * 4];
+    static uint8_t pages[16][128];
+
+    int isReplay = PanelReplay::IsLoaded() ? 1 : 0;
+
+    if (!isReplay) {
+        for (int p = 0; p < 16; p++) host_panel_page(p, pages[p]);
+    }
+
+    for (int y = 0; y < 128; y++) {
+        for (int x = 0; x < 128; x++) {
+            int on = isReplay ? PanelReplay::Pixel(x, y)
+                              : ((pages[y >> 3][x] >> (y & 7)) & 1);
+            uint8_t *px = rgba + (size_t)(y * 128 + x) * 4;
+            if (on) { px[0] = 0xD0; px[1] = 0xEE; px[2] = 0xFF; px[3] = 255; }
+            else    { px[0] = 0x08; px[1] = 0x0E; px[2] = 0x14; px[3] = 255; }
+        }
+    }
+
+    char path[512];
+    snprintf(path, sizeof(path), "panel_%02d.png", seq++);
+
+    if (png_write_rgba(path, rgba, 128, 128) == 0) {
+        LogPanel::Add("exported: %s", path);
+    } else {
+        LogPanel::Add("export failed: %s", path);
+    }
+}
+
 } // namespace
 
 void OledPanel::Render()
@@ -119,6 +159,8 @@ void OledPanel::Render()
                   marks, markCount);
         ImGui::Spacing();
         ImGui::TextDisabled("REPLAY  %s", PanelReplay::StatusLine());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Export PNG")) ExportPng();
         return;
     }
 
@@ -149,4 +191,6 @@ void OledPanel::Render()
     ImGui::Spacing();
     ImGui::TextDisabled("LIVE  128x128  scale %dx  rot %d  power %s  contrast 0x%02X",
                         scale, rot, displayOn ? "on" : "off", contrast);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Export PNG")) ExportPng();
 }

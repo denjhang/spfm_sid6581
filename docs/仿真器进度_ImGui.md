@@ -93,8 +93,10 @@ h5 版（`nuttx-build/simh5/index.html`）右栏那三块，现在都在 StatusA
 | 差异红点 `renderDiffMarks` | 叠在屏幕格子上 | ✅ |
 | 反旋转 0/90/180/270 | LeftPane 里的单选 | ✅ |
 | 点对点整数倍放大 | `fitScale()` + 铺矩形 | ✅ |
-| 拖目录进来 | — | ❌ 未做（要 `WM_DROPFILES`） |
-| 导出 PNG | — | ❌ 未做 |
+| 拖目录进来 | `WM_DROPFILES` | ✅ |
+| 导出 PNG | 屏幕旁「Export PNG」 | ✅ 手写 PNG，无第三方库 |
+| 旋钮 / SW 按键 | LeftPane 按钮 + 键盘 | ✅ |
+| Console 页 | `host_conmon` 环形缓冲 | ✅ |
 
 对拍语义和 h5 完全一致：
 - 读**原始 GRAM**，不是 `pm_pixel`（前者回答"固件把逻辑像素放到哪个地址"，
@@ -109,16 +111,26 @@ h5 版（`nuttx-build/simh5/index.html`）右栏那三块，现在都在 StatusA
 
 ## 5. 现在还没做的
 
-- **按键**：`host_enc.c` 的接口齐全（`host_enc_post_steps` / `host_enc_set_sw`），
-  ImGui 侧还没接按钮/键盘。要接时在 LeftPane 加「上一项 / OK / 下一项」三个按钮
-  即可 —— **必须分两条路径**（旋钮走 `enc_step_pop` → `pump_encoder`，
-  SW 走 `enc_sw_pressed` → `port_keys` → `lm_input` 三档判定），不能合并。
-- **屏幕仍在 `--demo` 模式**：`main.cpp` 里 `argv[] = {"oled_ui", "--demo", NULL}`。
-  接上按键后改成不带 `--demo`。
-- **Console 页**：板上读 `/dev/conmon`（NuttX 串口环形缓冲），PC 上没有，
-  屏上显示 "no /dev/conmon"。要接的话得让 host 层喂一个字节流进去。
-- **路径拖拽**：h5 支持把整个目录拖进窗口，ImGui 这边的文件浏览器只从 exe 所在
-  目录起步，还没做拖拽（Win32 的 `WM_DROPFILES`）。
+只剩一件：
+
+- **回放多帧**：一个 WTRACE 文件是一整场走查的连续事务流，现在一次解析完
+  显示最终态。h5 也是这个行为（选一帧看一帧），所以不算缺功能；
+  要做"逐帧播放"得在 `pm_feed` 上切分（每 2048 字节数据算一帧）。
+
+其它都完成了：
+- 按键：LeftPane 的「<< Prev / Next >> / SW」+ 键盘（↑↓ [ ]、空格）。
+  两条路径严格分开：旋钮 → `enc_step_pop` → `pump_encoder` 投事件；
+  SW → `enc_sw_pressed` → `port_keys` → `lm_input` 三档按住判定。
+- demo 可开关：勾掉 "Demo (self-driving)" 会 `raise(SIGINT)` 优雅停掉
+  `oled_ui` 线程，再以无 `--demo` 参数重启。
+- Console 页：`host_posix.h` 用宏把 `open/read/close` 换成包装（只对
+  `oled_ui.c` 生效，`-DHOST_POSIX_WRAP_IO`），`/dev/conmon` 返回魔法 fd，
+  读 `host_conmon` 的 4 KB 环形缓冲。`LogPanel::Add()` 同时镜像一份进去，
+  所以屏上 Console 页显示的就是这个仿真器自己的日志。
+- 拖放：`WM_DROPFILES`，`.bin` → 回放、`.txt` → 参考帧、目录 → 浏览器跳过去。
+- PNG 导出：`png_write.c` 手写 IHDR/IDAT/IEND，deflate 用存储块，
+  不引 libpng/zlib。已验证 CRC32 和 zlib 解压都对（chunks 顺序、raw 长度
+  65664 = 128×(512+1) 全对）。
 
 ## 6. 怎么用
 

@@ -18,6 +18,9 @@
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
+/* host_dropfiles.cpp 提供 */
+extern int host_dropfiles_handle(WPARAM wParam);
+
 // ===== DX11 Global Definitions =====
 
 ID3D11Device*            g_pd3dDevice           = nullptr;
@@ -92,6 +95,9 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_ResizeWidth  = (UINT)LOWORD(lParam);
             g_ResizeHeight = (UINT)HIWORD(lParam);
             return 0;
+
+        case WM_DROPFILES:
+            return host_dropfiles_handle(wParam) ? 0 : DefWindowProcW(hWnd, msg, wParam, lParam);
 
         case WM_SYSCOMMAND:
             if ((wParam & 0xfff0) == SC_KEYMENU) return 0;

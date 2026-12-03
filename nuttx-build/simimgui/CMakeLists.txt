@@ -68,6 +68,8 @@ set(OLED_SOURCES
     src/oled/host_enc.c
     src/oled/host_panel.c
     src/oled/host_oled_ui.c
+    src/oled/host_conmon.c
+    src/oled/host_posix.c
 )
 
 add_library(oled_ui_lib STATIC ${OLED_SOURCES})
@@ -86,6 +88,11 @@ target_include_directories(oled_ui_lib PRIVATE
 # 不加 -ffast-math：浮点必须逐位可复现
 target_compile_definitions(oled_ui_lib PRIVATE main=oled_ui_main LM_USER_CONFIG)
 target_compile_options(oled_ui_lib PRIVATE -O2 -w -include host_posix.h)
+
+# 只有 oled_ui.c 需要把 open/read/close 换成 host_posix.c 的包装
+# （它要读 /dev/conmon）。其它 23 个文件不定义这个宏，避免误伤真文件操作。
+set_source_files_properties(${OLED_UI_DIR}/oled_ui.c
+    PROPERTIES COMPILE_DEFINITIONS "HOST_POSIX_WRAP_IO")
 
 # -------------------------------------------------------
 # ImGui —— 与参考工程 CMakeLists.txt 第 48-57 行完全一致
@@ -115,6 +122,9 @@ set(APP_SOURCES
     src/panels/panel_replay.cpp
     src/panels/panel_model.c
     src/panels/debug_panels.cpp
+    src/panels/input_panel.cpp
+    src/core/host_dropfiles.cpp
+    src/core/png_write.c
 )
 
 add_executable(OledSimulator WIN32 ${APP_SOURCES})
