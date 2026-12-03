@@ -196,7 +196,7 @@ WASM heap: 2048 B 帧缓冲（+ 约 60 KB LUMEN 静态实例 + u8g2）
 | make | `/d/msys64/usr/bin/make.exe` | 有 |
 | node | 全局 `node` | v24.14.1 |
 | python | `/d/msys64/ucrt64/bin/python.exe` | 3.15.1 |
-| **emscripten** | pacman `mingw-w64-ucrt-x86_64-emscripten` | 7.0.0-1（未装） |
+| **emscripten** | pacman `mingw-w64-ucrt-x86_64-emscripten` | 7.0.0-1 ✅ **已装**（配置要手改，见下） |
 
 > 更正一条以前的笔记：宿主 gcc **不在 ucrt64**，ucrt64 里只有 `arm-none-eabi-*`。
 > 之前记的"ARM gcc 在 ucrt64"是对的，但顺带以为宿主 gcc 也在那儿，那是错的。
@@ -216,6 +216,53 @@ pacman -S mingw-w64-ucrt-x86_64-emscripten     # 下载 460 MB / 装完 1.84 GB
 
 WSL 里那套 `apt` 版我已经**卸干净了**（`emcc` 不存在，`/var/cache/apt/archives`
 从 678 MB 回到 16 KB）。
+
+#### 6.2.1 装完必须手改配置（2026-12-03 实测，踩了三个坑）
+
+pacman 装完**不能直接用**。它的 INSTALL 脚本自己就报错：
+
+```
+You need to login again or 'source /ucrt64/etc/profile.d/emscripten.sh'
+/tmp/alpm_xxx/.INSTALL: line 7: ${WIN_PATH}/lib/emscripten/.emscripten: ambiguous redirect
+```
+
+`D:/msys64/ucrt64/lib/emscripten/.emscripten` 里自动生成的两个值都是错的：
+
+| 键 | pacman 生成的 | 为什么错 | 正确值 |
+|---|---|---|---|
+| `LLVM_ROOT` | `/usr/bin` | ucrt64 里没有 `/usr/bin/clang.exe` | `D:/msys64/ucrt64/opt/emscripten-llvm/bin` |
+| `NODE_JS` | `D:/msys64/ucrt64/bin/node.EXE` | 那个 node 起不来（rc `3221225781`，缺 DLL） | `D:/Program Files/nodejs/node.exe` |
+
+两个坑之外还有第三个，也是最坑的：
+
+**PATH 里的 `ucrt64/bin/clang.exe` 是 23.1.5，不能用。** emscripten 7.0.0 的
+`tools/shared.py:67` 写着 `EXPECTED_LLVM_VERSION = 24`。用 23.1.5 编 libc 时
+会崩在：
+
+```
+system/lib/libc/emscripten_memset.c:30:5: error: use of unknown builtin
+  '__builtin_wasm_memory_fill'
+```
+
+（`__builtin_wasm_memory_copy` 同理）。必须指向 emscripten 包自带的
+`ucrt64/opt/emscripten-llvm/bin/`，那份是 `clang version 24.0.0git`。
+
+所以正确的 `.emscripten` 是：
+
+```
+LLVM_ROOT = 'D:/msys64/ucrt64/opt/emscripten-llvm/bin'
+BINARYEN_ROOT = 'D:/msys64/ucrt64'
+NODE_JS = 'D:/Program Files/nodejs/node.exe'
+```
+
+还要装 `mingw-w64-ucrt-x86_64-llvm`（提供 `llvm-ar.exe` 等），否则报
+`cannot find D:/msys64/ucrt64/bin/llvm-ar.exe`。
+
+**路径必须写 `D:/...` 而不是 `/d/...`**：emcc 是 sh 脚本，但真正读配置的是
+ucrt64 那份 Windows python，它不认识 MSYS2 的挂载点。
+
+调用时 PATH 里要有 `ucrt64/bin`（那份 clang 需要 `libz-1.dll`）和
+`ucrt64/lib/emscripten`（emcc 本体）。
 
 ### 6.3 app 的 ELF 在 Windows 上编：要一个 sysroot
 
@@ -473,15 +520,53 @@ width tooltip hidden when not dragging
 
 ## 12. 下一步
 
-M0 已完成（见 §11.1，三个脚本可重跑）。剩下 M1→M4：
+M0 已完成（见 §11.1，三个脚本可重跑），M1 的工具链已经装好（§6.2.1）。
 
-1. **M1**：`pacman -S mingw-w64-ucrt-x86_64-emscripten`，编一个 hello.wasm
-2. **M2**：写 `host_port.c`（九根指针）+ 把 LUMEN 原样编成 WASM，
-   画出一帧和 `WSHOT20.txt` 逐点一致的静图 —— **不加 `-ffast-math`**
-3. **M3**：把已经对拍过的 `Keys` 接到 `lm_keys_scan()` 的 WASM 导出上，
+1. **M2（下一步，正在做）**：写 `host_port.c`（九根指针）+ 把 LUMEN 原样
+   编成 WASM，画出一帧和 `WSHOT20.txt` 逐点一致的静图 —— **不加 `-ffast-math`**
+2. **M3**：把已经对拍过的 `Keys` 接到 `lm_keys_scan()` 的 WASM 导出上，
    按键序列必须和板上 `--walk` 走同一套页面栈
-4. **M4**：冻结 sysroot，Windows 上编 app ELF 上板
+3. **M4**：冻结 sysroot，Windows 上编 app ELF 上板
 
-**M1 之前有个决策要落**：LUMEN 是 AGPL-3.0，SDK 要对外分发就必须先定
-换掉 / 买授权 / 只内部用（§9.1）。M1 本身不受影响，但 M2 之后写多少
-页面代码都建立在这个内核上，越晚决策代价越大。
+**M2 之前有个决策要落**：LUMEN 是 AGPL-3.0，SDK 要对外分发就必须先定
+换掉 / 买授权 / 只内部用（§9.1）。写多少页面代码都建立在这个内核上，
+越晚决策代价越大。
+
+### 12.1 接入真屏幕仿真核心：具体要做的事
+
+现在的 `simh5/` 是**回放**：读固件录下的 I2C 原始字节，按 SH1107 协议解析
+成像素。它证明"固件真的发了这些字节"，但证明不了"UI 算出来的画面是对的"。
+
+下一步是把真正的 `oled_ui.c` + LUMEN 编进 WASM，让浏览器里跑的就是板上
+那一份代码。要写的东西有明确的边界：
+
+| 文件 | 内容 | 归属 |
+|---|---|---|
+| `nuttx-build/simh5/wasm/host_port.c` | 九根 `lm_port_t` 指针：`millis` 走 `emscripten_get_now()`、`read_keys` 返回 JS 写进来的电平掩码、`flush` 把帧缓冲拷到导出缓冲 | 新写，约 120 行 |
+| `nuttx-build/simh5/wasm/bridge.c` | 导出给 JS 的 5 个函数（`ui_init` / `ui_step` / `ui_key` / `ui_fb` / `ui_state`），见 §5.1 | 新写，约 80 行 |
+| `nuttx-build/simh5/wasm/stubs.c` | `sh1107_*` / `enc_*` 的空实现（把 `sh1107_flush_pages` 变成"记下脏页"，`enc_*` 全返回 0） | 新写，约 60 行 |
+| `nuttx-build/simh5/wasm/build.sh` | `emcc` 命令行，列全 20 个 vendor 源文件 | 新写 |
+| `oled_ui.c` | **一行不改**（这正是 M2 的意义：不改就能编） | 不改 |
+| `enc.h` / `sh1107_page.h` | 不改，由 stubs.c 满足 | 不改 |
+
+**判据**（M2 完成的定义，硬指标）：
+
+1. `emcc` 编过，无 warning（`-Wall`），**不加 `-ffast-math`**
+2. 页面加载后 `ui_fb()` 返回 2048 字节，转成 128×128 位图，
+   与 `walkout/WSHOT20.txt` **逐像素相同**（差异必须是 0，不是"差不多"）
+3. `ui_state()` 报出深度 = 1、无叠层 —— 和板上 `--walk` 第 20 张截图同态
+
+**要提前说清的两个风险**：
+
+- `oled_ui.c` 里有 `open()` / `read()` / `printf` / `clock_gettime`。
+  emscripten 的 libc 有同名函数，会**链接成功但行为不对**（`open` 返回
+  失败、`printf` 进 stdout）。`term_*`（Console 页）必须替换数据源：
+  要么编一个 `#ifdef __EMSCRIPTEN__` 的空 `mon_open`，要么在 `stubs.c` 里
+  接管 `s_monfd`。这一步绕不开改 `oled_ui.c` 的 3~5 行 —— 但那是**数据源
+  抽象**（§3 表格里已经标注为"应用层 + 数据源"），不是 UI 逻辑。
+- 浮点：ARM 是 `-fsingle-precision-constant` + 软浮点（板子无 FPU，
+  RP2350 的 Cortex-M33 有单精度 FPU，实测用的是硬浮点）。WASM 里的
+  `float` 也是 IEEE754 binary32。**只要不出现 double 混算**，逐位一致
+  是能成立的。`lm_math.c` 里如果混了 `double`（比如字面量没加 `f`），
+  两边就会差。这一步要靠逐点比对来暴露，不能靠推理。
+
