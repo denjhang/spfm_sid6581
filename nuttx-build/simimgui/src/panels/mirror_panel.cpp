@@ -5,6 +5,7 @@
 
 #include "mirror_panel.h"
 #include "mirror/mirror_client.h"
+#include "mirror/mirror_hid.h"
 #include "core/log_panel.h"
 
 #include "imgui/imgui.h"
@@ -66,6 +67,52 @@ void Render()
 
     ImGui::Text("Live Mirror");
     ImGui::Separator();
+
+    // ---- HID（推荐：不用开第二路 CDC，不用改内核配置）----
+    if (MirrorHid::IsOpen()) {
+        ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "HID connected");
+        ImGui::Spacing();
+        ImGui::Text("frames   %u", MirrorHid::Frames());
+        ImGui::Text("chunks   %u", MirrorHid::Chunks());
+        ImGui::Text("bad      %u", MirrorHid::BadChunks());
+        ImGui::Text("half     %u", MirrorHid::Incomplete());
+
+        ImGui::Spacing();
+        ImGui::SetNextItemWidth(-1);
+        int g = MirrorHid::GetsPerPoll();
+        if (ImGui::SliderInt("##gets", &g, 1, 64)) MirrorHid::SetGetsPerPoll(g);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("每帧向设备要几次 GET_REPORT。\n"
+                              "54 次凑一帧 => 8 次/帧(60fps) 约 9 屏/s，\n"
+                              "16 次约 18 屏/s。调高会挤占命令通道。");
+        }
+
+        ImGui::Spacing();
+        if (ImGui::Button("Disconnect##hid", ImVec2(-1, 0))) {
+            MirrorHid::Close();
+            LogPanel::Add("mirror hid: disconnected");
+        }
+        return;
+    }
+
+    if (ImGui::Button("Connect HID (2E8A:1090)", ImVec2(-1, 34))) {
+        std::string err;
+        if (MirrorHid::Open(&err)) {
+            LogPanel::Add("mirror hid: connected");
+        } else {
+            LogPanel::Add("mirror hid failed: %s", err.c_str());
+        }
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("走 HID 上行（MI_02），不需要第二路 CDC。\n"
+                          "板上要先跑 mirror.elf，否则收不到 chunk。");
+    }
+
+    ImGui::Spacing();
+    ImGui::TextDisabled("板端：nsh> run /APPS/MIRROR.ELF");
+    ImGui::Separator();
+    ImGui::TextDisabled("— or serial (needs 2nd CDC) —");
+    ImGui::Spacing();
 
     if (MirrorClient::IsOpen()) {
         ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "Connected");

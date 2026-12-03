@@ -36,6 +36,18 @@
 #include "sh1107_page.h"
 #include "enc.h"
 
+/* 板级投屏共享内存（boards/arm/rp23xx/common/src/mirror_shm.h）。
+ * 老固件没有这个头，用 __has_include 兜一下：没有就完全不编译这段，
+ * 保证这个 app 在两种固件上都能编。
+ */
+#if defined(__has_include)
+#  if __has_include("mirror_shm.h")
+#    include <sys/ioctl.h>
+#    include "mirror_shm.h"
+#    define HAVE_MIRROR_SHM 1
+#  endif
+#endif
+
 /****************************************************************************
  * 设置项
  *
@@ -2008,9 +2020,71 @@ static void demo_tick(uint32_t now)
     }
 }
 
+/* ---- 投屏共享内存（可选）----
+ *
+ * 打开 /dev/mirrorshm 成功就每帧拷一份过去；失败就静默关掉。
+ * 之所以放在 port_flush 而不是 sh1107_page.c：
+ *   - 这里能拿到 ui_rot()，投屏要知道当前角度；
+ *   - sh1107_page.c 是面板驱动，不该知道有"投屏"这回事。
+ *
+ * 不打开 /dev/mirrorshm 时（老固件），这里每帧都 open 一次会浪费，
+ * 所以第一次失败就置 s_mirror_off，之后不再试。
+ */
+#ifdef HAVE_MIRROR_SHM
+
+static int s_mirror_fd = -1;
+static int s_mirror_off;
+static struct mshm_s *s_mirror_shm;
+
+static void mirror_publish(const uint8_t *fb, int rot)
+{
+  if (s_mirror_off)
+    {
+      return;
+    }
+
+  if (s_mirror_fd < 0)
+    {
+      s_mirror_fd = open("/dev/mirrorshm", O_RDONLY);
+      if (s_mirror_fd < 0)
+        {
+          s_mirror_off = 1;
+          return;
+        }
+
+      if (ioctl(s_mirror_fd, MIRRORIOC_GETBUF,
+                (unsigned long)(uintptr_t)&s_mirror_shm) < 0 ||
+          s_mirror_shm == NULL)
+        {
+          close(s_mirror_fd);
+          s_mirror_fd = -1;
+          s_mirror_off = 1;
+          return;
+        }
+    }
+
+  memcpy(s_mirror_shm->frame, fb, MSHM_FRAME_BYTES);
+  s_mirror_shm->rot        = (uint8_t)rot;
+  s_mirror_shm->display_on = 1;
+  s_mirror_shm->frames_in++;
+  s_mirror_shm->frame_seq++;
+}
+
+#else
+
+static void mirror_publish(const uint8_t *fb, int rot)
+{
+  (void)fb;
+  (void)rot;
+}
+
+#endif /* HAVE_MIRROR_SHM */
+
 static void port_flush(void *ctx, const uint8_t *fb, uint16_t pages)
 {
   (void)ctx;
+
+  mirror_publish(fb, ui_rot());
   sh1107_flush_pages(fb, pages, ui_rot());
 }
 

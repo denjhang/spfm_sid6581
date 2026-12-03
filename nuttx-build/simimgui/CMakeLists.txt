@@ -29,6 +29,8 @@ set(COMMON_INCLUDES
     ${CMAKE_SOURCE_DIR}/src/oled
     ${CMAKE_SOURCE_DIR}/src/mirror
     ${CMAKE_SOURCE_DIR}
+    # 板端共享头：mirror_hid_proto.h 放在板级源码目录，PC 直接引用不复制
+    ${CMAKE_SOURCE_DIR}/../nuttx-patch/boards/arm/rp23xx/common/src
 )
 
 # -------------------------------------------------------
@@ -127,6 +129,7 @@ set(APP_SOURCES
     src/panels/replay_panel.cpp
     src/panels/mirror_panel.cpp
     src/mirror/mirror_client.cpp
+    src/mirror/mirror_hid.cpp
     src/core/host_dropfiles.cpp
     src/core/png_write.c
 )
@@ -147,4 +150,6 @@ target_link_libraries(OledSimulator PRIVATE
     comdlg32
     ole32
     uuid
+    hid
+    setupapi
 )

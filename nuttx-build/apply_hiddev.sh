@@ -32,6 +32,10 @@ echo "==> copying the file-transfer command handler"
 cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_fscmd.c" \
    "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_fscmd.c"
 
+echo "==> copying the mirror shared-memory device"
+cp "$PATCH/boards/arm/rp23xx/common/src/mirror_shm.c"    "$NUTTX/boards/arm/rp23xx/common/src/mirror_shm.c"
+cp "$PATCH/boards/arm/rp23xx/common/src/mirror_shm.h"    "$NUTTX/boards/arm/rp23xx/common/src/mirror_shm.h"
+
 echo "==> copying the heartbeat LED"
 cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_heartbeat.c" \
    "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_heartbeat.c"

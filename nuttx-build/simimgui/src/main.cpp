@@ -27,6 +27,7 @@
 #include "panels/replay_panel.h"
 #include "panels/mirror_panel.h"
 #include "mirror/mirror_client.h"
+#include "mirror/mirror_hid.h"
 #include "oled/host_enc.h"
 #include "oled/host_oled_ui.h"
 
@@ -53,7 +54,7 @@ static void RenderOledWindow() {
     // ---- Left pane：回放时给旋转控制，live 时给旋钮/SW ----
     ImGui::BeginChild("LeftPane", ImVec2(300, 0), true);
 
-    if (MirrorClient::IsOpen()) {
+    if (MirrorClient::IsOpen() || MirrorHid::IsOpen()) {
         MirrorPanel::Render();
     } else if (PanelReplay::IsLoaded()) {
         ReplayPanel::Render();
@@ -258,8 +259,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         // 键盘灌进编码器替身（旋钮格数 / SW 电平）
         InputPanel::PumpKeyboard();
 
-        // 实时镜像：抽干串口并解析帧包
-        if (MirrorClient::IsOpen()) {
+        // 实时镜像：HID 优先（更快且不用开第二路 CDC），串口兜底
+        if (MirrorHid::IsOpen()) {
+            MirrorHid::Poll();
+        } else if (MirrorClient::IsOpen()) {
             MirrorClient::Poll();
         }
 
@@ -329,6 +332,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
+    MirrorHid::Close();
     MirrorClient::Close();
     host_oled_ui_stop();
     ImGui::DestroyContext();

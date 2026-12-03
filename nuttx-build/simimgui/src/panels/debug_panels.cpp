@@ -11,6 +11,7 @@
 #include "debug_panels.h"
 #include "panel_replay.h"
 #include "mirror/mirror_client.h"
+#include "mirror/mirror_hid.h"
 
 #include "imgui/imgui.h"
 #include "core/log_panel.h"
@@ -207,6 +208,22 @@ static void RenderMirrorInfo()
 {
     ImGui::Text("Live Mirror");
     ImGui::Separator();
+
+    if (MirrorHid::IsOpen()) {
+        ImGui::Text("link    HID 2E8A:1090");
+        ImGui::Spacing();
+        ImGui::Text("frames  %u", MirrorHid::Frames());
+        ImGui::Text("chunks  %u", MirrorHid::Chunks());
+        ImGui::Text("bad     %u", MirrorHid::BadChunks());
+        ImGui::Text("half    %u", MirrorHid::Incomplete());
+        if (!MirrorHid::HaveFrame()) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.4f, 1.0f),
+                               "no frame yet - is mirror.elf running?");
+        }
+        return;
+    }
+
     ImGui::Text("port    %s", MirrorClient::PortName());
     ImGui::Text("baud    %d", MirrorClient::Baud());
     ImGui::Spacing();
@@ -225,7 +242,7 @@ static void RenderMirrorInfo()
 
 void Render()
 {
-    if (MirrorClient::IsOpen()) {
+    if (MirrorClient::IsOpen() || MirrorHid::IsOpen()) {
         RenderMirrorInfo();
         return;
     }

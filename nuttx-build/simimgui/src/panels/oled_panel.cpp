@@ -15,6 +15,7 @@
 #include "panel_replay.h"
 #include "debug_panels.h"
 #include "mirror/mirror_client.h"
+#include "mirror/mirror_hid.h"
 #include "core/png_write.h"
 #include "core/log_panel.h"
 
@@ -114,16 +115,18 @@ static void ExportPng()
     static uint8_t rgba[128 * 128 * 4];
     static uint8_t pages[16][128];
 
+    int isHid    = (MirrorHid::IsOpen() && MirrorHid::HaveFrame()) ? 1 : 0;
     int isMirror = (MirrorClient::IsOpen() && MirrorClient::HaveFrame()) ? 1 : 0;
     int isReplay = PanelReplay::IsLoaded() ? 1 : 0;
 
-    if (!isMirror && !isReplay) {
+    if (!isHid && !isMirror && !isReplay) {
         for (int p = 0; p < 16; p++) host_panel_page(p, pages[p]);
     }
 
     for (int y = 0; y < 128; y++) {
         for (int x = 0; x < 128; x++) {
-            int on = isMirror ? MirrorClient::Pixel(x, y)
+            int on = isHid    ? MirrorHid::Pixel(x, y)
+                   : isMirror ? MirrorClient::Pixel(x, y)
                    : isReplay ? PanelReplay::Pixel(x, y)
                               : ((pages[y >> 3][x] >> (y & 7)) & 1);
             uint8_t *px = rgba + (size_t)(y * 128 + x) * 4;
@@ -146,7 +149,19 @@ static void ExportPng()
 
 void OledPanel::Render()
 {
-    // 优先级：MIRROR（实时串口） > REPLAY（.bin） > LIVE（PC 上跑 oled_ui）
+    // 优先级：MIRROR > REPLAY > LIVE
+    // MIRROR 有两条传输（HID / 串口），哪个有帧就显示哪个；HID 优先。
+    if (MirrorHid::IsOpen() && MirrorHid::HaveFrame()) {
+        const int scale = fitScale(ImGui::GetContentRegionAvail().x,
+                                   ImGui::GetContentRegionAvail().y);
+        DrawPanel(scale, [](int x, int y) { return MirrorHid::Pixel(x, y); });
+        ImGui::Spacing();
+        ImGui::TextDisabled("MIRROR/HID  %s", MirrorHid::StatusLine());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Export PNG")) ExportPng();
+        return;
+    }
+
     if (MirrorClient::IsOpen() && MirrorClient::HaveFrame()) {
         const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                    ImGui::GetContentRegionAvail().y);

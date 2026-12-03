@@ -55,6 +55,9 @@
 #include <nuttx/clock.h>
 #include <nuttx/usb/hiddev.h>
 
+#include "mirror_shm.h"
+#include "mirror_hid_proto.h"
+
 #if defined(CONFIG_USBHIDDEV) && defined(CONFIG_USBHIDDEV_COMPOSITE)
 
 /****************************************************************************
@@ -402,6 +405,40 @@ static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
       buf[0] = rseq;
     }
 
+  /* ---- 投屏：从共享内存的 chunk 环里弹一个，塞进 20..63 ----
+   *
+   * 这一段的开关完全由 mirror.elf 控制：它不跑就不往环里写，
+   * 这里弹出的就是"环空"，payload 保持全 0，主机看到没有 'M','R' 就知道没开。
+   *
+   * 为什么在这里做而不是 app 直接写 HID：getreport 在 EP0 中断里，
+   * 只有它能回答 GET_REPORT。app 只能准备数据。
+   */
+
+  {
+    FAR struct mshm_s *shm = mirror_shm_get();
+
+    if (shm != NULL && shm->consumer_run)
+      {
+        uint32_t head = shm->ring_head;
+        uint32_t tail = shm->ring_tail;
+
+        if (head != tail)
+          {
+            FAR struct mshm_chunk_s *c = &shm->ring[tail & (MSHM_RING_SLOTS - 1)];
+            uint8_t n = c->len;
+
+            /* 环里存的就是拼好的 payload（含 'M','R' 头），这里只搬 */
+            if (n > 0 && n <= MSHM_PAYLOAD_MAX)
+              {
+                memcpy(&buf[20], c->payload, n);
+              }
+
+            shm->ring_tail = tail + 1;
+            shm->chunks_out++;
+          }
+      }
+  }
+
   return RPFM_FRAME_SIZE;
 }
 
@@ -466,6 +503,15 @@ int rp23xx_hidrpfm_initialize(void)
   g_configured = false;
 
   rp23xx_fscmd_reset();
+
+  /* 投屏共享内存：注册 /dev/mirrorshm，让 oled_ui / mirror.elf 能拿到指针。
+   * 放在这里而不是 rp23xx_common_bringup.c：mirror_shm 只服务 HID 上行，
+   * 和这个文件是一对，这样 bringup 一个字都不用改。
+   * 失败也不影响 HID 本身，所以不当错误处理。
+   */
+
+  (void)mirror_shm_initialize();
+
   return hiddev_register(&ops);
 }
 

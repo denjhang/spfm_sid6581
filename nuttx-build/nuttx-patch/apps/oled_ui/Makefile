@@ -51,6 +51,7 @@ CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/vendor/fonts
 CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/vendor/u8g2
 # 实时镜像协议头（mirror_proto.h）与 PC 端共用同一个文件，不复制
 CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/../../../../../simimgui/src/mirror
+CFLAGS += -I$(APPDIR)/../boards/arm/rp23xx/common/src
 CFLAGS += -DLM_USER_CONFIG
 CFLAGS += -fsingle-precision-constant
 
