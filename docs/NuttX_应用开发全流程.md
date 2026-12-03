@@ -60,13 +60,17 @@
 | FIFO/tmpfs | `/dev/scr`、`/tmp` | — | `mkfifo /dev/xxx`（只能在 `/dev` 下） |
 | syslog | `/dev/log` | — | `dmesg` 读 |
 | 控制台 | `/dev/ttyACM0` / `/dev/console` | USB | **COM7** |
-| 看门狗 | `/dev/watchdog0` | — | 10 s 超时 |
-
+| 看门狗 | `/dev/watchdog0` | — | 10 s 超时，usbguard 在喂 |
 | 控制台镜像 | `/dev/conmon` | — | 只读；控制台 TX 字节流，4096 B 环形 |
 
 `/dev/conmon` 是给屏幕上做终端用的：任何任务把控制台输出抽干就能自己画。
 注意它是**流**，读过就没了 —— 想保留历史必须自己边读边存（见
 [`NuttX_控制台镜像_conmon与屏幕终端.md`](NuttX_控制台镜像_conmon与屏幕终端.md)）。
+
+`/dev/watchdog0` 默认就被 `usbguard` 线程武装着（10 s 超时、每 1 s 喂一次），
+它**真的会复位整机**。区分"画面冻结"和"整机重启"、以及复位原因怎么取证
+（`CHIP_RESET` 分不出复位类型，只能用 `POWMAN_SCRATCH`）见
+[`NuttX_整机重启排查.md`](NuttX_整机重启排查.md)。
 
 **完整清单与引脚冲突处理见** [`NuttX_外设全开清单.md`](NuttX_外设全开清单.md)。
 
@@ -416,6 +420,17 @@ nsh> kill 11 && sleep 1 && /mnt/xipfs/oled_ui &
 1. `ps` 里有没有那个 pid → 没有就是没在跑，不是死机
 2. 有 pid 但 STATE 不是 Ready 很久 → 可能真挂住
 3. `cat /proc/uptime` 是否连续 → 单调说明没复位；归零过一次说明崩过
+
+**第 3 条是关键分岔。** `uptime` 归零 = 整机复位，成因和"冻结"完全不同：
+
+| `uptime` | `ps` 有 pid | 结论 | 文档 |
+|---|---|---|---|
+| 连续增长 | 有 | app 活着没刷屏 | `NuttX_旋转编码器排查.md` §11 |
+| 归零 | 没有 | 整机复位（看门狗/掉电） | `NuttX_整机重启排查.md` |
+
+整机复位后**没有任何东西会把界面拉起来**（板上没有 `rcS`），所以它看起来
+比冻结更严重——不是屏的问题，是缺自动启动。取证和修复方案见
+[`NuttX_整机重启排查.md`](NuttX_整机重启排查.md)。
 
 ### 6.3 本地路径：Git Bash 要关转换
 

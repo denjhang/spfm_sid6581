@@ -1,0 +1,314 @@
+# 屏幕冻结与整机重启：已证实什么、还缺什么、怎么修
+
+> 日期：2026-12-03
+> 适用固件：`nuttx-build/nuttx-usbnsh-v112.uf2`（md5 `1ee781f736ed9e3852306c84b0fd4e81`）
+> 涉及应用：`apps/oled_ui`（md5 `efd34b19737ca76476bfd81d5484258c`）
+> 新增探针：`apps/whyreset`、`apps/wdtest`、`apps/scrtest`
+
+---
+
+## 0. 一句话
+
+**看门狗证实是武装着的、而且真的会把整机复位（实测第 9.3 秒）。**
+但"自发重启是不是它干的"**还没有证据**——因为这块板子上
+`CHIP_RESET` 寄存器在复位后一律读成 POR，分不出复位类型。
+我找到了能分的那条通道（`POWMAN_SCRATCH`，已实测跨复位保留），
+下一步要在固件里埋心跳才能钉死。
+
+在此之前，**能先做的修复是确定的**：把 I2C 总线的一个打嗝从
+"整机重启"降级成"丢一帧"，并让界面在重启后自己回来。
+
+---
+
+## 1. 现象
+
+| 观察到的 | 之前的误判 |
+|---|---|
+| 转几圈旋钮后画面冻结 | 一度以为是编码器丢步 → 已排除，见 `NuttX_旋转编码器排查.md` |
+| 冻结时 USB 响两声 | 一度以为是 app 崩溃 → 实际是**整机复位**（`uptime` 归零） |
+| 重启后屏幕是黑的 / 定在最后一帧 | 不是故障，是**没人把 app 拉起来** |
+| 偶尔操作一下 NSH 屏幕就"活两下" | 主循环 `printf` 写阻塞 → 已修（已从代码里删干净） |
+
+两个现象必须分开看，它们的成因完全不同：
+
+- **冻结**（`uptime` 继续走、`ps` 里进程还在）＝ app 活着但不再刷屏
+- **重启**（`uptime` 归零、`ps` 里进程消失）＝ 整机复位
+
+---
+
+## 2. 已证实的事实
+
+每一条都有上板实测，命令和输出照抄。
+
+### 2.1 看门狗是武装着的，超时 10 秒
+
+```
+nsh> /mnt/xipfs/wdtest
+watchdog: flags=0x00000001 timeout=10000 ms timeleft=9250 ms running=1
+```
+
+`flags=0x01` = `WDFLAGS_ACTIVE`。超时 10000 ms，与
+`rp23xx_usbguard.c:92` 的 `USBGUARD_WDT_TIMEOUT_MS 10000` 一致。
+喂狗周期 `USBGUARD_WDT_KICK_MS 1000`（`rp23xx_usbguard.c:93`），
+由优先级 90 的 `usbguard` 线程（`rp23xx_usbguard.c:222`）在 `usleep` 循环里做。
+
+### 2.2 看门狗真的会复位整机 —— 这就是"USB 响两声"
+
+```
+nsh> /mnt/xipfs/wdtest hang
+interrupts off for 12 s now; a watchdog armed at 10 s resets the chip
+[9.3 s] SERIAL DIED -> chip reset
+```
+
+关中断 12 秒，第 9.3 秒串口直接消失、整机复位。**注意是 9.3 秒不是 10 秒**：
+`wdtest` 自己是 2 秒左右启动的，所以从看门狗开始计时算正好 10 秒。
+
+复位后重新连接：
+
+```
+nsh> cat /proc/uptime
+     40.10
+```
+
+`uptime` 归零 ⇒ 确实是整机重启，不是 app 崩溃。
+
+### 2.3 `CHIP_RESET` 在这块板子上**没用**
+
+三种复位之后读，结果完全一样：
+
+| 复位方式 | `CHIP_RESET` | `WDSEL` |
+|---|---|---|
+| 上电 | `00010000` | `00000000` |
+| NSH `reboot`（软件） | `00010000` | `00000000` |
+| `wdtest hang`（看门狗） | `00010000` | `00000000` |
+
+只有 `bit16 = POR`。看门狗复位本该留下 `bit24 = watchdog_reset_swcore`，
+`WDSEL` 本该有 `bit8 = RESET_SWCORE`，但都是 0。
+
+原因：`board_reset()` → `up_systemreset()` 走 ROM 的 reboot
+（`boards/arm/rp23xx/common/src/rp23xx_reset.c:60`），
+它会重新跑一遍上电流程，把 `POWMAN_CHIP_RESET` 重置成只剩 POR。
+
+**结论：原来打算靠 `CHIP_RESET` 查死因的方案作废。**
+
+### 2.4 `POWMAN_SCRATCH` 跨复位保留 —— 这是唯一可用的现场通道
+
+`POWMAN_SCRATCH0..3`（`0x401000b0..0x401000bc`）在三种复位后全部保留：
+
+```
+写 0xA5A50001 -> 软复位     -> 读回 A5A50001 FFFF5A5B DEADBEEF 12345678
+写 0xCAFE0002 -> NSH reboot -> 读回 CAFE0002 90A45A58 DEADBEEF 12345678
+写 0xBEEF0003 -> 看门狗复位 -> 读回 BEEF0003 E4B55A59 DEADBEEF 12345678
+```
+
+**这意味着可以在喂狗线程里每拍写一个心跳到 SCRATCH，复位后读回来，
+就知道它停在哪一刻。** 这是不依赖 flash、不依赖串口的现场记录。
+（写 flash 不行：复位时如果正在擦写，内容会丢，而且会磨损。）
+
+### 2.5 板上没有任何东西在开机后拉起界面
+
+```
+$ grep NSH_ROMFSRC /etc...
+# CONFIG_NSH_ROMFSRC is not set
+CONFIG_NSH_INITSCRIPT="init.d/rcS"
+```
+
+`CONFIG_NSH_INITSCRIPT` 只是个默认名字，没有 ROMFS 就没有这个文件。
+`whilereset`/`wdtest`/`scrtest` 这类诊断 ELF 和 `oled_ui` 一样，
+都只是**人工在串口上敲**才启动。
+
+**所以任何一次整机复位，界面就永久消失，直到有人敲命令。**
+
+---
+
+## 3. 因果链：哪一环有证据，哪一环没有
+
+假设的链条：
+
+```
+某个原因让 usbguard 线程 10 秒没跑
+  -> 硬件看门狗复位整机
+  -> USB 断开重连（响两声）
+  -> oled_ui 消失，面板定格（只写设备没有进程刷屏就停在最后一帧）
+  -> 没人重新拉起界面 -> 看起来像"砖了"
+```
+
+逐环证据强度：
+
+| 环节 | 证据 | 强度 |
+|---|---|---|
+| 饿死 10 秒 ⇒ 整机复位 | §2.2 实测 | **已证实** |
+| 复位后没有界面 | §2.5，板上无 rcS | **已证实** |
+| 面板定格 = 看起来死机 | SH1107 只写，无读命令 | **已证实** |
+| **自发重启时确实是 usbguard 被饿死** | — | **未证实** |
+
+最后一行是缺口。我原来怀疑的"I2C 填 FIFO 自旋在关中断状态下死等"
+**被我自己的代码阅读推翻了**，见 §4。
+
+---
+
+## 4. 更正：我之前说错的地方
+
+我在给用户的回复里说过"I2C 填 FIFO 的等待…而且跑在关中断的临界区里，
+连看门狗的超时中断都进不来"。**这句是错的。**
+
+看 `arch/arm/src/rp23xx/rp23xx_i2c.c:471-495`：
+
+```c
+static int rp23xx_i2c_send(struct rp23xx_i2cdev_s *priv, int last)
+{
+  ...
+  for (i = 0; i < msg->length - 1; i++)
+    {
+      while (!(i2c_reg_read(priv, RP23XX_I2C_IC_STATUS_OFFSET)
+               & RP23XX_I2C_IC_STATUS_TFNF))     /* ← 不在临界区 */
+        ;
+
+      i2c_reg_write(priv, RP23XX_I2C_IC_DATA_CMD_OFFSET, msg->buffer[i]);
+    }
+
+  while (!(i2c_reg_read(...) & RP23XX_I2C_IC_STATUS_TFNF))   /* ← 也不在 */
+    ;
+
+  flags = enter_critical_section();      /* ← 只包住最后一个字节 */
+  wd_start(&priv->timeout, I2C_TIMEOUT, rp23xx_i2c_timeout, (wdparm_t)priv);
+  i2c_reg_write(...);
+```
+
+`enter_critical_section()` 在整个文件里只出现在 4 处：
+`270`（超时回调）、`438`（receive）、`493`（send 的最后一字节）、
+以及 `rp23xx_flash_mtd.c:663`（flash 操作）。**TFNF 自旋不在其中。**
+
+所以自旋期间中断是开着的，tick 照走，优先级 90 的 `usbguard`
+（比 app 的优先级 100 更高，NuttX 数字小 = 优先级高）应该能抢占并喂狗。
+按这个读法，I2C 自旋**不会**饿死喂狗线程。
+
+**那它仍然是个 bug 吗？是。** 它会让 app 永久卡死、画面冻结——
+这是"冻结"，不是"重启"。两种现象要分开修。
+
+`CONFIG_PRIORITY_INHERITANCE` 没开（`.config` 里 `# ... is not set`），
+所以如果问题出在 `nxmutex_lock(&priv->lock)` 上（app 持有 I2C 互斥锁
+又卡在别处），优先级继承也帮不上。
+
+---
+
+## 5. 还缺的证据，以及怎么取
+
+要钉死"自发重启 = 看门狗"，只有一条路：**在复位前把现场写进
+`POWMAN_SCRATCH`**。这必须改固件（`usbguard` 在内核里，热加载 ELF 够不着）。
+
+具体的埋点（`rp23xx_usbguard.c` 的喂狗循环里，约 20 行）：
+
+```c
+/* 每拍把"心跳序号 + 上一拍耗时 + 当前是否有 I2C 传输在飞"写进 SCRATCH。
+ * 复位后用 scrtest 读回来：如果序号停在某一拍上不再前进，就说明
+ * usbguard 从那一刻起没被调度过 —— 这一条能直接证明或排除看门狗。 */
+
+#define SCR_HEARTBEAT  0x401000b0u   /* 递增序号，单调 */
+#define SCR_LASTGAP    0x401000b4u   /* 上一拍实际间隔（ms），正常 500 */
+#define SCR_STATE      0x401000b8u   /* bit0=USB 已枚举 bit1=I2C 忙 */
+
+static uint32_t s_hb;
+...
+  *(volatile uint32_t *)SCR_HEARTBEAT = ++s_hb;
+  *(volatile uint32_t *)SCR_LASTGAP  = now - last;
+```
+
+判读方法：
+
+| 复位后 SCRATCH | 含义 |
+|---|---|
+| `HEARTBEAT` 在增长、`LASTGAP ≈ 500` | 不是看门狗；往别处查（掉电、HardFault） |
+| `HEARTBEAT` 停住、`LASTGAP` 巨大或 0 | **usbguard 被饿死 ⇒ 看门狗复位，实锤** |
+| `SCRATCH` 全 0 / 全 FF | 真掉电（RAM 都没保住），查供电 |
+
+同时还要在 `rp23xx_i2c_transfer()` 入口/出口各写一次 `SCR_STATE`，
+这样能知道复位那一刻总线是不是正忙。
+
+---
+
+## 6. 修复方案（按优先级）
+
+前两条是**能卖的最低门槛**，且可以合并成一次烧录。
+
+### P0-a：I2C 的 FIFO 等待加超时
+
+**位置**：`arch/arm/src/rp23xx/rp23xx_i2c.c:471-495`
+**改动**：把两个 `while (!(STATUS & TFNF));` 换成有次数上限的等待，
+超了返回 `-ETIMEDOUT`。
+
+**效果**：排线抖一下、屏忙一拍 ⇒ 丢一帧、记一次错误，而不是 app 永久卡死。
+现在 `sh1107_page.c` 里已经有熔断和重试逻辑，但它在自旋**之后**，进不去。
+
+**风险**：低。纯粹是把无限等改成有限等。
+
+### P0-b：开机自动拉起界面
+
+**位置**：`boards/arm/rp23xx/common/src/rp23xx_usbguard.c`
+**改动**：在 USB 枚举成功（`rp23xx_usbguard_enumerated()` 被调用，
+即 `rp23xx_usbguard.c:192`）之后，`posix_spawn` 一次 `/mnt/xipfs/oled_ui`。
+
+**效果**：任何原因复位（看门狗、掉电、主动 reboot）之后，
+界面 3 秒内自己回来，不需要人敲串口。
+
+**风险**：中。要防止重复 spawn（枚举可能多次触发），
+以及 littlefs 还没挂载时 spawn 失败要重试。
+
+### P1：应用层自愈
+
+**位置**：`apps/oled_ui`（热加载，不用烧固件）
+**改动**：I2C 连续错误 N 次 → 关屏重开（`0xAE`/`0xAF`）+ 重发全屏 +
+`force_full = true`，不退出进程。
+
+**效果**：屏被静电打一下、总线恢复了之后能自己缓过来。
+
+### P1：喂狗逻辑独立于被它监视的东西
+
+现在的喂狗是 `usbguard` 线程自己每秒一次。如果这个线程因为任何原因
+（不是我们预期的原因）停摆，看门狗就复位。可以考虑：
+- 提高 `usbguard` 优先级（现在 90，`hpwork` 是 224）
+- 或者用硬件定时器 / 另一个独立线程喂狗
+
+**风险**：高（动调度会影响 SID 实时性），除非 §5 的证据指向这里，
+否则**先不做**。
+
+---
+
+## 7. 验收标准
+
+改完之后，必须能用可重复的方式证明这四条：
+
+| # | 怎么测 | 期望 |
+|---|---|---|
+| 1 | `wdtest hang` 12 秒 | 整机复位、`uptime` 归零（证明看门狗仍在保护） |
+| 2 | 复位后 3 秒内 `ps` / 看屏 | `oled_ui` 已在跑，画面正常（P0-b） |
+| 3 | 运行中拔插 SDA 线 3 次 | 画面卡顿后自己恢复，**不整机复位**（P0-a） |
+| 4 | 正常运行 30 分钟，每 3 秒 `ps` | `oled_ui` pid 不变、`uptime` 连续（无自发重启） |
+
+第 3 条是核心：**把"排线抖一下"和"整机重启"这两件事分开**。
+第 4 条是长时间稳定性，也是唯一能回答"还会不会自己重启"的判据。
+
+---
+
+## 8. 现在能拿到的工具
+
+| 工具 | 命令 | 作用 |
+|---|---|---|
+| `whyreset` | `/mnt/xipfs/whyreset` | 读 `CHIP_RESET`+`WDSEL`，落盘 `/mnt/xipfs/WHY`（**结论：分不出复位类型**） |
+| `wdtest` | `/mnt/xipfs/wdtest` | 只读看门狗状态 |
+| `wdtest` | `/mnt/xipfs/wdtest hang` | 关中断 12 秒，主动触发看门狗复位（复现"USB 响两声"） |
+| `scrtest` | `/mnt/xipfs/scrtest` | 读写 `POWMAN_SCRATCH`（**结论：跨复位保留**） |
+| `scrtest` | `/mnt/xipfs/scrtest write 0x1234` | 写标记，配合 NSH `reboot` 验证保留 |
+
+三个探针的三个坑，都写进代码注释了：
+
+1. `MODULE = m` 才会编成热加载 ELF；漏了会得到一个 0 字节的空壳，
+   NSH 报 `command not found`。
+2. 输出路径必须是 `/mnt/xipfs/` 开头；根目录不可写，`open` 返回 ENOENT。
+3. 不能引用 `board_reset()` —— 那个符号不在模块符号表里，
+   整个 ELF 加载失败，症状同样是 `command not found`。要复位只能用 NSH 的 `reboot`。
+
+另外 `wdtest` 里"关中断计时"不能用 `clock_gettime`（时基靠 tick，
+中断一关时间就停），必须读 `TIMER0 TIMERAWL`（`0x400b0028`，1 MHz
+自由计数器，MMIO 读不依赖中断）。第一版用数循环当计时，
+实际不到 1 秒就退出，得出"看门狗没武装"的**假结论**。
