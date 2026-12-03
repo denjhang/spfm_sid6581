@@ -1,8 +1,8 @@
 # NuttX 屏幕应用：SH1107 OLED 使用说明
 
-日期：2026-12-02（v1.12）
-适用固件：`nuttx-build/nuttx-usbnsh-v112.uf2`，md5 **`1ee781f736ed9e3852306c84b0fd4e81`**
-适用应用：`apps/oled_ui`，md5 **`0160f2b53edd1a95813297e21831135d`**
+日期：2026-12-03（v1.13）
+适用固件：`nuttx-build/nuttx-usbnsh-v114.uf2`，md5 **`999c528551864056324e758ff42aada1`**
+适用应用：`apps/oled_ui`，md5 **`f331e02c266199d0f447a78953e51fb3`**
 硬件：1.5 寸 128x128 SH1107，4 针 I2C，接 **SDA=GPIO20 / SCL=GPIO17（I2C0）**，地址 `0x3c`
 
 > 本文只讲怎么用。驱动为什么这么写（以及之前字形被横切的真正原因）在
@@ -164,14 +164,26 @@ oled_console: selftest, 16 pages of 0xff
 
 这是真正在用的那个 app，`oled_console` 只是驱动验证工具。
 
+**v1.13 起不用手动起了**：固件里的 `usbguard` 在 USB 枚举成功之后会
+`posix_spawn` 一次 `/mnt/xipfs/oled_ui --rot=90`，失败每 500 ms 重试、
+60 秒后放弃。所以上电、`reboot`、看门狗复位之后界面都会自己回来。
+下面这些命令现在只在**换版本 / 调试**时用。
+
 ```powershell
 # 上传（走 HID，禁止串口）
 .\build\rpfm_fs.exe put .\nuttx-build\tmp\oled_ui.elf /oled_ui
 ```
 
+换版本的正确姿势（先 kill 再起，**中间要等一下**，否则两个实例抢
+`/dev/i2c0` 会撕裂成满屏乱码）：
+
+```
+nsh> kill 7 && sleep 2 && /mnt/xipfs/oled_ui --rot=90 &
+```
+
 ```
 nsh> /mnt/xipfs/oled_ui &            # 正常跑，旋钮可操作
-nsh> /mnt/xipfs/oled_ui --walk &     # 自动走查 94 步 + 25 张截图，跑完退出
+nsh> /mnt/xipfs/oled_ui --walk       # 自动走查 98 步 + 29 张截图，跑完退出
 nsh> /mnt/xipfs/oled_ui --demo &     # 自走模式：不碰 GPIO，无限轮播所有页面
 nsh> /mnt/xipfs/oled_ui --dump &     # 每 50 帧把帧缓冲写成 /UILOG（ASCII）
 nsh> /mnt/xipfs/oled_ui --rot=90 &   # 直接起在某个角度（0/90/180/270）
@@ -336,8 +348,8 @@ arm-none-eabi-size nuttx-build/tmp/oled_ui.elf      # 必须看 bss
 
 **每次改完都要看 `arm-none-eabi-size`。** bss 超过 18–23 KB 之间某个值时，
 NuttX 装载器会静默拒收，NSH 只打 `command not found`（详见
-`NuttX_应用开发全流程.md` §5.0b）。当前基线：`text 62,516 / data 3,048 /
-bss 18,400`。
+`NuttX_应用开发全流程.md` §5.0b）。当前基线：`text 63,060 / data 3,048 /
+bss 18,408`。
 
 源码目录结构：
 
@@ -434,7 +446,36 @@ void OLED_init(void)                { for (i=0;i<25;i++) send_cmd(OLED_init_cmd[
 | 90 度帧率 | 主页 95→65、Settings 52→42、Display 73→70、Console 98→96、Status 38→33；静止页不变 |
 | I2C 错误 | 全程 `err=0`，无熔断 |
 | `--rot=90` 上板 | 以 90 度起跑，旋钮可操作 |
-| bss | `text 62,516 / data 3,048 / bss 18,400`，仍在装载器上限内 |
+| bss | `text 63,060 / data 3,048 / bss 18,408`，仍在装载器上限内 |
+
+### 9.3 v1.13：屏幕不再"随机死机"（2026-12-03）
+
+固件 md5 `999c528551864056324e758ff42aada1`，
+app md5 `f331e02c266199d0f447a78953e51fb3`。
+
+| 项 | 结果 |
+|---|---|
+| I2C FIFO 等待加超时 | `rp23xx_i2c.c` 两个无限 `while(!TFNF)` 改成 10 ms 有界轮询，超时返回 `-ETIMEDOUT` |
+| 开机自动拉起界面 | `usbguard` 枚举成功后 `posix_spawn`，失败 500 ms 重试、60 s 放弃 |
+| 面板三级自愈 | 连续失败 1/2/≥3 轮分别停 1 s / 3 s / 整片重初始化 + 整屏重发 |
+| 复位取证 | `POWMAN_SCRATCH0/1/2` 心跳；实测 `SCRATCH0` 每 500 ms +1、`SCRATCH1` 恒 `0x1f4` |
+| `CHIP_RESET` 是否可用 | **不可用**：上电 / `reboot` / 看门狗复位后都读成 `0x00010000`(POR) |
+| `POWMAN_SCRATCH` 是否跨复位 | **是**：三种复位后标记全部保留 |
+| 看门狗是否会真的复位 | **是**：`wdtest hang` 关中断，第 9.3 s 串口打断、`uptime` 归零 |
+| 烧完自动启动 | 83 s 时 `ps` 里已有 `oled_ui`（PID 7），无人敲命令 |
+| `reboot` 后自动启动 | 34.7 s 时界面回来 |
+| 看门狗复位后自动启动 | 91.9 s 时界面回来 |
+| 30 秒 soak | PID 全程为 7 不变，`uptime` 121→172 单调递增，无复位 |
+| littlefs 是否被覆盖 | 内容全在（uf2 只覆盖 `0x10000000` 起，不碰 `0x80000` 的卷） |
+| `--walk` 回归 | `WALK-OK shots=29 bad=0`，四档旋转仍 `4 angles match` |
+
+**没验证到的**：三级退避的深度恢复路径本身没有被真实 I2C 故障触发过
+（要拉线才能测）。它是原有一档退避的严格扩展，正常路径不回归，但
+「真能救回一块乱掉的面板」只有下次出问题时才知道。
+
+**踩过的坑**：`kill` 之后不等干净就起新实例，两个进程抢 `/dev/i2c0`，
+`--walk` 29 步里错 12 步（全是 `transition still active`）。
+换版本一定要 `kill <pid> && sleep 2 && 起新的`。
 
 ---
 

@@ -1,4 +1,12 @@
-"""打包 nuttx-v1.6 的 bin 与 src 两个 zip。
+"""打包 nuttx-v1.13 的 bin 与 src 两个 zip。
+
+nuttx-v1.13：屏幕不再"随机死机"
+  - I2C 填 FIFO 的无限自旋改成 10 ms 有界等待：排线抖一下只丢一帧
+  - USB 枚举后自动拉起 oled_ui：任何复位之后界面自己回来
+  - 面板三级自愈：连续失败三轮就整片重初始化 + 整屏重发
+  - 复位取证：POWMAN_SCRATCH 心跳（CHIP_RESET 分不出复位类型）
+  - 新探针 whyreset / wdtest / scrtest
+  - 四向屏幕旋转（0/90/180/270）
 
 nuttx-v1.7：屏幕变成终端
   - serial 层新增 /dev/conmon：控制台字节流镜像（固件 md5 fc1cd8ce...）
@@ -10,15 +18,17 @@ import os
 import zipfile
 
 ROOT = r"E:\working\zcode-projects\spfm_sid6581"
-TAG = "nuttx-v1.12"
+TAG = "nuttx-v1.13"
 
 OUT_BIN = os.path.join(ROOT, f"spfm_sid6581-{TAG}-bin.zip")
 OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
 
 # 固件产物 + 上位机工具 + 已编好的热加载 app
 BIN_FILES = [
-    ("nuttx-build/nuttx-usbnsh-v112.uf2",       "firmware/nuttx-usbnsh-v1.12.uf2"),
-    ("nuttx-build/nuttx-usbnsh-v112.config",    "firmware/nuttx-usbnsh-v1.12.config"),
+    ("nuttx-build/nuttx-usbnsh-v114.uf2",       "firmware/nuttx-usbnsh-v1.13.uf2"),
+    ("nuttx-build/nuttx-usbnsh-v114.config",    "firmware/nuttx-usbnsh-v1.13.config"),
+    # 上一版固件，留作对照（没有自动启动和 I2C 超时）
+    ("nuttx-build/nuttx-usbnsh-v112.uf2",       "firmware/prev-v1.12.uf2"),
     # 救砖用的 CDC-only 固件
     ("nuttx-build/nuttx-recovery-cdc-only.uf2", "firmware/nuttx-recovery-cdc-only.uf2"),
     # 上一个版本，留作对照（有心跳灯、无 /dev/gpio）
@@ -29,6 +39,10 @@ BIN_FILES = [
     ("build/rpfm_bootsel.exe",                  "host/rpfm_bootsel.exe"),
     # 已经编好的热加载 app，可以直接 put 上去
     ("nuttx-build/tmp/oled_ui-v112.elf",        "apps/oled_ui"),
+    # 诊断探针：复位原因 / 看门狗 / POWMAN_SCRATCH
+    ("nuttx-build/tmp/whyreset.elf",             "apps/whyreset"),
+    ("nuttx-build/tmp/wdtest.elf",               "apps/wdtest"),
+    ("nuttx-build/tmp/scrtest.elf",              "apps/scrtest"),
     ("nuttx-build/tmp/hello.elf",               "apps/hello"),
     ("nuttx-build/tmp/gpiotest.elf",            "apps/gpiotest"),
     ("nuttx-build/tmp/oled.elf",                "apps/oled"),
@@ -102,6 +116,7 @@ DOCS_BIN = (
     "docs/NuttX_USBHID_RPFM_实测.md",
     "docs/NuttX_ELF热加载_实测.md",
     "docs/NuttX_旋转编码器排查.md",
+    "docs/NuttX_整机重启排查.md",
 )
 
 
