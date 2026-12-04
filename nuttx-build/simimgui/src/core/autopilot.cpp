@@ -10,8 +10,10 @@
 // 但屏从此不再刷新 —— 进程活着、画面死了。
 #include "autopilot.h"
 
+#include "core/app_mode.h"
 #include "core/crash_handler.h"
 #include "core/log_panel.h"
+#include "core/screenshot.h"
 #include "mirror/mirror_hid.h"
 #include "oled/host_enc.h"
 #include "oled/host_oled_ui.h"
@@ -106,7 +108,18 @@ void ActBegin(const char *name, int mode)
     s_actMode = mode;
     s_probeAt = 0;
     CrashHandler::Note(name);
-    Say("--> %s   [t=%u ms, frames=%d]", name, s_actT0 - s_t0, s_framesAtStart);
+
+    /* 每一步开始时拍一张**真实窗口画面**：报告里每个 PASS/FAIL 旁边
+     * 都能对上那一刻的界面。用户要判"模式按钮到底做出来没有"，
+     * 靠这堆 step_XX.png 直接看，不用信我的描述。 */
+    {
+        static int shotSeq = 0;
+        char path[64];
+        snprintf(path, sizeof(path), "step_%02d.png", shotSeq++);
+        Screenshot::Request(path);
+        Say("--> %s   [t=%u ms, frames=%d]  shot=%s",
+            name, s_actT0 - s_t0, s_framesAtStart, path);
+    }
 }
 
 /* 每帧采样（Tick 里调） */
@@ -120,9 +133,17 @@ void ActSample()
     unsigned now = GetTickCount();
     if (now - s_probeAt >= 200) {
         s_probeAt = now;
-        Say("    ....  t+%4u ms  frames=%d  hash=%08X  ui=%d",
-            now - s_actT0, host_panel_frames(), h,
-            host_oled_ui_running());
+        if (s_actMode == 3) {
+            Say("    ....  t+%4u ms  hash=%08X  mirror frames=%u chunks=%u fails=%u"
+                "  mf=%d mk=%d mc=%d",
+                now - s_actT0, h, MirrorHid::Frames(), MirrorHid::Chunks(),
+                MirrorHid::Fails(), (int)s_mirrorSawFrame,
+                (int)s_mirrorKeySent, (int)s_mirrorSawChange);
+        } else {
+            Say("    ....  t+%4u ms  frames=%d  hash=%08X  ui=%d",
+                now - s_actT0, host_panel_frames(), h,
+                host_oled_ui_running());
+        }
     }
 
     /* mode 3：投屏 + 遥控。观测量全部来自 MirrorHid（板子的真实画面）。
@@ -265,36 +286,44 @@ void ActDemoOn()
     ActBegin("切回自走演示 (demo on)", 1);
 }
 
-void ActConnectHid()
-{
-    /* 先切回手动。原因不是"为了测这个动作"，而是**判据需要**：
-     * LUMEN 只刷脏页（lm_ui.c:582-592），而 demo 脚本里有一段
-     * `{ DM_OK, 1, 2600 }` 的静态等待 —— 那 2.6 s 里画面合法地不动。
-     * demo 模式下编码器又整段被跳过（oled_ui.c 的 `if (!s_demo)`），
-     * 戳旋钮也没用。手动模式里戳一格必定产生脏页，frames 就必须涨，
-     * 这样"屏死了"和"画面正好没变"才分得开。 */
-    InputPanel::SetDemo(false);
-    host_enc_post_steps(1);
+/* ===== 模式切换（顶部按钮背后就是这一个函数）=====
+ *
+ * 用户的要求是"GUI 要明确模拟模式和投屏模式，必须用按钮区分"。
+ * 所以自检也必须走按钮背后那个函数（AppMode::SwitchTo），
+ * 不能像以前那样自己去调 MirrorHid::Open —— 那样测的是旧路径。
+ */
+void ArmMirrorVerify();
 
-    std::string err;
-    CrashHandler::Note("MirrorHid::Open");
-    bool ok = MirrorHid::Open(&err);
+void ActModeMirror()
+{
+    bool ok = AppMode::SwitchTo(AppMode::MODE_MIRROR);
     if (ok) {
-        Say("    info  HID 已连上");
-        ActBegin("Connect HID + 收帧", 1);
+        Say("    info  已切到投屏模式（点数 = AppMode::SwitchTo）");
+        ArmMirrorVerify();
+        ActBegin("按钮切到投屏 + 收帧 + 遥控 NEXT", 3);
     } else {
-        Say("    info  HID 未连上：%s（没有板子，按跳过处理）", err.c_str());
-        ActBegin("Connect HID（无板子，只要求不崩）", 0);
+        Say("    SKIP  没有板子：%s", AppMode::LastError());
+        ArmMirrorVerify();
+        ActBegin("按钮切到投屏（无板子，要求留在模拟模式且不崩）", 0);
     }
 }
 
-void ActHidDisconnect()
+void ActModeSim()
 {
-    MirrorHid::Close();
+    bool ok = AppMode::SwitchTo(AppMode::MODE_SIM);
     Say("    info  Close() 阻塞 %lu ms (%s)",
         (unsigned long)MirrorHid::LastCloseMs(), MirrorHid::LastCloseDetail());
+    if (!ok) {
+        Say("    FAIL  切回模拟失败：%s", AppMode::LastError());
+        s_fail++;
+        ActBegin("切回模拟", 0);
+        return;
+    }
+
+    /* 戳一格：模拟模式下按键必须回到本机那条路上，
+     * 本机帧数会涨 —— 这就是"屏幕和按键都回来了"的证据。 */
     host_enc_post_steps(1);
-    ActBegin("Disconnect HID + 转一格", 1);
+    ActBegin("按钮切回模拟 + 本机转一格", 1);
 }
 
 void ActReplayDemo()
@@ -303,35 +332,14 @@ void ActReplayDemo()
     ActBegin("载入 DEMO.BIN 回放", 1);
 }
 
-/* 断开后再连一次。这一步专门验代次守卫：Close 之后旧 worker 可能还在
- * 一次 1.5 s 的超时里，紧接着 Open 会把 s_run 重新置 1 —— 没有代次
- * 检查的话旧 worker 会"复活"成第二个采集者，两边抢同一个设备。 */
-void ActReconnect()
-{
-    std::string err;
-    CrashHandler::Note("MirrorHid::Open (2nd)");
-    bool ok = MirrorHid::Open(&err);
-    if (ok) {
-        Say("    info  第二次连上");
-        ActBegin("断开后重连 HID", 1);
-    } else {
-        Say("    info  第二次未连上：%s", err.c_str());
-        ActBegin("断开后重连（无板子，只要求不崩）", 0);
-    }
-}
-
-/* 投屏 + 遥控一起验（本文件里唯一真正碰板子那条功能链的步骤）。 */
-void ActMirrorVerify()
+/* 投屏 + 遥控的观测状态清零。Mode 3 的判据见 ActSample/ActEnd。 */
+void ArmMirrorVerify()
 {
     memset(s_mirrorPrev, 0, sizeof(s_mirrorPrev));
     s_mirrorSawFrame = false;
     s_mirrorSawChange = false;
     s_mirrorKeySent = false;
     s_mirrorKeyAt = 0;
-    ActBegin("投屏收帧 + 遥控 NEXT", MirrorHid::IsOpen() ? 3 : 0);
-    if (!MirrorHid::IsOpen()) {
-        Say("    info  HID 没连上，这一步跳过");
-    }
 }
 
 struct Action {
@@ -341,16 +349,15 @@ struct Action {
 };
 
 const Action kActions[] = {
-    { 2000,  "demo off",        ActDemoOff },
-    { 4500,  "knob",            ActKnob },
-    { 6500,  "demo on",         ActDemoOn },
-    { 9000,  "connect hid",     ActConnectHid },
-    { 12500, "mirror + keys",   ActMirrorVerify },
-    { 18000, "disconnect hid",  ActHidDisconnect },
-    { 20500, "replay demo",     ActReplayDemo },
-    { 24000, "reconnect hid",   ActReconnect },
-    { 27500, "mirror + keys 2", ActMirrorVerify },
-    { 33000, "disconnect hid2", ActHidDisconnect },
+    { 2000,  "demo off",          ActDemoOff },
+    { 4500,  "knob (sim)",        ActKnob },
+    { 6500,  "demo on",           ActDemoOn },
+    { 9000,  "btn -> mirror",     ActModeMirror },
+    { 15000, "btn -> sim",        ActModeSim },
+    { 18000, "btn -> mirror #2",  ActModeMirror },
+    { 24000, "btn -> sim #2",     ActModeSim },
+    { 27000, "knob (sim)",        ActKnob },
+    { 29500, "replay demo",       ActReplayDemo },
 };
 const size_t kN = sizeof(kActions) / sizeof(kActions[0]);
 

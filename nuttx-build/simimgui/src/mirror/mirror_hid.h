@@ -45,6 +45,14 @@ unsigned Incomplete();   // 因为半帧被丢弃的次数
 unsigned Fails();        // GET_REPORT 失败次数
 unsigned Timeouts();     // 失败里有多少是设备超时（没应答）
 
+// 设备是否已经彻底不应答（连续 3 轮一个报告都没拿到）。
+//
+// 这是**固件侧**的已知缺陷：高频 GET_REPORT 打一段时间后板子 EP0 停止
+// 应答，重新打开句柄也没用，只能断电/复位。检测到之后采集线程会停手，
+// 免得界面一直卡在 5 秒超时的节奏里。UI 必须把这件事说出来，
+// 否则用户只会看到"画面不动了"。
+bool Wedged();
+
 // 上一次 Close() 阻塞了多久（毫秒）。自检用它判"断开投屏会不会冻住 UI"。
 unsigned long LastCloseMs();
 const char *LastCloseDetail();   // 分阶段耗时（置标志 / 打断 I/O / 拿锁）

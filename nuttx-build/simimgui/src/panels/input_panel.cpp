@@ -18,6 +18,7 @@
 // 三档就退化成"每次按下都算 OK"。所以这里坚持给**电平**，不给事件。
 
 #include "input_panel.h"
+#include "core/app_mode.h"
 #include "core/log_panel.h"
 #include "file_browser.h"
 #include "mirror/mirror_hid.h"
@@ -44,9 +45,43 @@ static DWORD s_remoteSwDown = 0;
 static bool  s_remoteSwHeld = false;
 static bool  s_remoteSwLongSent = false;   /* 按住期已发过 LONG BACK */
 
-bool Remote() { return MirrorHid::IsOpen(); }
+/* **模式由 AppMode 唯一决定**，这里不再自己看 MirrorHid::IsOpen()：
+ * "投屏"如果不是显式模式，就会出现"屏幕是本机、按键发到板上"这种
+ * 谁也说不清的中间态。 */
+bool Remote() { return AppMode::IsMirror(); }
 
 bool IsDemo() { return host_demo_is_on() != 0; }
+
+/* 键盘边沿用：上一帧的按下状态。定义放前面是因为 ReleaseLocalInputs()
+ * 也要清它，而那个函数在键盘小节之前。 */
+static bool s_prevPrev, s_prevNext, s_prevSw;
+
+/* 停掉本机那份节奏脚本（切进投屏模式时调）。
+ * 只清"脚本"这一路 SW 电平，键盘/面板按钮的不动 —— 它们本来就在
+ * 投屏模式下改走遥控了。 */
+void StopLocalScript()
+{
+    host_demo_set(0);
+    host_enc_set_sw_src(HOST_SW_SCRIPT, 0);
+}
+
+/* 把所有**本机**输入源清零（三路 SW 电平 + 本地跟踪标志）。
+ *
+ * 为什么需要这个：切进投屏模式之后 PumpKeyboard 走的是遥控分支，
+ * 再也不碰 host_enc_set_sw_src(HOST_SW_KBD, ...)。如果切模式那一刻
+ * 用户正按着 Enter，那一路电平就**永久停在 1**；切回模拟模式后
+ * port_keys() 一直返回 ENTER，LUMEN 判定为长按 → 自己蹦回主页。
+ * 症状是"切回模拟后界面自己乱跳"，而且和按键毫无关系，很难查。 */
+void ReleaseLocalInputs()
+{
+    host_demo_set(0);
+    host_enc_set_sw_src(HOST_SW_SCRIPT, 0);
+    host_enc_set_sw_src(HOST_SW_KBD, 0);
+    host_enc_set_sw_src(HOST_SW_BUTTON, 0);
+    s_swKbd = false;
+    s_swBtn = false;
+    s_prevPrev = s_prevNext = s_prevSw = false;
+}
 
 /* 切换演示/手动 = **只开关节奏脚本**，不重启 oled_ui 线程。
  *
@@ -146,9 +181,6 @@ void RemoteSwTick()
 // 开着的时候方向键被 ImGui 的导航层吃掉，焦点会在控件之间乱跳
 // （用户的原话："光标键一动，聚焦就跑到 Export PNG 上去了"），
 // 回车也变成"激活当前控件"而不是我们的 OK 键。
-namespace {
-
-bool s_prevPrev, s_prevNext, s_prevSw;
 
 bool Down(int vk)
 {
@@ -159,8 +191,6 @@ void ClearEdge()
 {
     s_prevPrev = s_prevNext = s_prevSw = false;
 }
-
-} // namespace
 
 void PumpKeyboard()
 {
@@ -211,45 +241,43 @@ void PumpKeyboard()
 
 void Render()
 {
-    ImGui::Text("板上 oled_ui.c");
+    ImGui::Text("按键");
     ImGui::Separator();
-    ImGui::TextDisabled("同一份 C 在本机编译运行");
 
-    ImGui::Spacing();
-    ImGui::Text("当前模式");
-    if (IsDemo()) {
+    /* 模式不在这里切 —— 顶部那条是唯一的入口。这里只**说明**按键会去哪，
+     * 免得两个地方都能切、状态打架。 */
+    if (AppMode::IsMirror()) {
+        ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.65f, 1.0f),
+                           "投屏模式：按键发给板子（HID 遥控）");
+        ImGui::TextDisabled("板上 oled_ui 收到后走它自己的编码器入口");
+    } else if (IsDemo()) {
         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
-                           "自走演示 —— 界面上看到的一切都是它自己动的");
+                           "模拟模式：本机演示脚本自己在转");
         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
                            "此时旋钮 / SW 被忽略");
-    } else if (Remote()) {
-        ImGui::TextColored(ImVec4(0.5f, 0.9f, 1.0f, 1.0f),
-                           "遥控 —— 按键发给板子，屏幕上看到的是板子的画面");
     } else {
-        ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f),
-                           "手动 —— 只响应下面的旋钮 / SW / 键盘（本机模拟）");
+        ImGui::TextColored(ImVec4(0.55f, 0.80f, 1.0f, 1.0f),
+                           "模拟模式：按键喂给本机的 oled_ui.c");
     }
 
     ImGui::Spacing();
     bool demo = IsDemo();
-    if (ImGui::Checkbox("Demo (self-driving)", &demo)) {
+    ImGui::BeginDisabled(AppMode::IsMirror());
+    if (ImGui::Checkbox("本机自走演示", &demo)) {
         SetDemo(demo);
         LogPanel::Add("demo mode %s", demo ? "on" : "off");
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("开：板上 --demo，完全不碰编码器，界面自己巡游。\n"
-                          "关：重启成真实输入模式，才接收下面的按键。\n"
-                          "切换会重启那个线程，屏幕上会闪一下。");
+        ImGui::SetTooltip("让本机那份 oled_ui 自己巡游，用来长时间盯稳定性。\n"
+                          "投屏模式下不可用 —— 那时屏幕是板子的画面。");
     }
-    if (ImGui::Button(IsDemo() ? "切到手动操作" : "切回自走演示", ImVec2(-1, 0))) {
-        SetDemo(!IsDemo());
-    }
+    ImGui::EndDisabled();
 
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Text("Encoder");
 
-    ImGui::BeginDisabled(IsDemo());
+    ImGui::BeginDisabled(IsDemo() && !AppMode::IsMirror());
 
     if (ImGui::Button("<< Prev", ImVec2(-1, 30))) {
         if (Remote()) RemoteStep(-1); else host_enc_post_steps(-1);
@@ -300,9 +328,12 @@ void Render()
     ImGui::BulletText("  > 1200ms   回主页");
 
     if (!IsDemo()) {
-        int pend = host_enc_pending();
         ImGui::Spacing();
-        ImGui::TextDisabled("pending steps: %d", pend);
+        if (AppMode::IsMirror()) {
+            ImGui::TextDisabled("已发到板子的按键：%u", MirrorHid::KeysSent());
+        } else {
+            ImGui::TextDisabled("pending steps: %d", host_enc_pending());
+        }
 
         /* 键盘走 GetAsyncKeyState，与焦点无关。唯一的例外是正在某个
          * 输入框里打字（WantTextInput）—— 那时不抢键，这里要说一声。 */

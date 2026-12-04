@@ -9,6 +9,7 @@
 // 在 LeftPane 里切换。
 
 #include "oled_panel.h"
+#include "core/app_mode.h"
 #include "core/gui_renderer.h"
 #include "oled/host_panel.h"
 #include "panel_model.h"
@@ -116,9 +117,14 @@ static void ExportPng()
     static uint8_t pages[16][128];
     static unsigned char hidFb[2048];
 
-    int isHid    = (MirrorHid::IsOpen() && MirrorHid::Snapshot(hidFb)) ? 1 : 0;
-    int isMirror = (MirrorClient::IsOpen() && MirrorClient::HaveFrame()) ? 1 : 0;
-    int isReplay = PanelReplay::IsLoaded() ? 1 : 0;
+    /* 导出的必须是**屏幕上正显示的那一路**，判据和 Render() 一致：
+     * 投屏模式 → 板子的帧；模拟模式 → 本机帧缓冲；回放 → .bin。
+     * 以前这里直接用 MirrorHid::IsOpen()，模拟模式下也能导出一张
+     * 板子的画面 —— 文件名叫 panel_XX.png，谁看都会以为是本机的。 */
+    int isHid    = (AppMode::IsMirror() && MirrorHid::Snapshot(hidFb)) ? 1 : 0;
+    int isMirror = (AppMode::IsMirror() && MirrorClient::IsOpen() &&
+                    MirrorClient::HaveFrame()) ? 1 : 0;
+    int isReplay = (!AppMode::IsMirror() && PanelReplay::IsLoaded()) ? 1 : 0;
 
     if (!isHid && !isMirror && !isReplay) {
         for (int p = 0; p < 16; p++) host_panel_page(p, pages[p]);
@@ -162,14 +168,17 @@ static void SourceBanner(const char *tag, ImVec4 color, const char *detail)
 
 void OledPanel::Render()
 {
-    // 优先级：MIRROR > REPLAY > LIVE
-    // MIRROR 有两条传输（HID / 串口），哪个有帧就显示哪个；HID 优先。
-    if (MirrorHid::IsOpen()) {
+    /* 数据源由**模式**决定，不看连接状态。
+     *
+     * 以前是"MirrorHid::IsOpen() 就显示 HID"，于是出现了没人能解释的中间态：
+     * 用户以为自己在模拟模式，屏幕上却是板子的画面；或者反过来"怎么点
+     * Connect 都没反应"。现在模式由顶部那排按钮唯一决定，这里只按模式分派。 */
+    if (AppMode::IsMirror()) {
         /* 整帧只拷一次。逐像素调 MirrorHid::Pixel() 是每帧 16384 次抢锁，
          * 足够把 UI 拖到个位数帧率 —— 视觉上和"卡死"没区别。 */
         static unsigned char fb2048[2048];
         if (MirrorHid::Snapshot(fb2048)) {
-            SourceBanner("板子实时 / HID", ImVec4(0.4f, 1.0f, 0.5f, 1.0f),
+            SourceBanner("投屏模式 / 板子实时", ImVec4(0.4f, 1.0f, 0.5f, 1.0f),
                          "来自 2E8A:1090 的 GET_REPORT 上行");
             const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                        ImGui::GetContentRegionAvail().y);
@@ -184,21 +193,36 @@ void OledPanel::Render()
         }
 
         /* 连上了但还没收齐一帧：说清楚在等什么，不要退回成本机模拟让人误判 */
-        SourceBanner("板子实时 / HID（等第一帧）", ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
-                     "已连上设备，还没收齐 54 个 chunk");
+        SourceBanner("投屏模式 / 等第一帧", ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
+                     "HID 已连上，还没收齐 54 个 chunk");
         ImGui::Spacing();
         ImGui::TextDisabled("frames %u  chunks %u  bad %u  half %u  fails %u",
                             MirrorHid::Frames(), MirrorHid::Chunks(),
                             MirrorHid::BadChunks(), MirrorHid::Incomplete(),
                             MirrorHid::Fails());
         ImGui::Spacing();
-        ImGui::TextWrapped("板上是否在跑 mirror？\n"
+        if (MirrorHid::Wedged()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.30f, 1.0f),
+                               "设备已停止应答 —— 板子需要重新上电/复位");
+            ImGui::TextWrapped("固件侧已知缺陷：高频 GET_REPORT 打一段时间后 "
+                               "EP0 不应答，重新打开句柄也没用。");
+            return;
+        }
+        if (MirrorHid::Fails() > 0 && MirrorHid::Frames() == 0) {
+            ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.45f, 1.0f),
+                               "设备不应答（%u 次超时）—— 板上 oled_ui / mirror 没在跑？",
+                               MirrorHid::Timeouts());
+            ImGui::Spacing();
+        }
+        ImGui::TextWrapped("板上需要跑着这两个进程，投屏才有数据：\n"
                            "  runelf /mnt/xipfs/oled_ui --rot=90 &\n"
                            "  runelf /mnt/xipfs/mirror &");
         return;
     }
 
-    if (MirrorClient::IsOpen() && MirrorClient::HaveFrame()) {
+    /* 串口那条（兜底传输）也只在投屏模式下显示：模拟模式里屏幕必须
+     * 老老实实是本机那份 oled_ui 的画，否则"我在模拟模式"这句话就不成立。 */
+    if (AppMode::IsMirror() && MirrorClient::IsOpen() && MirrorClient::HaveFrame()) {
         SourceBanner("板子实时 / 串口", ImVec4(0.4f, 1.0f, 0.5f, 1.0f),
                      "来自 CDC 的 MSH1 整帧包");
         const int scale = fitScale(ImGui::GetContentRegionAvail().x,

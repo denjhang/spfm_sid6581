@@ -13,6 +13,8 @@ void PumpKeyboard();
 
 // 连上 HID 之后就进"遥控"：按键发给板子，本机模拟那份停手
 bool Remote();
+void StopLocalScript();   // 切进投屏模式时停掉本机节奏脚本
+void ReleaseLocalInputs();// 切模式时把本机三路 SW 电平全部清零
 void RemoteStep(int dir);
 void RemoteSwDown();
 void RemoteSwUp();

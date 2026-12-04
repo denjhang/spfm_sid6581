@@ -11,6 +11,6 @@ g++ -O2 -std=c++11 -o "$HERE/mirrorprobe.exe" \
     "$SIM/src/core/png_write.c" \
     -I"$SIM/src" -I"$SIM/src/core" -I"$SIM/src/mirror" \
     -I"$SRC/boards/arm/rp23xx/common/src" \
-    -lhid -lsetupapi
+    -lhid -lsetupapi -lwinmm
 
 echo "built $HERE/mirrorprobe.exe"

@@ -122,6 +122,8 @@ set(APP_SOURCES
     src/core/log_panel.cpp
     src/core/crash_handler.cpp
     src/core/autopilot.cpp
+    src/core/app_mode.cpp
+    src/core/screenshot.cpp
     src/file_browser/file_browser.cpp
     src/panels/browser_panels.cpp
     src/panels/oled_panel.cpp
@@ -149,6 +151,7 @@ target_link_libraries(OledSimulator PRIVATE
     dxgi
     d3dcompiler
     dwmapi
+    winmm
     gdi32
     comdlg32
     ole32

@@ -118,43 +118,41 @@ nsh> kill <mirror 的 pid>          # 或者根本不起它
 
 ## 4. PC 端
 
-左栏 **Live Mirror** 卡片，第一个按钮就是 **Connect HID (2E8A:1090)**。
+窗口**最顶上有一排模式按钮**，这是唯一的模式入口：
 
-连上之后：
-- 屏幕面板显示板子实时画面（点对点整数倍放大）
+```
+ [模拟（本机）]  [投屏（连板子）]   当前：模拟 —— 屏幕和按键都在本机
+```
+
+| | 模拟模式 | 投屏模式 |
+|---|---|---|
+| 屏幕显示 | 本机跑的 oled_ui.c | 板子的实时画面 |
+| 旋钮 / SW / 键盘 | 喂本机 | 通过 HID 发到板上 |
+| 需要板子 | 不需要 | 需要 |
+| 连不上时 | —— | **留在模拟模式**，按钮下面写红字原因 |
+
+左栏只有"模式内的东西"：投屏那一块显示 frames/chunks/bad/half/fails/keys
+和 Gets/poll 滑条，不再有 Connect 按钮 —— 以前同一件事有两个入口，
+用户点了之后不知道自己在哪个模式。
+
+`--hid` 启动参数等价于启动时按一下"投屏（连板子）"。
+
+投屏模式下：
+- 屏幕面板顶部横幅写 `[投屏模式 / 板子实时]`
 - 右侧 StatusArea 显示 `frames / chunks / bad / half`
-- `Gets/poll` 滑条：每帧向设备要几次 GET_REPORT
-  - 8 次/帧(60fps) ⇒ 约 9 屏/s
-  - 16 次 ⇒ 约 18 屏/s
-  - 54 次 ⇒ 约 55 屏/s，但会挤占 `rpfm_fs` / `rpfm_sid` 的命令通道
+- `Gets/poll` 每轮向设备要几次 GET_REPORT（默认 8）
 
 **注意**：投屏和命令通道共用同一个 GET_REPORT 配额。同时跑 `rpfm_fs` 传文件时
-应该把 Gets/poll 调低或先断开。
+应该把 Gets/poll 调低或先切回模拟模式。
 
 ---
 
-## 5. 已验证 / 未验证
+## 5. 上板实测（2026-12-04/05，v5 固件）
 
-### 已验证
+协议单元测试（`/tmp/hidtest.c`）：chunk_total = 54，54 chunk 拼回 2048 字节
+byte-identical；只给 20/54 个正确判为不完整。
 
-```
-协议单元测试（/tmp/hidtest.c）：
-  chunk_total = 54
-  板上切 54 个 chunk → PC 端拼回 2048 字节 → **byte-identical**
-  只给 20/54 个 chunk → 正确判定为不完整（不拿半帧去显示）
-
-板端编译检查（arm-none-eabi-gcc -fsyntax-only，在 WSL 里跑）：
-  mirror_shm.c        通过
-  rp23xx_hidrpfm.c    通过（含投屏分支）
-  apps/mirror/mirror.c 通过
-  apps/oled_ui/oled_ui.c 通过（含 mirror_publish）
-
-PC 端全量构建 23.7 秒，exe 2.2 MB
-```
-
-### 上板实测（2026-12-04，v5 固件）
-
-无头证据（`nuttx-build/tools/e2e_pass.log`）：
+无头证据（`nuttx-build/tools/e2e_headless_pass.log`）：
 
 ```
 RESULT: PASS - 35 帧（34 帧不同，5 张 PNG），bad=0，遥控 4/4 生效
@@ -165,25 +163,45 @@ RESULT: PASS - 35 帧（34 帧不同，5 张 PNG），bad=0，遥控 4/4 生效
     [14000 ms] 发键 BACK→ [14360 ms] 画面已变
 ```
 
-GUI 自检（`nuttx-build/tools/autopilot_mirror_pass.txt`，`OledSimulator.exe --autopilot`）：
+GUI 自检（`OledSimulator.exe --autopilot`，报告
+`nuttx-build/tools/autopilot_mode_pass.txt`）—— 9 步全 PASS，其中两步是
+**点顶部按钮切模式**：
 
 ```
-PASS  Connect HID + 收帧        (3500 ms, 上屏 20 帧)
-PASS  投屏收帧 + 遥控 NEXT      (5469 ms, 上屏 32 帧)   ← 判据：发键后帧内容必须变
-PASS  断开后重连 HID            (3531 ms, 上屏 21 帧)
-PASS  投屏收帧 + 遥控 NEXT      (5485 ms, 上屏 31 帧)
-PASS  Disconnect HID + 转一格   (2484 ms, 上屏 14 帧)   Close() 阻塞 0 ms
+PASS  切到手动操作 (demo off)                     2.5 s
+PASS  手动模式转一格旋钮                           2.0 s
+PASS  切回自走演示 (demo on)                       2.5 s
+PASS  按钮切到投屏 + 收帧 + 遥控 NEXT              6.0 s  ← 对应 step_03.png
+PASS  按钮切回模拟 + 本机转一格                     3.0 s  ← 对应 step_04.png
+PASS  按钮切到投屏 + 收帧 + 遥控 NEXT              6.0 s  ← 对应 step_05.png
+PASS  按钮切回模拟 + 本机转一格                     3.0 s
+PASS  手动模式转一格旋钮                           2.5 s
+PASS  载入 DEMO.BIN 回放                           2.5 s
 RESULT: PASS   (0 项失败)
 ```
 
-### 上板踩到的四个真问题（都已修在代码里）
+每一步都从**后台缓冲回读**存一张 PNG（`step_00..08.png`，1/4 缩放）。
+模式按钮的选中态可以直接从文件里读出来 —— 投屏那两张的绿色按钮像素
+数为 4333，其余为 0；模拟那几张正好相反。
 
-| 症状 | 真因 | 修法 |
+`nuttx-build/tools/shots/mode_sim.png` 和 `mode_mirror.png` 是同一窗口
+两种模式的对照图。
+
+### 上板踩到的五个真问题（前四个已修在代码里，第五个是固件侧未解）
+
+| 症状 | 真因 | 状态 |
 |---|---|---|
-| 主机收到的 chunk 永远拼不成帧（pushed 3.9 M、chunks_out 650） | `push_frame()` 逐 chunk 判满就丢最老的 → 环里全是半截帧 | 整帧进或整帧不进：先看空间，装不下就跳过并计数 |
-| 播放几秒后 GET_REPORT 开始 5 秒超时，之后**永不复原** | 不间断连打 GET_REPORT 把 EP0 打满（12 次就崩） | 取样之间 `Sleep(2)`；实测 500 次 0 失败 |
-| `rpfm_fs ls` 卡 40 秒；镜像周期性断 | `mirror` 每 500 ms 重写 `/MIRRORLOG`，xipfs 写一次擦一个 flash 块，XIP 取指停住 | 日志改成 `-l` 才开，默认完全不写 |
-| 主机先满速拉 GET_REPORT、再另开一次 SET_REPORT | 两个控制传输并发 | 按键只入队，由采集线程在两次取样之间串行发 |
+| 主机收到的 chunk 永远拼不成帧（pushed 3.9 M、chunks_out 650） | `push_frame()` 逐 chunk 判满就丢最老的 → 环里全是半截帧 | 已修：整帧进或整帧不进 |
+| `rpfm_fs ls` 卡 40 秒；镜像周期性断 5 秒 | `mirror` 每 500 ms 重写 `/MIRRORLOG`，xipfs 写一次擦一个 flash 块，XIP 取指停住 | 已修：日志改 `-l` 才开，默认完全不写 |
+| 主机先满速拉 GET_REPORT、再另开一次 SET_REPORT | 两个控制传输并发 | 已修：按键只入队，采集线程串行发 |
+| GUI 投屏只有 1.2 屏/s，像卡住 | Windows 默认 Sleep 粒度 15.6 ms，`Sleep(2)` 实睡 15.6 | 已修：Open 里 `timeBeginPeriod(1)`，配对 `timeEndPeriod` |
+| **高频 GET_REPORT 打一段时间后板子 EP0 彻底不应答** | **未定位**。实测：连续几千次之后开始回 `ERROR_SEM_TIMEOUT`(121)，之后每次调用都等满 5 秒，**重新打开句柄也没用、串口 reboot 也没用**，只能断电重上电。与速率有关（100 次/s 能跑 64 秒，500 次/s 只撑 7 秒），串口那条路完全不受影响 | **未修**。主机侧加了检测：连续 3 轮零报告就判 `Wedged()` 并停手，界面明确写"设备已停止应答，板子需要重新上电"，不再空转 |
+
+那个楔死问题最可能是 RP2350 的 USB 设备控制器在 EP0 上丢了 BUFF_STATUS
+完成中断（`rp23xx_update_buffer_control()` 的注释里已经记录过同类现象：
+"the lost completion stops all further buffer interrupts and TX wedges"）。
+下一步该做的是给 EP0 加超时自愈（定时重写 buffer control），
+而不是继续在主机侧绕 —— 但那是固件改动，需要单独一次烧录。
 
 ### 也曾踩过一次却没生效的坑
 

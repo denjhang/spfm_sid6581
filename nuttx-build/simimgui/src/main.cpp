@@ -21,6 +21,9 @@
 #include "core/log_panel.h"
 #include "core/crash_handler.h"
 #include "core/autopilot.h"
+#include "core/app_mode.h"
+#include "core/screenshot.h"
+#include "core/png_write.h"
 #include "file_browser.h"
 #include "panels/browser_panels.h"
 #include "panels/oled_panel.h"
@@ -60,13 +63,19 @@ static void RenderOledWindow() {
     ImGui::SetNextWindowDockID(ImGui::GetID("MainDockSpace"), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("OLED Simulator")) { ImGui::End(); return; }
 
+    /* ===== 模式条：窗口最顶上，两个按钮二选一 =====
+     *
+     * 这是唯一的模式入口。屏幕上显示谁、按键发给谁，全由这一排决定
+     * （core/app_mode.h）。左栏那些折叠块只负责"模式内的操作"。 */
+    AppMode::RenderBar();
+
     ImGui::BeginChild("LeftPane", ImVec2(320, 0), true);
 
-    if (ImGui::CollapsingHeader("(1) Live Mirror  投屏", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("(1) 投屏  板子画面 + 遥控", ImGuiTreeNodeFlags_DefaultOpen)) {
         MirrorPanel::Render();
     }
     ImGui::Spacing();
-    if (ImGui::CollapsingHeader("(2) Input / Demo  板上输入", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("(2) 按键  旋钮 / SW", ImGuiTreeNodeFlags_DefaultOpen)) {
         InputPanel::Render();
     }
     ImGui::Spacing();
@@ -246,6 +255,77 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     ImGui_ImplWin32_Init(hwnd);
     ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
 
+    /* 截图钩子：从后台缓冲回读一帧写 PNG。
+     *
+     * 为什么必须从进程里拍：这台机器上 CopyFromScreen / PrintWindow 抓
+     * DX11 窗口都只有一片白（合成器拿不到 swapchain）。而"顶部两个模式
+     * 按钮长什么样"这类事，只能看真画面。
+     *
+     * 分工：请求随时登记（Screenshot::Request），真正回读在下面主循环里、
+     * RenderDrawData 之后 Present 之前 —— 只有那一刻后台缓冲是这一帧。 */
+    Screenshot::SetHook([](const char *path) -> bool {
+        if (!g_pSwapChain || !g_pd3dDevice || !g_pd3dDeviceContext) return false;
+
+        ID3D11Texture2D *back = nullptr;
+        if (FAILED(g_pSwapChain->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) {
+            return false;
+        }
+
+        D3D11_TEXTURE2D_DESC d;
+        back->GetDesc(&d);
+
+        D3D11_TEXTURE2D_DESC sd = d;
+        sd.Usage          = D3D11_USAGE_STAGING;
+        sd.BindFlags      = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        sd.MiscFlags      = 0;
+
+        ID3D11Texture2D *stage = nullptr;
+        if (FAILED(g_pd3dDevice->CreateTexture2D(&sd, nullptr, &stage)) || !stage) {
+            back->Release();
+            return false;
+        }
+
+        g_pd3dDeviceContext->CopyResource(stage, back);
+
+        D3D11_MAPPED_SUBRESOURCE m;
+        bool ok = false;
+        if (SUCCEEDED(g_pd3dDeviceContext->Map(stage, 0, D3D11_MAP_READ, 0, &m))) {
+            /* **缩到 1/4 再存。** 1920x950 的原始帧用"存储块"写法是
+             * 7.3 MB 一张，9 步自检就 65 MB —— 单纯为了留证据没必要。
+             * 1/4 之后约 450 KB，看按钮和布局完全够。
+             * 真要 1:1 就用面板上的 Export PNG（那是 128x128 屏幕本身）。 */
+            const int DN = 4;
+            const int W = (int)(d.Width / DN), H = (int)(d.Height / DN);
+
+            uint8_t *rgba = (uint8_t *)malloc((size_t)W * H * 4);
+            bool ok = false;
+            if (rgba) {
+                for (int y = 0; y < H; y++) {
+                    const uint8_t *src = (const uint8_t *)m.pData + (size_t)(y * DN) * m.RowPitch;
+                    uint8_t *dst = rgba + (size_t)y * W * 4;
+                    for (int x = 0; x < W; x++) {
+                        const uint8_t *s = src + (size_t)(x * DN) * 4;
+                        /* 后台缓冲是 R8G8B8A8（实测：按 BGR 换过一次，
+                         * 存出来的图红蓝对调 —— 蓝色按钮变成橙色）。
+                         * 所以按原序拷，只补 alpha。 */
+                        dst[x * 4 + 0] = s[0];
+                        dst[x * 4 + 1] = s[1];
+                        dst[x * 4 + 2] = s[2];
+                        dst[x * 4 + 3] = 255;
+                    }
+                }
+                ok = (png_write_rgba(path, rgba, W, H) == 0);
+                free(rgba);
+            }
+            g_pd3dDeviceContext->Unmap(stage, 0);
+        }
+
+        stage->Release();
+        back->Release();
+        return ok;
+    });
+
     FileBrowser::Initialize();
     LogPanel::Add("OLED Simulator started");
 
@@ -256,15 +336,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         LogPanel::Add("autopilot: 自检模式启动");
     }
 
-    /* --hid：启动就连投屏，省掉手动点 Connect。
-     * 调试时每次都点一遍没意义；这个开关只是为了少两个动作，
-     * 连不上（没板子）就静默跳过，不弹窗、不影响本机模拟。 */
+    /* --hid：启动就进投屏模式（等价于点顶部那个按钮）。
+     * 这是给自检/调试用的，正常使用直接点按钮。
+     * 连不上就留在模拟模式并写一行日志，不弹窗、不影响本机模拟。 */
     if (lpCmdLine && strstr(lpCmdLine, "--hid")) {
-        std::string err;
-        if (MirrorHid::Open(&err)) {
-            LogPanel::Add("mirror hid: connected (--hid)");
-        } else {
-            LogPanel::Add("mirror hid failed (--hid): %s", err.c_str());
+        if (!AppMode::SwitchTo(AppMode::MODE_MIRROR)) {
+            LogPanel::Add("--hid: 连不上板子，留在模拟模式");
         }
     }
 
@@ -386,6 +463,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         g_pd3dDeviceContext->OMSetRenderTargets(1, &g_mainRenderTargetView, nullptr);
         g_pd3dDeviceContext->ClearRenderTargetView(g_mainRenderTargetView, clear_color);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+        /* 截图请求在这里执行：RTV 里是这一帧的完整内容，还没 Present。 */
+        if (Screenshot::Service()) {
+            LogPanel::Add("screenshot: %u", Screenshot::Count());
+        }
 
         if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
             ImGui::UpdatePlatformWindows();

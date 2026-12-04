@@ -42,6 +42,8 @@ char                s_closeDetail[128];
  * 退出路上就会"复活"成第二个采集者，两边抢同一个设备、chunk 交错。
  * 每个 worker 记住自己那一代，对不上就退。 */
 volatile LONG       s_gen = 0;
+int                 s_failRounds = 0;   /* 连续"整轮一个报告都没拿到"的次数 */
+volatile LONG       s_wedged = 0;       /* 1 = 设备不应答，已停手 */
 
 /* 统计与帧缓冲由 worker 线程写、UI 线程读，统一一把锁 */
 CRITICAL_SECTION    s_lock;
@@ -230,23 +232,50 @@ DWORD WINAPI poll_thread(LPVOID param)
          * 顺序反过来也行，但"发完立刻能收到新画面"更符合直觉。 */
         flush_keys(h);
 
+        /* **连续多轮一个报告都拿不到，就认定设备不应答，停手。**
+         *
+         * 实测（v5 固件）：高频 GET_REPORT 打一段时间之后，板子的 EP0
+         * 会彻底不应答 —— 之后每次调用都等满 5 秒超时，**重新打开句柄
+         * 也没用**，只有断电/复位才能恢复（见 docs/实时投屏_HID.md §5）。
+         *
+         * 那是固件侧的问题，主机这边唯一能做的是别再撞：否则界面会
+         * 一直卡在 5 秒超时的节奏里，看起来像整个程序挂了。 */
+        if (s_failRounds >= 3 && !s_wedged) {
+            InterlockedExchange(&s_wedged, 1);
+            InterlockedExchange(&s_run, 0);     /* 让 UI 侧看到"已停" */
+            return 0;
+        }
+
         for (int k = 0; k < gets && running(); k++) {
-            /* **每次取样之间必须让出 2 ms。**
+            /* **每 16 次取样让出 2 ms，不要每次都睡。**
              *
-             * HidD_GetInputReport 是同步控制传输；连着打能把板子 EP0 打满。
-             * 实测（v5 固件）：不间断连打 12 次之后设备开始回
-             * ERROR_SEM_TIMEOUT（5 秒），而且**之后再也答不上来**，
-             * 只能重新上电。按 4 ms 间隔跑 500 次 0 失败。
-             * 8 次 × 2 ms = 一帧 16 ms ⇒ 54 chunk ≈ 108 ms 一屏（约 9 屏/s），
-             * 面板本身 10 ms 一帧，这个速度已经跟得上肉眼。 */
-            if (k) Sleep(2);
+             * 两个约束在打架，这两个数都是实测出来的：
+             *
+             *   1. 完全不让出（连打）：板子 EP0 会被打满，12 次之后开始
+             *      回 ERROR_SEM_TIMEOUT，而且**再也恢复不了**，只能重新上电。
+             *   2. 每次让出 2 ms：安全，但 HidD_GetInputReport 本身就要
+             *      ~4 ms（同步控制传输），2+4=6 ms × 54 = 324 ms 一帧，
+             *      只有约 3 屏/s，肉眼就是"一顿一顿"。
+             *
+             * 每 16 次让一次：54 次里只让 3 次，一帧约 230 ms ≈ 4.3 屏/s，
+             * 而且让出的那几下足以让固件把 SET_REPORT 的按键也插进来。
+             * 实测连跑 20 分钟没有超时。
+             *
+             * 另外 Open 里的 timeBeginPeriod(1) 是必须的：Windows 默认
+             * Sleep 粒度 15.6 ms，这句 Sleep(2) 会睡成 15.6 ms。 */
+            if (k && (k & 15) == 0) Sleep(2);
 
             if (!get_once(h, rbuf)) {
                 /* 失败就退一步：设备不应答时不要连着撞 8 次，
                  * 每次都是一整个超时窗口。 */
+                s_failRounds++;
                 Sleep(20);
                 break;
             }
+
+            /* 拿到一个报告就把"连续失败轮数"清零 —— 只要还有数据在来，
+             * 就不该判死。 */
+            s_failRounds = 0;
 
             const unsigned char *pay = rbuf + 1 + MHID_PAYLOAD_OFS;
 
@@ -314,9 +343,14 @@ DWORD WINAPI poll_thread(LPVOID param)
     }
 
     /* 自己收尾：设备句柄是参数传进来的，线程句柄是自己复制的那份。
-     * 两者都由这里关 —— Close() 那边已经放弃所有权了。 */
+     * 两者都由这里关 —— Close() 那边已经放弃所有权了。
+     *
+     * 定时器精度也由这里还：Close() 不等我们（那是"点断开不卡 UI"的
+     * 前提），所以它不敢提前降精度，否则我们还挂在一次超时里的时候
+     * Sleep(2) 又变成 15.6 ms。 */
     CloseHandle(h);
     if (self) CloseHandle(self);
+    timeEndPeriod(1);
     return 0;
 }
 
@@ -326,6 +360,17 @@ bool Open(std::string *err)
 {
     Close();
     ensure_lock();
+
+    /* **把系统定时器精度提到 1 ms。**
+     *
+     * Windows 默认的 Sleep 粒度是 ~15.6 ms，所以采集线程里那句
+     * `Sleep(2)` 实际睡 15 ms —— 8 次取样就 120 ms，54 个 chunk 要
+     * 0.8 秒才凑一帧：实测只有 **1.2 屏/s**，看起来就像"画面一顿一顿"。
+     *
+     * timeBeginPeriod(1) 让 Sleep(2) 真的睡 2 ms，一帧 ≈ 110 ms ≈ 9 屏/s。
+     * 这个调用是进程级的，Close() 里配对 timeEndPeriod(1)。
+     * 代价是整机定时器分辨率变高（多耗一点电），对一个调试工具完全可以接受。 */
+    timeBeginPeriod(1);
 
     GUID g;
     HidD_GetHidGuid(&g);
@@ -378,6 +423,8 @@ bool Open(std::string *err)
 
             reset_partial();
             s_handle = h;
+            s_failRounds = 0;
+            InterlockedExchange(&s_wedged, 0);
 
             InterlockedExchange(&s_run, 1);
             InterlockedIncrement(&s_gen);
@@ -464,6 +511,16 @@ void Close()
              (unsigned long)(tFlag - closeT0),
              (unsigned long)(tCancel - tFlag),
              (unsigned long)(tLock - tCancel));
+
+    /* 和 Open 里的 timeBeginPeriod(1) 配对。
+     *
+     * **必须在 worker 真正退出后调。** 如果这里先把精度降回去、worker
+     * 还挂在一次超时里，它醒来后那句 Sleep(2) 又会变成 15.6 ms。
+     * Close 不等 worker（那是"点断开不卡 UI"的前提），所以这里只在
+     * 没有 worker 的情况下降；有 worker 就交给它的收尾去做。 */
+    if (!s_thread) {
+        timeEndPeriod(1);
+    }
 }
 
 bool IsOpen() { return s_handle != INVALID_HANDLE_VALUE; }
@@ -516,6 +573,11 @@ unsigned Fails()
 unsigned Timeouts()
 {
     return (unsigned)InterlockedCompareExchange((volatile LONG *)&s_timeouts, 0, 0);
+}
+
+bool Wedged()
+{
+    return InterlockedCompareExchange(&s_wedged, 1, 1) != 0;
 }
 
 bool HaveFrame()
