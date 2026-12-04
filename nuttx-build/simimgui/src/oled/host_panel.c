@@ -49,8 +49,8 @@ static void maybe_dump(void)
     }
     if (!prefix || !prefix[0]) return;
 
-    /* 只留前 200 帧，避免死循环时把磁盘写满 */
-    if (seq > 200) return;
+    /* 上限保护：避免极端情况下把磁盘写满。数值足够做长时序取证。 */
+    if (seq > 3000) return;
 
     char path[512];
     snprintf(path, sizeof(path), "%s%02d.txt", prefix, seq++);

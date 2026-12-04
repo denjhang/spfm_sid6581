@@ -12,9 +12,10 @@ MAINSRC   = oled_ui.c
 
 CSRCS  = sh1107_page.c
 CSRCS += enc.c
-# 实时镜像：每帧把画面打成 2058 字节的包从 /dev/ttyGS0 发出去。
-# 协议定义在 simimgui/src/mirror/mirror_proto.h（PC 端同一份）。
-CSRCS += mirror_stream.c
+# 实时投屏走 HID 上行（boards/arm/rp23xx/common/src/mirror_shm.c + mirror.elf）。
+# CDC 那条（mirror_stream.c）先不进固件：HID 已经枚举好、不用开第二路 CDC。
+# 真要切回串口，把下面这行的注释去掉，并把 mirror_proto.h 放到能 include 的地方。
+# CSRCS += mirror_stream.c
 
 # LUMEN（core + widget + fonts）
 CSRCS += vendor/core/lm_anim.c
@@ -49,9 +50,7 @@ CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/vendor/core
 CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/vendor/widget
 CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/vendor/fonts
 CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/vendor/u8g2
-# 实时镜像协议头（mirror_proto.h）与 PC 端共用同一个文件，不复制
-CFLAGS += -I$(APPDIR)/examples/elf/tests/oled_ui/../../../../../simimgui/src/mirror
-CFLAGS += -I$(APPDIR)/../boards/arm/rp23xx/common/src
+CFLAGS += -I$(APPDIR)/../nuttx/boards/arm/rp23xx/common/src
 CFLAGS += -DLM_USER_CONFIG
 CFLAGS += -fsingle-precision-constant
 
