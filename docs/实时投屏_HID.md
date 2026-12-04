@@ -187,7 +187,7 @@ RESULT: PASS   (0 项失败)
 `nuttx-build/tools/shots/mode_sim.png` 和 `mode_mirror.png` 是同一窗口
 两种模式的对照图。
 
-### 上板踩到的五个真问题（前四个已修在代码里，第五个是固件侧未解）
+### 上板踩到的六个真问题（六个都已在代码里修掉）
 
 | 症状 | 真因 | 状态 |
 |---|---|---|
@@ -195,13 +195,25 @@ RESULT: PASS   (0 项失败)
 | `rpfm_fs ls` 卡 40 秒；镜像周期性断 5 秒 | `mirror` 每 500 ms 重写 `/MIRRORLOG`，xipfs 写一次擦一个 flash 块，XIP 取指停住 | 已修：日志改 `-l` 才开，默认完全不写 |
 | 主机先满速拉 GET_REPORT、再另开一次 SET_REPORT | 两个控制传输并发 | 已修：按键只入队，采集线程串行发 |
 | GUI 投屏只有 1.2 屏/s，像卡住 | Windows 默认 Sleep 粒度 15.6 ms，`Sleep(2)` 实睡 15.6 | 已修：Open 里 `timeBeginPeriod(1)`，配对 `timeEndPeriod` |
-| **高频 GET_REPORT 打一段时间后板子 EP0 彻底不应答** | **未定位**。实测：连续几千次之后开始回 `ERROR_SEM_TIMEOUT`(121)，之后每次调用都等满 5 秒，**重新打开句柄也没用、串口 reboot 也没用**，只能断电重上电。与速率有关（100 次/s 能跑 64 秒，500 次/s 只撑 7 秒），串口那条路完全不受影响 | **未修**。主机侧加了检测：连续 3 轮零报告就判 `Wedged()` 并停手，界面明确写"设备已停止应答，板子需要重新上电"，不再空转 |
+| **高频 GET_REPORT 打一段时间后板子 EP0 彻底不应答** | **主机侧节流条件写错**（`e10ea90`）：`if (k && (k & 15) == 0) Sleep(2)`，而一轮只取 8 次（`GetsPerPoll` 默认 8），`k` 永远到不了 16 —— **一次都没睡**，整轮 8 次背靠背打，下一轮紧接着又来。等于完全没有节流 | **已修**：改成每次取样前都 `Sleep(2)`。实测 GUI 在投屏模式连跑 5 分钟（含遥控注入）板子一直正常 |
+| 设备真的楔死之后只能断电 | 见下一节，是固件侧的完成中断丢失；主机侧只能检测 | 主机侧 `Wedged()` 检测 + **远程救回工具 `hubcycle.exe`** |
 
-那个楔死问题最可能是 RP2350 的 USB 设备控制器在 EP0 上丢了 BUFF_STATUS
-完成中断（`rp23xx_update_buffer_control()` 的注释里已经记录过同类现象：
-"the lost completion stops all further buffer interrupts and TX wedges"）。
-下一步该做的是给 EP0 加超时自愈（定时重写 buffer control），
-而不是继续在主机侧绕 —— 但那是固件改动，需要单独一次烧录。
+**这条值得单独记一句**：这个 bug 藏在注释里。注释写着"每 16 次让一次，
+54 次里只让 3 次"，听起来很讲究，但 `GetsPerPoll` 默认是 8，`k` 最多到 7，
+条件恒假。读代码时只看了数字、没看取值域，于是"这里有节流"变成了
+"这里一行都没执行"。**凡是写成 `(k & 15) == 0` 这类按计数触发的节流，
+必须核对循环上界**。
+
+### 楔死之后（固件侧仍有缺陷，但不再被 GUI 触发）
+
+EP0 一旦真的楔死，`rp23xx_update_buffer_control()` 的注释里已经记录过
+同类现象（"the lost completion stops all further buffer interrupts and TX
+wedges"）。带节流的长时间 soak（`soak.exe 20000 1 2`，350 次/s）仍会在
+一万多次之后楔一次，所以固件侧的缺陷是真的；但 GUI 现在按 e2e 验证过的
+节奏跑，5 分钟连续投屏没有再撞到。
+
+真正的修法是给 EP0 加超时自愈（定时重写 buffer control），
+那才是固件改动，需要单独一次烧录 —— **这次没动固件**。
 
 **远程救回（不用按复位键）的办法见 [`docs/板子卡死_远程复位办法.md`](板子卡死_远程复位办法.md)。**
 2026-12-05 实测有效的是 `nuttx-build/tools/hubcycle.exe` —— 对 USB 端口

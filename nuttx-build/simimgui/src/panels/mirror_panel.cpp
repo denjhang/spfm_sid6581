@@ -75,8 +75,9 @@ void Render()
         if (ImGui::SliderInt("##gets", &g, 1, 32)) MirrorHid::SetGetsPerPoll(g);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("每轮向设备要几次 GET_REPORT。\n"
-                              "8 次约 9 屏/s。再调高不会更快：\n"
-                              "两次取样之间必须留 2 ms，否则板子 EP0 会被打满。");
+                              "每次取样之间固定 Sleep(2)，54 个 chunk 凑一帧\n"
+                              "≈ 4 屏/s。调高只会增加单轮长度，不会更快：\n"
+                              "那 2 ms 是必需的节流，去掉板子 EP0 会被打满。");
         }
 
         ImGui::Spacing();
