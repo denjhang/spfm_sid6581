@@ -336,6 +336,26 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         LogPanel::Add("autopilot: 自检模式启动");
     }
 
+    /* --shot=6,12,18：在这些秒数各拍一张（gui_live_N.png），进程不退出。
+     *
+     * 为什么需要：这台机器上 CopyFromScreen / PrintWindow 抓 DX11 窗口都是
+     * 白纸，想让用户看到"GUI 现在长什么样"只能靠自己回读。
+     * 多个时刻是为了配合"演示"——人在前面按键，照片在后面留证。 */
+    int shotAtMs[8];
+    int shotN = 0;
+    if (lpCmdLine) {
+        const char *p = strstr(lpCmdLine, "--shot=");
+        if (p) {
+            p += 7;
+            while (*p && shotN < 8) {
+                int v = atoi(p);
+                if (v > 0) shotAtMs[shotN++] = v * 1000;
+                while (*p && *p != ',') p++;
+                if (*p == ',') p++;
+            }
+        }
+    }
+
     /* --hid：启动就进投屏模式（等价于点顶部那个按钮）。
      * 这是给自检/调试用的，正常使用直接点按钮。
      * 连不上就留在模拟模式并写一行日志，不弹窗、不影响本机模拟。 */
@@ -362,6 +382,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     // Main loop（照抄参考工程第 194-346 行，去掉 12 个窗口调用）
     bool done = false;
+    DWORD tStart = GetTickCount();
     while (!done) {
         MSG msg;
         while (PeekMessage(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
@@ -467,6 +488,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         /* 截图请求在这里执行：RTV 里是这一帧的完整内容，还没 Present。 */
         if (Screenshot::Service()) {
             LogPanel::Add("screenshot: %u", Screenshot::Count());
+        }
+
+        /* --shot=...：到点各拍一张，进程继续跑（给用户看真窗口用）。 */
+        for (int i = 0; i < shotN; i++) {
+            if (shotAtMs[i] > 0 && (int)(GetTickCount() - tStart) >= shotAtMs[i]) {
+                char nm[32];
+                snprintf(nm, sizeof(nm), "gui_live_%d.png", i);
+                Screenshot::Request(nm);
+                shotAtMs[i] = -1;
+            }
         }
 
         if (io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) {
