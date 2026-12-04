@@ -2,152 +2,157 @@ OLED Simulator autopilot
 build   Dec  4 2026 23:54:44
 report  E:\working\zcode-projects\spfm_sid6581\nuttx-build\simimgui\bin\autopilot_report.txt
 
---> 切到手动操作 (demo off)，无人再驱动按键   [t=2000 ms, frames=66]  shot=step_00.png
-    ....  t+  93 ms  frames=70  hash=3B708DA0  ui=1
-    ....  t+ 343 ms  frames=82  hash=A1D995D2  ui=1
-    ....  t+ 609 ms  frames=93  hash=78CDCC64  ui=1
-    ....  t+ 859 ms  frames=105  hash=63DFF1F8  ui=1
-    ....  t+1109 ms  frames=118  hash=49B3B704  ui=1
-    ....  t+1359 ms  frames=133  hash=0FA66784  ui=1
-    ....  t+1625 ms  frames=145  hash=1456C2B8  ui=1
-    ....  t+1875 ms  frames=158  hash=BA5BCC96  ui=1
-    ....  t+2125 ms  frames=173  hash=564D32D8  ui=1
-    ....  t+2375 ms  frames=185  hash=9354A10A  ui=1
-    PASS  切到手动操作 (demo off)，无人再驱动按键  (2515 ms, 上屏 124 帧, 按键 转0/SW0, hash 变 39 次)
---> 手动模式转一格旋钮   [t=4515 ms, frames=190]  shot=step_01.png
-    ....  t+ 188 ms  frames=202  hash=9C16D0D0  ui=1
-    ....  t+ 438 ms  frames=218  hash=30B33664  ui=1
-    ....  t+ 688 ms  frames=234  hash=8AAA376C  ui=1
-    ....  t+ 891 ms  frames=247  hash=7A93503A  ui=1
-    ....  t+1094 ms  frames=258  hash=8048E045  ui=1
-    ....  t+1344 ms  frames=274  hash=D1616C89  ui=1
-    ....  t+1594 ms  frames=290  hash=F734F258  ui=1
-    ....  t+1844 ms  frames=306  hash=EE4F58DC  ui=1
-    PASS  手动模式转一格旋钮  (2032 ms, 上屏 128 帧, 按键 转1/SW0, hash 变 30 次)
---> 切回自走演示 (demo on)   [t=6547 ms, frames=318]  shot=step_02.png
-    ....  t+  78 ms  frames=323  hash=F5070835  ui=1
-    ....  t+ 328 ms  frames=339  hash=017E3162  ui=1
-    ....  t+ 578 ms  frames=355  hash=0957A8DB  ui=1
-    ....  t+ 828 ms  frames=371  hash=7B4C82A4  ui=1
-    ....  t+1078 ms  frames=382  hash=12ADBCE5  ui=1
-    ....  t+1281 ms  frames=392  hash=C0EED2EB  ui=1
-    ....  t+1531 ms  frames=406  hash=6F3E1B6F  ui=1
-    ....  t+1781 ms  frames=410  hash=4FD83735  ui=1
-    ....  t+2031 ms  frames=412  hash=4FD83735  ui=1
-    ....  t+2281 ms  frames=414  hash=CEAA5855  ui=1
-    PASS  切回自走演示 (demo on)  (2468 ms, 上屏 96 帧, 按键 转3/SW1, hash 变 30 次)
+--> 切到手动操作 (demo off)，无人再驱动按键   [t=2031 ms, frames=68]  shot=step_00.png
+    ....  t+  79 ms  frames=72  hash=3B708DA0  ui=1
+    ....  t+ 329 ms  frames=85  hash=1FF2E51C  ui=1
+    ....  t+ 579 ms  frames=94  hash=FB623064  ui=1
+    ....  t+ 829 ms  frames=106  hash=63DFF1F8  ui=1
+    ....  t+1032 ms  frames=114  hash=A6636150  ui=1
+    ....  t+1282 ms  frames=126  hash=5CD61984  ui=1
+    ....  t+1532 ms  frames=137  hash=8D963EE8  ui=1
+    ....  t+1782 ms  frames=149  hash=D82001D4  ui=1
+    ....  t+2032 ms  frames=163  hash=DD812774  ui=1
+    ....  t+2282 ms  frames=175  hash=81EC7CD8  ui=1
+    PASS  切到手动操作 (demo off)，无人再驱动按键  (2469 ms, 上屏 115 帧, 按键 转0/SW0, hash 变 39 次)
+--> 手动模式转一格旋钮   [t=4500 ms, frames=183]  shot=step_01.png
+    ....  t+  78 ms  frames=188  hash=9DFE2C2D  ui=1
+    ....  t+ 328 ms  frames=204  hash=199AA618  ui=1
+    ....  t+ 578 ms  frames=218  hash=0B43FA63  ui=1
+    ....  t+ 828 ms  frames=234  hash=B5DAAC16  ui=1
+    ....  t+1078 ms  frames=250  hash=315606C5  ui=1
+    ....  t+1328 ms  frames=266  hash=FD858A8C  ui=1
+    ....  t+1578 ms  frames=281  hash=28BC7980  ui=1
+    ....  t+1844 ms  frames=297  hash=E18EF35C  ui=1
+    PASS  手动模式转一格旋钮  (2031 ms, 上屏 126 帧, 按键 转1/SW0, hash 变 32 次)
+--> 切回自走演示 (demo on)   [t=6531 ms, frames=309]  shot=step_02.png
+    ....  t+  79 ms  frames=314  hash=E3758049  ui=1
+    ....  t+ 329 ms  frames=330  hash=7DCDB66C  ui=1
+    ....  t+ 579 ms  frames=346  hash=CB45F63B  ui=1
+    ....  t+ 829 ms  frames=362  hash=CF260532  ui=1
+    ....  t+1079 ms  frames=373  hash=12ADBCE5  ui=1
+    ....  t+1329 ms  frames=387  hash=830F00AC  ui=1
+    ....  t+1579 ms  frames=398  hash=30F0C598  ui=1
+    ....  t+1829 ms  frames=402  hash=3478473D  ui=1
+    ....  t+2079 ms  frames=403  hash=4FD83735  ui=1
+    ....  t+2329 ms  frames=405  hash=CEAA5855  ui=1
+    ....  t+2532 ms  frames=405  hash=CEAA5855  ui=1
+    PASS  切回自走演示 (demo on)  (2532 ms, 上屏 96 帧, 按键 转4/SW1, hash 变 29 次)
     info  已切到投屏模式（点数 = AppMode::SwitchTo）
---> 按钮切到投屏 + 收帧 + 遥控 NEXT   [t=9015 ms, frames=414]  shot=step_03.png
-    ....  t+ 360 ms  hash=4FD83735  mirror frames=3 chunks=210 fails=0  mf=0 mk=0 mc=0
-    ....  t+ 563 ms  hash=4FD83735  mirror frames=6 chunks=337 fails=0  mf=1 mk=0 mc=0
-    ....  t+ 813 ms  hash=1B3FC3B5  mirror frames=8 chunks=432 fails=0  mf=1 mk=0 mc=0
-    ....  t+1063 ms  hash=CEAA5855  mirror frames=8 chunks=432 fails=0  mf=1 mk=0 mc=0
+--> 按钮切到投屏 + 收帧 + 遥控 NEXT   [t=9063 ms, frames=405]  shot=step_03.png
+    ....  t+  78 ms  hash=1B3FC3B5  mirror frames=0 chunks=43 fails=0  mf=0 mk=0 mc=0
+    ....  t+ 328 ms  hash=3478473D  mirror frames=3 chunks=194 fails=0  mf=1 mk=0 mc=0
+    ....  t+ 578 ms  hash=4FD83735  mirror frames=6 chunks=346 fails=0  mf=1 mk=0 mc=0
+    ....  t+ 828 ms  hash=CEAA5855  mirror frames=9 chunks=498 fails=0  mf=1 mk=0 mc=0
+    ....  t+1031 ms  hash=CEAA5855  mirror frames=11 chunks=617 fails=0  mf=1 mk=0 mc=0
     info  已发遥控 NEXT
-    ....  t+1328 ms  hash=4FD83735  mirror frames=10 chunks=557 fails=0  mf=1 mk=1 mc=0
-    ....  t+1578 ms  hash=3478473D  mirror frames=12 chunks=701 fails=0  mf=1 mk=1 mc=1
-    ....  t+1828 ms  hash=1B3FC3B5  mirror frames=15 chunks=853 fails=0  mf=1 mk=1 mc=1
-    ....  t+2032 ms  hash=CEAA5855  mirror frames=17 chunks=965 fails=0  mf=1 mk=1 mc=1
-    ....  t+2282 ms  hash=1B3FC3B5  mirror frames=20 chunks=1117 fails=0  mf=1 mk=1 mc=1
-    ....  t+2532 ms  hash=3478473D  mirror frames=23 chunks=1242 fails=0  mf=1 mk=1 mc=1
-    ....  t+2782 ms  hash=4FD83735  mirror frames=24 chunks=1316 fails=0  mf=1 mk=1 mc=1
-    ....  t+3016 ms  hash=CEAA5855  mirror frames=25 chunks=1350 fails=0  mf=1 mk=1 mc=1
-    ....  t+3219 ms  hash=CEAA5855  mirror frames=25 chunks=1350 fails=0  mf=1 mk=1 mc=1
-    ....  t+3469 ms  hash=4FD83735  mirror frames=25 chunks=1368 fails=0  mf=1 mk=1 mc=1
-    ....  t+3719 ms  hash=4FD83735  mirror frames=27 chunks=1500 fails=0  mf=1 mk=1 mc=1
-    ....  t+3969 ms  hash=CEAA5855  mirror frames=29 chunks=1566 fails=0  mf=1 mk=1 mc=1
-    ....  t+4219 ms  hash=CEAA5855  mirror frames=30 chunks=1644 fails=0  mf=1 mk=1 mc=1
-    ....  t+4469 ms  hash=4FD83735  mirror frames=33 chunks=1782 fails=0  mf=1 mk=1 mc=1
-    ....  t+4719 ms  hash=3478473D  mirror frames=33 chunks=1782 fails=0  mf=1 mk=1 mc=1
-    ....  t+4969 ms  hash=1B3FC3B5  mirror frames=33 chunks=1782 fails=0  mf=1 mk=1 mc=1
-    ....  t+5219 ms  hash=CEAA5855  mirror frames=35 chunks=1890 fails=0  mf=1 mk=1 mc=1
-    ....  t+5422 ms  hash=1B3FC3B5  mirror frames=35 chunks=1890 fails=0  mf=1 mk=1 mc=1
-    ....  t+5688 ms  hash=3478473D  mirror frames=35 chunks=1907 fails=0  mf=1 mk=1 mc=1
-    ....  t+5891 ms  hash=4FD83735  mirror frames=37 chunks=2036 fails=0  mf=1 mk=1 mc=1
-    PASS  按钮切到投屏 + 收帧 + 遥控 NEXT  (6016 ms, 上屏 35 帧, 按键 转1/SW0, hash 变 34 次)
+    ....  t+1281 ms  hash=4FD83735  mirror frames=14 chunks=769 fails=0  mf=1 mk=1 mc=0
+    ....  t+1484 ms  hash=3478473D  mirror frames=16 chunks=890 fails=0  mf=1 mk=1 mc=1
+    ....  t+1734 ms  hash=1B3FC3B5  mirror frames=19 chunks=1033 fails=0  mf=1 mk=1 mc=1
+    ....  t+1968 ms  hash=CEAA5855  mirror frames=20 chunks=1123 fails=0  mf=1 mk=1 mc=1
+    ....  t+2218 ms  hash=1B3FC3B5  mirror frames=23 chunks=1274 fails=0  mf=1 mk=1 mc=1
+    ....  t+2468 ms  hash=3478473D  mirror frames=26 chunks=1426 fails=0  mf=1 mk=1 mc=1
+    ....  t+2718 ms  hash=1B3FC3B5  mirror frames=29 chunks=1578 fails=0  mf=1 mk=1 mc=1
+    ....  t+2968 ms  hash=CEAA5855  mirror frames=31 chunks=1723 fails=0  mf=1 mk=1 mc=1
+    ....  t+3218 ms  hash=1B3FC3B5  mirror frames=34 chunks=1874 fails=0  mf=1 mk=1 mc=1
+    ....  t+3422 ms  hash=4FD83735  mirror frames=36 chunks=1994 fails=0  mf=1 mk=1 mc=1
+    ....  t+3672 ms  hash=4FD83735  mirror frames=39 chunks=2146 fails=0  mf=1 mk=1 mc=1
+    ....  t+3922 ms  hash=CEAA5855  mirror frames=42 chunks=2298 fails=0  mf=1 mk=1 mc=1
+    ....  t+4172 ms  hash=CEAA5855  mirror frames=45 chunks=2449 fails=0  mf=1 mk=1 mc=1
+    ....  t+4422 ms  hash=4FD83735  mirror frames=48 chunks=2601 fails=0  mf=1 mk=1 mc=1
+    ....  t+4672 ms  hash=4FD83735  mirror frames=50 chunks=2745 fails=0  mf=1 mk=1 mc=1
+    ....  t+4875 ms  hash=1B3FC3B5  mirror frames=52 chunks=2857 fails=0  mf=1 mk=1 mc=1
+    ....  t+5125 ms  hash=CEAA5855  mirror frames=55 chunks=3009 fails=0  mf=1 mk=1 mc=1
+    ....  t+5375 ms  hash=1B3FC3B5  mirror frames=58 chunks=3162 fails=0  mf=1 mk=1 mc=1
+    ....  t+5625 ms  hash=3478473D  mirror frames=61 chunks=3314 fails=0  mf=1 mk=1 mc=1
+    ....  t+5875 ms  hash=1B3FC3B5  mirror frames=64 chunks=3465 fails=0  mf=1 mk=1 mc=1
+    PASS  按钮切到投屏 + 收帧 + 遥控 NEXT  (5937 ms, 上屏 35 帧, 按键 转0/SW0, hash 变 35 次)
     info  Close() 阻塞 0 ms (flag 0 ms, cancel 0 ms, lock 0 ms)
---> 按钮切回模拟 + 本机转一格   [t=15031 ms, frames=449]  shot=step_04.png
-    ....  t+  78 ms  frames=450  hash=CEAA5855  ui=1
-    ....  t+ 281 ms  frames=450  hash=CEAA5855  ui=1
-    ....  t+ 531 ms  frames=452  hash=4FD83735  ui=1
-    ....  t+ 781 ms  frames=453  hash=3478473D  ui=1
-    ....  t+1031 ms  frames=455  hash=1B3FC3B5  ui=1
-    ....  t+1281 ms  frames=456  hash=CEAA5855  ui=1
-    ....  t+1531 ms  frames=457  hash=1B3FC3B5  ui=1
-    ....  t+1781 ms  frames=459  hash=3478473D  ui=1
-    ....  t+2031 ms  frames=461  hash=1B3FC3B5  ui=1
-    ....  t+2281 ms  frames=462  hash=CEAA5855  ui=1
-    ....  t+2531 ms  frames=463  hash=1B3FC3B5  ui=1
-    ....  t+2781 ms  frames=465  hash=3478473D  ui=1
-    PASS  按钮切回模拟 + 本机转一格  (2969 ms, 上屏 17 帧, 按键 转1/SW0, hash 变 17 次)
+--> 按钮切回模拟 + 本机转一格   [t=15000 ms, frames=440]  shot=step_04.png
+    ....  t+  78 ms  frames=441  hash=CEAA5855  ui=1
+    ....  t+ 328 ms  frames=441  hash=CEAA5855  ui=1
+    ....  t+ 563 ms  frames=443  hash=4FD83735  ui=1
+    ....  t+ 813 ms  frames=444  hash=3478473D  ui=1
+    ....  t+1063 ms  frames=446  hash=1B3FC3B5  ui=1
+    ....  t+1313 ms  frames=447  hash=CEAA5855  ui=1
+    ....  t+1563 ms  frames=449  hash=4FD83735  ui=1
+    ....  t+1813 ms  frames=450  hash=3478473D  ui=1
+    ....  t+2016 ms  frames=452  hash=1B3FC3B5  ui=1
+    ....  t+2266 ms  frames=453  hash=CEAA5855  ui=1
+    ....  t+2516 ms  frames=454  hash=1B3FC3B5  ui=1
+    ....  t+2719 ms  frames=455  hash=4FD83735  ui=1
+    ....  t+2922 ms  frames=457  hash=4FD83735  ui=1
+    PASS  按钮切回模拟 + 本机转一格  (3047 ms, 上屏 17 帧, 按键 转1/SW0, hash 变 17 次)
     info  已切到投屏模式（点数 = AppMode::SwitchTo）
---> 按钮切到投屏 + 收帧 + 遥控 NEXT   [t=18000 ms, frames=466]  shot=step_05.png
-    ....  t+  78 ms  hash=4FD83735  mirror frames=0 chunks=42 fails=0  mf=0 mk=0 mc=0
-    ....  t+ 343 ms  hash=CEAA5855  mirror frames=3 chunks=201 fails=0  mf=1 mk=0 mc=0
-    ....  t+ 593 ms  hash=1B3FC3B5  mirror frames=5 chunks=271 fails=0  mf=1 mk=0 mc=0
-    ....  t+ 843 ms  hash=3478473D  mirror frames=7 chunks=416 fails=0  mf=1 mk=0 mc=0
-    ....  t+1093 ms  hash=4FD83735  mirror frames=9 chunks=486 fails=0  mf=1 mk=0 mc=0
+--> 按钮切到投屏 + 收帧 + 遥控 NEXT   [t=18047 ms, frames=457]  shot=step_05.png
+    ....  t+  78 ms  hash=1B3FC3B5  mirror frames=0 chunks=41 fails=0  mf=0 mk=0 mc=0
+    ....  t+ 328 ms  hash=CEAA5855  mirror frames=3 chunks=195 fails=0  mf=1 mk=0 mc=0
+    ....  t+ 578 ms  hash=1B3FC3B5  mirror frames=6 chunks=346 fails=0  mf=1 mk=0 mc=0
+    ....  t+ 797 ms  hash=3478473D  mirror frames=8 chunks=473 fails=0  mf=1 mk=0 mc=0
+    ....  t+1047 ms  hash=4FD83735  mirror frames=11 chunks=633 fails=0  mf=1 mk=0 mc=0
+    ....  t+1250 ms  hash=CEAA5855  mirror frames=13 chunks=753 fails=0  mf=1 mk=0 mc=0
     info  已发遥控 NEXT
-    ....  t+1343 ms  hash=CEAA5855  mirror frames=9 chunks=535 fails=0  mf=1 mk=1 mc=0
-    ....  t+1593 ms  hash=CEAA5855  mirror frames=12 chunks=687 fails=0  mf=1 mk=1 mc=1
-    ....  t+1843 ms  hash=4FD83735  mirror frames=15 chunks=839 fails=0  mf=1 mk=1 mc=1
-    ....  t+2093 ms  hash=4FD83735  mirror frames=18 chunks=992 fails=0  mf=1 mk=1 mc=1
-    ....  t+2359 ms  hash=CEAA5855  mirror frames=19 chunks=1052 fails=0  mf=1 mk=1 mc=1
-    ....  t+2625 ms  hash=CEAA5855  mirror frames=22 chunks=1212 fails=0  mf=1 mk=1 mc=1
-    ....  t+2875 ms  hash=4FD83735  mirror frames=23 chunks=1242 fails=0  mf=1 mk=1 mc=1
-    ....  t+3125 ms  hash=4FD83735  mirror frames=23 chunks=1260 fails=0  mf=1 mk=1 mc=1
-    ....  t+3328 ms  hash=1B3FC3B5  mirror frames=25 chunks=1350 fails=0  mf=1 mk=1 mc=1
-    ....  t+3578 ms  hash=CEAA5855  mirror frames=25 chunks=1350 fails=0  mf=1 mk=1 mc=1
-    ....  t+3828 ms  hash=4FD83735  mirror frames=25 chunks=1350 fails=0  mf=1 mk=1 mc=1
-    ....  t+4078 ms  hash=3478473D  mirror frames=26 chunks=1455 fails=0  mf=1 mk=1 mc=1
-    ....  t+4328 ms  hash=1B3FC3B5  mirror frames=29 chunks=1566 fails=0  mf=1 mk=1 mc=1
-    ....  t+4578 ms  hash=CEAA5855  mirror frames=29 chunks=1599 fails=0  mf=1 mk=1 mc=1
-    ....  t+4843 ms  hash=1B3FC3B5  mirror frames=32 chunks=1758 fails=0  mf=1 mk=1 mc=1
-    ....  t+5093 ms  hash=3478473D  mirror frames=33 chunks=1782 fails=0  mf=1 mk=1 mc=1
-    ....  t+5343 ms  hash=1B3FC3B5  mirror frames=33 chunks=1782 fails=0  mf=1 mk=1 mc=1
-    ....  t+5578 ms  hash=CEAA5855  mirror frames=34 chunks=1856 fails=0  mf=1 mk=1 mc=1
-    ....  t+5828 ms  hash=1B3FC3B5  mirror frames=35 chunks=1890 fails=0  mf=1 mk=1 mc=1
-    ....  t+6047 ms  hash=4FD83735  mirror frames=35 chunks=1890 fails=0  mf=1 mk=1 mc=1
-    PASS  按钮切到投屏 + 收帧 + 遥控 NEXT  (6047 ms, 上屏 34 帧, 按键 转0/SW0, hash 变 34 次)
+    ....  t+1500 ms  hash=CEAA5855  mirror frames=16 chunks=906 fails=0  mf=1 mk=1 mc=1
+    ....  t+1703 ms  hash=4FD83735  mirror frames=18 chunks=1025 fails=0  mf=1 mk=1 mc=1
+    ....  t+1953 ms  hash=3478473D  mirror frames=21 chunks=1186 fails=0  mf=1 mk=1 mc=1
+    ....  t+2156 ms  hash=1B3FC3B5  mirror frames=23 chunks=1305 fails=0  mf=1 mk=1 mc=1
+    ....  t+2406 ms  hash=CEAA5855  mirror frames=26 chunks=1458 fails=0  mf=1 mk=1 mc=1
+    ....  t+2656 ms  hash=1B3FC3B5  mirror frames=29 chunks=1610 fails=0  mf=1 mk=1 mc=1
+    ....  t+2906 ms  hash=3478473D  mirror frames=32 chunks=1761 fails=0  mf=1 mk=1 mc=1
+    ....  t+3156 ms  hash=1B3FC3B5  mirror frames=35 chunks=1915 fails=0  mf=1 mk=1 mc=1
+    ....  t+3406 ms  hash=CEAA5855  mirror frames=37 chunks=2058 fails=0  mf=1 mk=1 mc=1
+    ....  t+3656 ms  hash=1B3FC3B5  mirror frames=40 chunks=2208 fails=0  mf=1 mk=1 mc=1
+    ....  t+3859 ms  hash=4FD83735  mirror frames=42 chunks=2330 fails=0  mf=1 mk=1 mc=1
+    ....  t+4063 ms  hash=4FD83735  mirror frames=45 chunks=2458 fails=0  mf=1 mk=1 mc=1
+    ....  t+4313 ms  hash=1B3FC3B5  mirror frames=47 chunks=2601 fails=0  mf=1 mk=1 mc=1
+    ....  t+4531 ms  hash=CEAA5855  mirror frames=50 chunks=2738 fails=0  mf=1 mk=1 mc=1
+    ....  t+4781 ms  hash=1B3FC3B5  mirror frames=53 chunks=2889 fails=0  mf=1 mk=1 mc=1
+    ....  t+5031 ms  hash=3478473D  mirror frames=55 chunks=3033 fails=0  mf=1 mk=1 mc=1
+    ....  t+5281 ms  hash=1B3FC3B5  mirror frames=58 chunks=3186 fails=0  mf=1 mk=1 mc=1
+    ....  t+5531 ms  hash=CEAA5855  mirror frames=61 chunks=3337 fails=0  mf=1 mk=1 mc=1
+    ....  t+5766 ms  hash=1B3FC3B5  mirror frames=64 chunks=3489 fails=0  mf=1 mk=1 mc=1
+    ....  t+5969 ms  hash=4FD83735  mirror frames=66 chunks=3609 fails=0  mf=1 mk=1 mc=1
+    PASS  按钮切到投屏 + 收帧 + 遥控 NEXT  (5969 ms, 上屏 34 帧, 按键 转0/SW0, hash 变 34 次)
     info  Close() 阻塞 0 ms (flag 0 ms, cancel 0 ms, lock 0 ms)
---> 按钮切回模拟 + 本机转一格   [t=24047 ms, frames=500]  shot=step_06.png
-    ....  t+  78 ms  frames=501  hash=3478473D  ui=1
-    ....  t+ 328 ms  frames=503  hash=1B3FC3B5  ui=1
-    ....  t+ 562 ms  frames=504  hash=CEAA5855  ui=1
-    ....  t+ 812 ms  frames=505  hash=1B3FC3B5  ui=1
-    ....  t+1062 ms  frames=507  hash=3478473D  ui=1
-    ....  t+1265 ms  frames=508  hash=4FD83735  ui=1
-    ....  t+1500 ms  frames=510  hash=CEAA5855  ui=1
-    ....  t+1750 ms  frames=510  hash=CEAA5855  ui=1
-    ....  t+1953 ms  frames=511  hash=1B3FC3B5  ui=1
-    ....  t+2203 ms  frames=513  hash=3478473D  ui=1
-    ....  t+2406 ms  frames=514  hash=4FD83735  ui=1
-    ....  t+2609 ms  frames=516  hash=CEAA5855  ui=1
-    ....  t+2859 ms  frames=516  hash=CEAA5855  ui=1
-    PASS  按钮切回模拟 + 本机转一格  (2984 ms, 上屏 17 帧, 按键 转1/SW0, hash 变 17 次)
---> 手动模式转一格旋钮   [t=27031 ms, frames=517]  shot=step_07.png
-    ....  t+  78 ms  frames=518  hash=4FD83735  ui=1
-    ....  t+ 328 ms  frames=519  hash=3478473D  ui=1
-    ....  t+ 531 ms  frames=521  hash=1B3FC3B5  ui=1
-    ....  t+ 781 ms  frames=522  hash=CEAA5855  ui=1
-    ....  t+1031 ms  frames=523  hash=1B3FC3B5  ui=1
-    ....  t+1281 ms  frames=525  hash=3478473D  ui=1
-    ....  t+1531 ms  frames=527  hash=1B3FC3B5  ui=1
-    ....  t+1781 ms  frames=528  hash=CEAA5855  ui=1
-    ....  t+2031 ms  frames=529  hash=1B3FC3B5  ui=1
-    ....  t+2281 ms  frames=531  hash=3478473D  ui=1
-    PASS  手动模式转一格旋钮  (2469 ms, 上屏 15 帧, 按键 转1/SW0, hash 变 15 次)
---> 载入 DEMO.BIN 回放   [t=29500 ms, frames=532]  shot=step_08.png
-    ....  t+  78 ms  frames=532  hash=4FD83735  ui=1
-    ....  t+ 328 ms  frames=534  hash=CEAA5855  ui=1
-    ....  t+ 547 ms  frames=534  hash=CEAA5855  ui=1
-    ....  t+ 797 ms  frames=536  hash=4FD83735  ui=1
-    ....  t+1047 ms  frames=538  hash=4FD83735  ui=1
-    ....  t+1297 ms  frames=540  hash=CEAA5855  ui=1
-    ....  t+1547 ms  frames=540  hash=CEAA5855  ui=1
-    ....  t+1781 ms  frames=542  hash=4FD83735  ui=1
-    ....  t+2031 ms  frames=543  hash=3478473D  ui=1
-    ....  t+2281 ms  frames=545  hash=1B3FC3B5  ui=1
-    ....  t+2531 ms  frames=546  hash=CEAA5855  ui=1
-    PASS  载入 DEMO.BIN 回放  (2531 ms, 上屏 14 帧, 按键 转0/SW0, hash 变 14 次)
+--> 按钮切回模拟 + 本机转一格   [t=24016 ms, frames=491]  shot=step_06.png
+    ....  t+  78 ms  frames=492  hash=3478473D  ui=1
+    ....  t+ 328 ms  frames=493  hash=4FD83735  ui=1
+    ....  t+ 531 ms  frames=495  hash=CEAA5855  ui=1
+    ....  t+ 781 ms  frames=495  hash=CEAA5855  ui=1
+    ....  t+1031 ms  frames=497  hash=4FD83735  ui=1
+    ....  t+1234 ms  frames=498  hash=3478473D  ui=1
+    ....  t+1437 ms  frames=500  hash=1B3FC3B5  ui=1
+    ....  t+1687 ms  frames=501  hash=CEAA5855  ui=1
+    ....  t+1937 ms  frames=502  hash=1B3FC3B5  ui=1
+    ....  t+2187 ms  frames=504  hash=3478473D  ui=1
+    ....  t+2390 ms  frames=505  hash=4FD83735  ui=1
+    ....  t+2594 ms  frames=507  hash=CEAA5855  ui=1
+    ....  t+2844 ms  frames=507  hash=CEAA5855  ui=1
+    PASS  按钮切回模拟 + 本机转一格  (3031 ms, 上屏 18 帧, 按键 转1/SW0, hash 变 18 次)
+--> 手动模式转一格旋钮   [t=27047 ms, frames=509]  shot=step_07.png
+    ....  t+  78 ms  frames=509  hash=4FD83735  ui=1
+    ....  t+ 328 ms  frames=511  hash=4FD83735  ui=1
+    ....  t+ 531 ms  frames=512  hash=1B3FC3B5  ui=1
+    ....  t+ 781 ms  frames=513  hash=CEAA5855  ui=1
+    ....  t+1031 ms  frames=514  hash=1B3FC3B5  ui=1
+    ....  t+1281 ms  frames=516  hash=3478473D  ui=1
+    ....  t+1531 ms  frames=518  hash=1B3FC3B5  ui=1
+    ....  t+1734 ms  frames=519  hash=CEAA5855  ui=1
+    ....  t+1984 ms  frames=520  hash=1B3FC3B5  ui=1
+    ....  t+2188 ms  frames=521  hash=4FD83735  ui=1
+    ....  t+2438 ms  frames=523  hash=4FD83735  ui=1
+    PASS  手动模式转一格旋钮  (2500 ms, 上屏 14 帧, 按键 转1/SW0, hash 变 14 次)
+--> 载入 DEMO.BIN 回放   [t=29547 ms, frames=523]  shot=step_08.png
+    ....  t+  78 ms  frames=524  hash=1B3FC3B5  ui=1
+    ....  t+ 281 ms  frames=525  hash=CEAA5855  ui=1
+    ....  t+ 484 ms  frames=525  hash=CEAA5855  ui=1
+    ....  t+ 734 ms  frames=527  hash=4FD83735  ui=1
+    ....  t+ 984 ms  frames=529  hash=4FD83735  ui=1
+    ....  t+1234 ms  frames=531  hash=CEAA5855  ui=1
+    ....  t+1484 ms  frames=531  hash=CEAA5855  ui=1
+    ....  t+1734 ms  frames=533  hash=4FD83735  ui=1
+    ....  t+1984 ms  frames=534  hash=3478473D  ui=1
+    ....  t+2234 ms  frames=536  hash=1B3FC3B5  ui=1
+    ....  t+2484 ms  frames=537  hash=CEAA5855  ui=1
+    PASS  载入 DEMO.BIN 回放  (2484 ms, 上屏 14 帧, 按键 转0/SW0, hash 变 14 次)
 
 RESULT: PASS   (0 项失败)
