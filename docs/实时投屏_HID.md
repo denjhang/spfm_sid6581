@@ -203,6 +203,11 @@ RESULT: PASS   (0 项失败)
 下一步该做的是给 EP0 加超时自愈（定时重写 buffer control），
 而不是继续在主机侧绕 —— 但那是固件改动，需要单独一次烧录。
 
+**远程救回（不用按复位键）的办法见 [`docs/板子卡死_远程复位办法.md`](板子卡死_远程复位办法.md)。**
+2026-12-05 实测有效的是 `nuttx-build/tools/hubcycle.exe` —— 对 USB 端口
+发 `IOCTL_USB_HUB_CYCLE_PORT`，真断 VBUS 重上电，等价于拔插一根线。
+串口 `reboot` 和 HID `CMD_BOOTSEL` 在 EP0 全死时的实测都发不出去。
+
 ### 也曾踩过一次却没生效的坑
 
 `rp23xx_ui_autostart.py` 开头有 `MARKER` 短路：树里已经打过标记时它整块
