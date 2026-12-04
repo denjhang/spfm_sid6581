@@ -67,6 +67,23 @@ int                 s_gotCount = 0;
 char                s_status[256];
 char                s_statusTmp[256];
 
+/* ===== 待发按键队列 =====
+ *
+ * **SET_REPORT 必须和 GET_REPORT 串行。** 实测：主机一边满速拉
+ * GET_REPORT、一边另开一次 SET_REPORT，设备会把控制端点卡死 ——
+ * 之后连 GET_REPORT 都只回 5 秒超时，只有重新上电才回来（e2e 就是这样
+ * 卡在第 5 帧的）。
+ *
+ * 所以 UI 线程**只入队**，真正写设备的是采集线程：它在自己两次取样之间
+ * 抽出待发的按键写出去。既然读写都在同一个线程里，就永远不会并发。
+ * UI 线程一秒都不等，WriteFile 万一挂住也只是挂住采集线程。 */
+#define KEYQ_DEPTH 16
+unsigned char       s_keyq[KEYQ_DEPTH];
+int                 s_keyHead = 0;
+int                 s_keyTail = 0;
+unsigned            s_keySeq = 0;
+volatile unsigned   s_keysSent = 0;
+
 void ensure_lock(void)
 {
     if (InterlockedCompareExchange(&s_lockInit, 1, 0) == 0) {
@@ -96,6 +113,58 @@ void reset_partial(void)
     s_curSeq = -1;
     s_gotCount = 0;
     memset(s_gotChunk, 0, sizeof(s_gotChunk));
+}
+
+/* 帧格式和 rpfm_fs / rpfm_sid 一样（板端 rpfm_rxreport 只认这一种）：
+ *
+ *   [0] cmd   [1] seq   [2] plen   [3..62] payload   [63] crc8(0..62)
+ *   CRC 多项式 0x31、初值 0x00，和板端 rpfm_crc8 逐位一致。
+ *
+ * WriteFile 的缓冲要**多一个 report id 字节**（HID 驱动的约定），
+ * 板端 hiddev.c 见到 65 字节且首字节为 0 就跳过它（fsprobe 也这么写）。 */
+unsigned char crc8_frame(const unsigned char *d, int n)
+{
+    unsigned char c = 0;
+    for (int i = 0; i < n; i++) {
+        c ^= d[i];
+        for (int j = 0; j < 8; j++)
+            c = (c & 0x80) ? (unsigned char)((c << 1) ^ 0x31)
+                           : (unsigned char)(c << 1);
+    }
+    return c;
+}
+
+/* 采集线程里调：把队列里的按键全部写出去。
+ *
+ * **只能在这个线程调**：它同时也在发 GET_REPORT，两者天然串行。
+ * 一旦从 UI 线程单独发一次 SET_REPORT，设备控制端点会卡死（实测）。 */
+void flush_keys(HANDLE h)
+{
+    for (;;) {
+        int tail = s_keyTail;
+        if (tail == s_keyHead) return;
+
+        unsigned char ev = s_keyq[tail & (KEYQ_DEPTH - 1)];
+        s_keyTail = tail + 1;
+
+        unsigned char b[65];
+        memset(b, 0, sizeof(b));
+        b[0] = 0;                       /* report id */
+        b[1] = 0x38;                    /* CMD_UI_KEY */
+        b[2] = (unsigned char)(s_keySeq++ & 0xff);
+        b[3] = 1;                       /* plen */
+        b[4] = ev;
+        b[64] = crc8_frame(b + 1, 63);
+
+        DWORD n = 0;
+        if (!WriteFile(h, b, sizeof(b), &n, nullptr)) {
+            /* 写失败就丢掉这一格：重试会把采集线程卡在控制端点上，
+             * 那样连帧都收不到了。按键是"按一下算一下"的东西。 */
+            s_keyTail = tail;
+            return;
+        }
+        s_keysSent++;
+    }
 }
 
 /* 一次 GET_REPORT，返回 true 表示拿到了报告。
@@ -157,7 +226,21 @@ DWORD WINAPI poll_thread(LPVOID param)
     while (running()) {        int gets = s_getsPerPoll;
         int done = 0;
 
+        /* 先发按键再收帧：两者都在这一个线程里，永远串行。
+         * 顺序反过来也行，但"发完立刻能收到新画面"更符合直觉。 */
+        flush_keys(h);
+
         for (int k = 0; k < gets && running(); k++) {
+            /* **每次取样之间必须让出 2 ms。**
+             *
+             * HidD_GetInputReport 是同步控制传输；连着打能把板子 EP0 打满。
+             * 实测（v5 固件）：不间断连打 12 次之后设备开始回
+             * ERROR_SEM_TIMEOUT（5 秒），而且**之后再也答不上来**，
+             * 只能重新上电。按 4 ms 间隔跑 500 次 0 失败。
+             * 8 次 × 2 ms = 一帧 16 ms ⇒ 54 chunk ≈ 108 ms 一屏（约 9 屏/s），
+             * 面板本身 10 ms 一帧，这个速度已经跟得上肉眼。 */
+            if (k) Sleep(2);
+
             if (!get_once(h, rbuf)) {
                 /* 失败就退一步：设备不应答时不要连着撞 8 次，
                  * 每次都是一整个超时窗口。 */
@@ -289,6 +372,9 @@ bool Open(std::string *err)
             memset(s_fb, 0, sizeof(s_fb));
             s_status[0] = 0;
             LeaveCriticalSection(&s_lock);
+
+            /* 按键队列跨连接不清：上一次没发出去的按键留着，
+             * 新连接一建立就按原顺序发出去，比悄悄丢掉更符合预期。 */
 
             reset_partial();
             s_handle = h;
@@ -475,4 +561,36 @@ void Reset()
     reset_partial();
 }
 
+/* ===== 遥控按键（只入队）=====
+ *
+ * 真正写给设备的是采集线程（见 flush_keys 的注释：SET_REPORT 和
+ * GET_REPORT 必须串行，并发会卡死控制端点）。这里只把事件推进队列，
+ * 一秒都不等，所以 UI 线程永远不会因为按键卡住。
+ *
+ * key  0 PREV / 1 NEXT / 2 OK / 3 BACK
+ * kind 0 PRESS / 1 LONG
+ */
+bool SendKey(int key, int kind)
+{
+    if (s_handle == INVALID_HANDLE_VALUE) return false;
+    if (key < 0 || key > 3) return false;
+    if (kind != 0 && kind != 1) kind = 0;
+
+    int head = s_keyHead;
+    if (head - s_keyTail >= KEYQ_DEPTH) {
+        return false;               /* 队列满：丢掉，别在 UI 线程里等 */
+    }
+
+    s_keyq[head & (KEYQ_DEPTH - 1)] =
+        (unsigned char)(((kind & 0x0f) << 4) | (key & 0x0f));
+    s_keyHead = head + 1;
+    return true;
+}
+
+unsigned KeysSent()
+{
+    return s_keysSent;
+}
+
 } // namespace MirrorHid
+

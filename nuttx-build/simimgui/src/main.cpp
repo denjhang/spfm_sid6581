@@ -14,6 +14,7 @@
 // 窗口内部布局照参考工程 chip_window_ym2163.cpp:78-118 的三层结构。
 
 #include <windows.h>
+#include <string>
 #include <d3d11.h>
 
 #include "core/gui_renderer.h"
@@ -255,6 +256,18 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         LogPanel::Add("autopilot: 自检模式启动");
     }
 
+    /* --hid：启动就连投屏，省掉手动点 Connect。
+     * 调试时每次都点一遍没意义；这个开关只是为了少两个动作，
+     * 连不上（没板子）就静默跳过，不弹窗、不影响本机模拟。 */
+    if (lpCmdLine && strstr(lpCmdLine, "--hid")) {
+        std::string err;
+        if (MirrorHid::Open(&err)) {
+            LogPanel::Add("mirror hid: connected (--hid)");
+        } else {
+            LogPanel::Add("mirror hid failed (--hid): %s", err.c_str());
+        }
+    }
+
     // 起板上那份 oled_ui.c（独立线程，一行不改）
     //
     // **不带 --demo。** 自走演示改由 PC 侧的 host_demo.c 驱动（见那里的
@@ -303,8 +316,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         // 键盘灌进编码器替身（旋钮格数 / SW 电平）
         InputPanel::PumpKeyboard();
 
-        // 自走演示：PC 侧的节奏脚本，往同一条编码器通路投按键
-        host_demo_tick();
+        // 自走演示：PC 侧的节奏脚本，往同一条编码器通路投按键。
+        // 遥控连着的时候不跑：那时屏幕上是板子的画面，本地脚本只是在改
+        // 一个没人看的本地状态，还会把按键边沿搅乱。
+        if (!InputPanel::Remote()) host_demo_tick();
 
         // 无人值守自检：每帧推进一次，跑完就退出进程
         if (Autopilot::Enabled() && Autopilot::Tick()) {

@@ -80,6 +80,11 @@
 #define CMD_SID_START    0x34
 #define CMD_SID_STOP     0x35
 
+/* 遥控按键：payload = [ev, ...]，每个 ev 见 mirror_shm.h 的编码。
+ * 0x38 是 SID 那一段 0x30..0x35 之后第一个空号，且不与 fscmd 的
+ * 0x40..0x4A 文件命令撞车。 */
+#define CMD_UI_KEY       0x38
+
 #define STATUS_PLAYING   0x01
 #define STATUS_BUF_HIGH  0x02
 #define STATUS_ERROR     0x04
@@ -305,6 +310,23 @@ static int rpfm_rxreport(FAR const uint8_t *buf, size_t len)
           }
         break;
 
+      case CMD_UI_KEY:
+        {
+          /* 遥控按键：主机的 SET_REPORT 落在 EP0 中断里，读不了 GPIO、
+           * 也不能睡眠，所以只能推进共享内存的按键环；oled_ui 的主循环
+           * 抽干它并走和本地编码器同一套 lm_ui_post。这是唯一能让
+           * "主机按一下 = 板上按键按一下"成立的地方。
+           */
+
+          FAR struct mshm_s *shm = mirror_shm_get();
+
+          for (i = 0; i < plen; i++)
+            {
+              (void)mshm_key_push(shm, buf[3 + i]);
+            }
+        }
+        break;
+
       default:
         /* File transfer runs on a worker thread: the VFS takes sleeping
          * locks and an xipfs write erases a flash block, neither of which may
@@ -375,8 +397,11 @@ static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
    */
 
   uint8_t rseq;
+  int     fs_pending;
 
-  if (rp23xx_fscmd_fill_reply(buf + 8, RPFM_FRAME_SIZE - 8, &rseq) == 0)
+  fs_pending = (rp23xx_fscmd_fill_reply(buf + 8, RPFM_FRAME_SIZE - 8, &rseq) != 0);
+
+  if (!fs_pending)
     {
       buf[8]  = 0;
       buf[9]  = 0;
@@ -412,8 +437,21 @@ static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
    *
    * 为什么在这里做而不是 app 直接写 HID：getreport 在 EP0 中断里，
    * 只有它能回答 GET_REPORT。app 只能准备数据。
+   *
+   * **只在 fs_pending == 0 时才填。** 这两个通道的字节范围是重叠的：
+   *
+   *   8..63   文件传输回执（fscmd 用满 56 字节）
+   *   20..63  投屏 chunk
+   *
+   * 以前不判断，两边互相覆盖：传文件时回执被 chunk 冲掉（主机收到乱码
+   * 文件），投屏时探针把回执当 chunk 读（画面永远拼不齐）。实测证据是
+   * 板上 mirror 写的状态日志里出现了 "MR" 魔数 —— 那次日志被回执反写。
+   *
+   * 有回执的这一拍不发 chunk：主机那边少一个 chunk，那一帧凑不齐会被
+   * 整帧丢弃，下一帧重新开始。投屏本来就有这个容错，传文件优先。
    */
 
+  if (!fs_pending)
   {
     FAR struct mshm_s *shm = mirror_shm_get();
 

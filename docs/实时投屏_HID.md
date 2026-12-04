@@ -152,18 +152,89 @@ nsh> kill <mirror 的 pid>          # 或者根本不起它
 PC 端全量构建 23.7 秒，exe 2.2 MB
 ```
 
-### 未验证（需要板子）
+### 上板实测（2026-12-04，v5 固件）
 
-- **没烧过、没实机跑过**。`mirror_shm.c` 的注册、`MIRRORIOC_GETBUF` 的指针传递、
-  `mirror.elf` 的 launch，都只做了编译检查和逻辑单测。
-- 第一次上板最可能的问题是 `_IOC` 的编号撞车。当前用的是
-  `_IOC(0x4D << 8, 1)`，magic 0x4D。如果撞了，换个 magic 即可。
-- `mirror.elf` 轮询间隔 10 ms，真实面板帧率取决于 `lm_ui_tick` 的刷新频率；
-  如果发现同一帧被重复推多次，可以在 `push_frame` 前面加个 hash 比较。
+无头证据（`nuttx-build/tools/e2e_pass.log`）：
+
+```
+RESULT: PASS - 35 帧（34 帧不同，5 张 PNG），bad=0，遥控 4/4 生效
+    frames 35  chunks 1915  bad 0  half 0  fails 0  distinct 34
+    [4000 ms] 发键 NEXT → [4203 ms] 画面已变
+    [7000 ms] 发键 NEXT → [7563 ms] 画面已变
+    [10000 ms] 发键 OK  → [10110 ms] 画面已变
+    [14000 ms] 发键 BACK→ [14360 ms] 画面已变
+```
+
+GUI 自检（`nuttx-build/tools/autopilot_mirror_pass.txt`，`OledSimulator.exe --autopilot`）：
+
+```
+PASS  Connect HID + 收帧        (3500 ms, 上屏 20 帧)
+PASS  投屏收帧 + 遥控 NEXT      (5469 ms, 上屏 32 帧)   ← 判据：发键后帧内容必须变
+PASS  断开后重连 HID            (3531 ms, 上屏 21 帧)
+PASS  投屏收帧 + 遥控 NEXT      (5485 ms, 上屏 31 帧)
+PASS  Disconnect HID + 转一格   (2484 ms, 上屏 14 帧)   Close() 阻塞 0 ms
+RESULT: PASS   (0 项失败)
+```
+
+### 上板踩到的四个真问题（都已修在代码里）
+
+| 症状 | 真因 | 修法 |
+|---|---|---|
+| 主机收到的 chunk 永远拼不成帧（pushed 3.9 M、chunks_out 650） | `push_frame()` 逐 chunk 判满就丢最老的 → 环里全是半截帧 | 整帧进或整帧不进：先看空间，装不下就跳过并计数 |
+| 播放几秒后 GET_REPORT 开始 5 秒超时，之后**永不复原** | 不间断连打 GET_REPORT 把 EP0 打满（12 次就崩） | 取样之间 `Sleep(2)`；实测 500 次 0 失败 |
+| `rpfm_fs ls` 卡 40 秒；镜像周期性断 | `mirror` 每 500 ms 重写 `/MIRRORLOG`，xipfs 写一次擦一个 flash 块，XIP 取指停住 | 日志改成 `-l` 才开，默认完全不写 |
+| 主机先满速拉 GET_REPORT、再另开一次 SET_REPORT | 两个控制传输并发 | 按键只入队，由采集线程在两次取样之间串行发 |
+
+### 也曾踩过一次却没生效的坑
+
+`rp23xx_ui_autostart.py` 开头有 `MARKER` 短路：树里已经打过标记时它整块
+`return`，所以后来往同一段里加的"顺手起 mirror"**从来没进过产物**——
+脚本打印 `already patched`，固件里却一条 mirror 都没有。现在拆成独立脚本
+`rp23xx_mirror_autostart.py`（用自己的 marker），并在 `apply_hiddev.sh` 里
+单独调用。
 
 ---
 
-## 6. 串口那条路还留着
+## 6. 遥控按键（主机 → 板上）
+
+投屏是上行，按键是反向。两者共用同一个控制端点，但**绝不能并发**：
+主机一边满速拉 GET_REPORT、一边另开一次 SET_REPORT，会把板子的 EP0 卡死
+（实测之后只能重新上电）。
+
+所以路径是这样：
+
+```
+ OledSimulator 左栏 Prev/Next/SW、或者键盘 ↑↓[] Enter
+        │  MirrorHid::SendKey(key, kind)   ← 只入队，不碰设备
+        ▼
+ 采集线程（同一个线程在发 GET_REPORT）
+        │  两次取样之间把队列里的键写出去（SET_REPORT）
+        ▼
+ 板端 rpfm_rxreport()   ← EP0 中断，读不了 GPIO、不能睡眠
+        │  CMD_UI_KEY (0x38)，payload = 1 字节事件
+        │  事件 = (kind << 4) | key
+        ▼
+ /dev/mirrorshm 的按键环（32 格，中断里 push）
+        │
+ oled_ui 主循环 remote_keys_pump()  ← 任务上下文，每轮抽干
+        │  lm_ui_post(key, kind)
+        ▼
+ LUMEN —— 和本地编码器按键**完全同一个入口**，不是第二套 UI 逻辑
+```
+
+编码（`mirror_shm.h`）：key `0 PREV / 1 NEXT / 2 OK / 3 BACK`，
+kind `0 PRESS / 1 LONG`，数值直接等于 `lm_key_t` / `lm_kind_t` 的顺序。
+
+三档 SW 的判定放在**主机侧**（`input_panel.cpp`）：按下记时刻，松开时
+`< 400 ms` 发 OK、`400–1200 ms` 发 BACK、按住超过 `1200 ms` 当场发
+`BACK+LONG`（板子的"回主页"是按住即触发，不能等松开）。
+
+`mirror` 不跑的时候按键环也是空的，按了没反应——这是对的：投屏关掉就
+等于遥控也关掉，因为屏幕上看不到板上状态。
+
+---
+
+## 7. 串口那条路还留着
 
 `mirror_client.cpp` + `mirror_proto.h`（2060 字节整帧包）没有删，仍然是左栏的
 第二个区块。留着的原因是：

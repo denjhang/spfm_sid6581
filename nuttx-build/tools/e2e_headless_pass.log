@@ -1,0 +1,33 @@
+[1] 跳过 reboot
+[2-5] --noser：完全不碰串口（HID 收帧 + 遥控）
+
+[7] 打开 HID
+    2E8A:1090 open ok
+
+[5] 收帧 30 s（只走 HID）
+    frame #1 -> e2e_00.png (BLANK)
+    frame #2 -> e2e_01.png
+    frame #3 -> e2e_02.png
+    frame #4 -> e2e_03.png
+    [4000 ms] 发键 NEXT
+    [4203 ms] 画面已变（NEXT）
+    frame #5 -> e2e_04.png
+    [7000 ms] 发键 NEXT
+    [7563 ms] 画面已变（NEXT）
+    [10000 ms] 发键 OK
+    [10110 ms] 画面已变（OK）
+    [14000 ms] 发键 BACK
+    [14360 ms] 画面已变（BACK）
+
+[6] 结果
+    frames    35
+    chunks    1915
+    bad       0
+    half      0
+    fails     0
+    distinct  34
+    blank/ok  1 / 34
+    png       5
+    遥控发键  4（画面跟着变 4 次）
+
+RESULT: PASS - 35 帧（34 帧不同，5 张 PNG），bad=0，遥控 4/4 生效

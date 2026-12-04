@@ -61,6 +61,8 @@ block = ("ifeq ($(CONFIG_USBHIDDEV_COMPOSITE),y)\n"
          "  CSRCS += rp23xx_fscmd.c\n"
          "  CSRCS += rp23xx_heartbeat.c\n"
          "  CSRCS += rp23xx_gpio_dev.c\n"
+         "  CSRCS += rp23xx_spicallback.c\n"
+         "  CSRCS += mirror_shm.c\n"
          "endif\n\n")
 s = s.replace(anchor, block + anchor, 1)
 open(p, 'w').write(s)
@@ -76,7 +78,7 @@ s = open(p).read()
 anchor = "  CSRCS += rp23xx_hidrpfm.c\n"
 assert anchor in s, "hidrpfm line not found"
 want = ["rp23xx_usbguard.c", "rp23xx_fscmd.c", "rp23xx_heartbeat.c",
-        "rp23xx_gpio_dev.c", "rp23xx_spicallback.c"]
+        "rp23xx_gpio_dev.c", "rp23xx_spicallback.c", "mirror_shm.c"]
 add = ""
 for f in want:
     if f not in s:
@@ -203,6 +205,13 @@ python3 "$PATCH/boards/arm/rp23xx/rp23xx_i2c_fifo_bound.py"
 
 echo "==> auto-starting the UI after enumeration + reset forensics"
 python3 "$PATCH/boards/arm/rp23xx/rp23xx_ui_autostart.py"
+
+# 独立脚本：rp23xx_ui_autostart.py 开头有 MARKER 短路，树里已经打过标记
+# 时它整块 return，所以往同一段里再加分支永远不会生效（实测踩过：
+# 脚本打印 "already patched"，固件里却一条 mirror 都没有）。这个用另一个
+# marker，可以反复跑。
+echo "==> auto-starting the mirror consumer too"
+python3 "$PATCH/boards/arm/rp23xx/rp23xx_mirror_autostart.py"
 
 echo "==> registering in Make.defs"
 if ! grep -q 'CONFIG_USBHIDDEV' "$NUTTX/drivers/usbdev/Make.defs"; then

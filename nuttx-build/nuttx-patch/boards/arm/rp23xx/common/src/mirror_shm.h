@@ -35,6 +35,7 @@
 #define MSHM_FRAME_BYTES  2048          /* 128 x 16 页 */
 #define MSHM_PAYLOAD_MAX  44            /* 上行报告 20..63 */
 #define MSHM_RING_SLOTS   256           /* 环形深度：256 个 chunk ≈ 4.7 帧 */
+#define MSHM_KEY_SLOTS    32            /* 按键环：16 深度就够，取整好算 */
 
 /* 环里存的是**已经拼好的 payload**（6 字节 chunk 头 + 数据），
  * getreport 只做 memcpy，不认识协议。这样协议改动只影响 mirror.elf。 */
@@ -72,6 +73,22 @@ struct mshm_s
   volatile uint32_t consumer_drops;     /* 环满丢弃的 chunk 数 */
   volatile uint32_t chunk_seq;          /* 生产者写，getreport 读：chunk 序号 */
   volatile uint32_t frame_seq_cur;      /* 当前正在发的是哪一帧 */
+
+  /* ---- 主机 → 板端按键（遥控）----
+   *
+   * 方向和投屏相反：主机的 SET_REPORT 落进 **EP0 中断**（rxreport），
+   * 中断里不能读 GPIO、不能睡眠，所以只能把事件字节塞进这个环；
+   * oled_ui 的主循环每轮抽干它，走**和本地编码器完全一样**的那条路
+   * （lm_ui_post），所以遥控不是第二套 UI 逻辑，只是换了个按键来源。
+   *
+   * 一个字节编一个事件：低 4 位 key（0 PREV / 1 NEXT / 2 OK / 3 BACK），
+   * 高 4 位 kind（0 PRESS / 1 LONG）。和 lm_input.h 的枚举顺序一致。
+   */
+  volatile uint32_t key_head;           /* 生产者：rxreport（中断） */
+  volatile uint32_t key_tail;           /* 消费者：oled_ui */
+  uint8_t           keys[MSHM_KEY_SLOTS];
+  volatile uint32_t keys_in;            /* 累计收到（调试） */
+  volatile uint32_t keys_drops;         /* 环满丢弃 */
 };
 
 /* 内核态取地址（getreport 用）。未注册时返回 NULL。 */
@@ -84,5 +101,71 @@ int mirror_shm_initialize(void);
  * NuttX 的 _IOC 是两参数形式（type, nr），不是 Linux 的三参数 _IOR ——
  * 见 include/nuttx/tee.h 的用法。 */
 #define MIRRORIOC_GETBUF   _IOC(0x4D << 8, 1)
+
+/* ===== 遥控按键编码（主机 SET_REPORT 下发，oled_ui 主循环消费）=====
+ *
+ *   bit 3..0  key   0 PREV / 1 NEXT / 2 OK / 3 BACK
+ *   bit 7..4  kind  0 PRESS / 1 LONG
+ *
+ * 数值故意和 lm_input.h 的 `lm_key_t` / `lm_kind_t` 顺序一致，
+ * 这样 oled_ui 里只要 (key_t)e 就是 LUMEN 认识的事件，不做映射表。
+ */
+#define MSHM_KEY_PREV     0
+#define MSHM_KEY_NEXT     1
+#define MSHM_KEY_OK       2
+#define MSHM_KEY_BACK     3
+
+#define MSHM_KIND_PRESS   0
+#define MSHM_KIND_LONG    1
+
+#define MSHM_KEYMAKE(k, kind) ((uint8_t)(((kind) << 4) | ((k) & 0x0f)))
+
+/* 中断侧推一个按键（rxreport 调）。返回 0 成功、-1 环满丢弃。
+ * 放在头文件里是因为它是**唯一**允许在中断里跑的按键入队实现，
+ * 并且要和 key_head/key_tail 的顺序严格配对（先写数据再动 head）。 */
+static inline int mshm_key_push(FAR struct mshm_s *shm, uint8_t ev)
+{
+  uint32_t head;
+  uint32_t next;
+
+  if (shm == NULL)
+    {
+      return -1;
+    }
+
+  head = shm->key_head;
+  next = head + 1;
+
+  if (next - shm->key_tail > MSHM_KEY_SLOTS)
+    {
+      shm->keys_drops++;
+      return -1;
+    }
+
+  shm->keys[head & (MSHM_KEY_SLOTS - 1)] = ev;
+  shm->key_head = next;
+  shm->keys_in++;
+  return 0;
+}
+
+/* 任务侧取一个按键（oled_ui 主循环调）。返回 -1 表示环空。 */
+static inline int mshm_key_pop(FAR struct mshm_s *shm)
+{
+  uint32_t tail;
+
+  if (shm == NULL)
+    {
+      return -1;
+    }
+
+  tail = shm->key_tail;
+  if (tail == shm->key_head)
+    {
+      return -1;
+    }
+
+  shm->key_tail = tail + 1;
+  return (int)shm->keys[tail & (MSHM_KEY_SLOTS - 1)];
+}
 
 #endif /* MIRROR_SHM_H */

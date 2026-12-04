@@ -52,6 +52,20 @@ const char *LastCloseDetail();   // 分阶段耗时（置标志 / 打断 I/O / �
 bool HaveFrame();
 int  Pixel(int x, int y);
 
+// ===== 遥控按键（主机 → 板上）=====
+//
+// 走同一个控制端点的 SET_REPORT（CMD_UI_KEY 0x38）。板子那边只知道
+// "把事件推进共享内存按键环"，oled_ui 主循环抽出来投 lm_ui_post ——
+// 和本地编码器同一个入口，所以遥控不是第二套 UI 逻辑。
+//
+// key  0 PREV / 1 NEXT / 2 OK / 3 BACK
+// kind 0 PRESS / 1 LONG
+//
+// 返回 false = 没连上或写失败。设备卡住时 WriteFile 也会超时，
+// 所以调用点不要在这个返回值上做重试循环。
+bool SendKey(int key, int kind = 0);
+unsigned KeysSent();
+
 // 一次性拷走整帧（2048 字节页格式）。ImGui 逐像素调 Pixel() 等于每帧
 // 抢 16384 次锁，改成先拷一份再画。返回 false = 还没有帧。
 bool Snapshot(unsigned char *out2048);

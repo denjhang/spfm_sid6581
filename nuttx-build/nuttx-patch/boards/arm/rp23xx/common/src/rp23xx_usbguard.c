@@ -123,6 +123,8 @@
  * and the stored value is used instead. */
 
 #define USBGUARD_APP_ROT         "--rot=90"
+/* mirror auto-start, see nuttx-patch/rp23xx_mirror_autostart.py */
+#define USBGUARD_MIRROR_PATH     "/mnt/xipfs/mirror"
 #define USBGUARD_SPAWN_RETRY_MS  500
 #define USBGUARD_SPAWN_GIVEUP_MS 60000
 
@@ -179,6 +181,20 @@ static int usbguard_spawn_app(void)
    * envp is NULL (libs/libc/spawn), which is exactly what NSH would pass. */
 
   return posix_spawn(NULL, USBGUARD_APP_PATH, NULL, NULL, argv, NULL);
+}
+
+/* Start the mirror consumer.  Optional: if it fails the UI still runs, the
+ * host just receives no frame chunks.
+ */
+
+static int usbguard_spawn_mirror(void)
+{
+  char *argv[2];
+
+  argv[0] = (char *)"mirror";
+  argv[1] = NULL;
+
+  return posix_spawn(NULL, USBGUARD_MIRROR_PATH, NULL, NULL, argv, NULL);
 }
 
 /****************************************************************************
@@ -267,6 +283,16 @@ static int rp23xx_usbguard_thread(int argc, FAR char *argv[])
 
           if (ret == 0)
             {
+              /* 界面起来就顺手起投屏消费者。它失败不影响 UI —— 投屏是
+               * 可选的，只是主机收不到画面。开机就起是为了让主机不必先
+               * 开串口跑一遍 runelf（那样 DTR 一掉就把进程带走）。
+               */
+
+              if (usbguard_spawn_mirror() != 0)
+                {
+                  _err("usbguard: mirror spawn failed\n");
+                }
+
               app_started = true;
             }
           else if (waited_ms >= USBGUARD_SPAWN_GIVEUP_MS)

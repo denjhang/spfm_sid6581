@@ -118,24 +118,23 @@ static void usbguard_scratch(uint32_t hb, uint32_t gap, uint32_t flags)
   *(volatile uint32_t *)USBGUARD_SCR_FLAGS     = flags;
 }
 
-/* Start the display app.  Returns 0 on success, a negative errno otherwise.
- * The pid is not tracked: the app is expected to run for the lifetime of the
- * boot, and if it dies NSH is still there.  Keeping a pid would only add
- * bookkeeping that starts a second instance if the first one exits normally.
+/* Start an app.  The path and argv come from the caller; this function does
+ * not know which program it is starting.  The mirror consumer is started by
+ * the call site, not here, so that this helper stays a plain spawn wrapper.
  */
 
-static int usbguard_spawn_app(void)
+static int usbguard_spawn(const char *path, const char *arg0, const char *arg1)
 {
   char *argv[3];
 
-  argv[0] = (char *)USBGUARD_APP_ARGV0;
-  argv[1] = (char *)USBGUARD_APP_ROT;
+  argv[0] = (char *)arg0;
+  argv[1] = (char *)arg1;
   argv[2] = NULL;
 
   /* NULL actions and NULL envp: posix_spawn() falls back to environ when
    * envp is NULL (libs/libc/spawn), which is exactly what NSH would pass. */
 
-  return posix_spawn(NULL, USBGUARD_APP_PATH, NULL, NULL, argv, NULL);
+  return posix_spawn(NULL, path, NULL, NULL, argv, NULL);
 }
 """
 
@@ -211,7 +210,8 @@ LOOP_NEW = """  for (; ; )
       if (g_usbguard_enumerated && !app_started &&
           waited_ms >= app_retry_at)
         {
-          int ret = usbguard_spawn_app();
+          int ret = usbguard_spawn(USBGUARD_APP_PATH, USBGUARD_APP_ARGV0,
+                                   USBGUARD_APP_ROT);
 
           app_retry_at = waited_ms + USBGUARD_SPAWN_RETRY_MS;
 

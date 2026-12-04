@@ -2085,6 +2085,44 @@ static void mirror_publish(const uint8_t *fb, int rot)
   s_mirror_shm->frame_seq++;
 }
 
+/* ---- 遥控按键：主机 → 板上 ----
+ *
+ * 主机用 HID SET_REPORT 发 CMD_UI_KEY，那个回调在 **EP0 中断**里，
+ * 读不了 GPIO、也不能睡眠，所以它只把事件字节推进共享内存的按键环。
+ * 这里（主循环，任务上下文）每轮抽干环，投给 lm_ui_post —— 和本地
+ * 编码器/case SW 走的是**同一个入口**，所以遥控不是第二套 UI 逻辑。
+ *
+ * 为什么必须在这一轮 tick 之前投递：lm_ui_post 只是入队，真正生效在
+ * 这一帧的 lm_ui_tick，和 pump_encoder() 的时序要求一样。
+ */
+static void remote_keys_pump(void)
+{
+  int ev;
+
+  if (s_mirror_shm == NULL)
+    {
+      return;
+    }
+
+  while ((ev = mshm_key_pop(s_mirror_shm)) >= 0)
+    {
+      lm_key_t  key  = (lm_key_t)(ev & 0x0f);
+      lm_kind_t kind = (lm_kind_t)((ev >> 4) & 0x0f);
+
+      if (key >= LM_KEY_COUNT)
+        {
+          continue;
+        }
+
+      if (kind > LM_LONG)
+        {
+          kind = LM_PRESS;
+        }
+
+      lm_ui_post(&s_ui, key, kind);
+    }
+}
+
 #else
 
 static void mirror_reset(void) { }
@@ -2094,6 +2132,8 @@ static void mirror_publish(const uint8_t *fb, int rot)
   (void)fb;
   (void)rot;
 }
+
+static void remote_keys_pump(void) { }
 
 #endif /* HAVE_MIRROR_SHM */
 
@@ -2247,7 +2287,14 @@ int main(int argc, char **argv)
 
   signal(SIGINT, on_signal);
   signal(SIGTERM, on_signal);
-  signal(SIGHUP, on_signal);
+
+  /* SIGHUP 忽略（与 mirror.c 同理）。
+   *
+   * NuttX 的 CDCACM 在 DTR 掉线时给控制终端前台进程组发 SIGHUP。谁只要
+   * 用串口工具连一下再关掉，这个界面就跟着退出 —— 于是 Host 侧看到的是
+   * "屏幕不动了、投屏一帧都没有"，而板上其实已经没进程了。
+   * 界面应当一直活着，退出只走 SIGINT/SIGTERM。 */
+  signal(SIGHUP, SIG_IGN);
 
   if (sh1107_open() < 0)
     {
@@ -2329,6 +2376,11 @@ int main(int argc, char **argv)
           {
             demo_tick(port_millis(NULL));
           }
+
+        /* 主机遥控按键（HID SET_REPORT → 共享内存按键环）。
+         * 放在 lm_ui_tick 之前：lm_ui_post 只入队，这一帧 tick 才生效，
+         * 停在 tick 之后就晚一整帧。 */
+        remote_keys_pump();
 
         /* 抽干 conmon（非阻塞）。Console 页的历史就靠这一行一直积累。 */
         hist_pump();

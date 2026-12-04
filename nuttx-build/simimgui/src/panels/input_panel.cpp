@@ -20,6 +20,7 @@
 #include "input_panel.h"
 #include "core/log_panel.h"
 #include "file_browser.h"
+#include "mirror/mirror_hid.h"
 #include "oled/host_enc.h"
 #include "oled/host_demo.h"
 #include "oled/host_oled_ui.h"
@@ -34,6 +35,16 @@ namespace InputPanel {
  * 这里只跟踪 UI 侧那一份用于按钮外观显示。 */
 static bool s_swKbd = false;    // 键盘 Enter/Space 当前电平
 static bool s_swBtn = false;    // 面板按钮当前电平
+
+/* 遥控那一份状态（和本地完全分开）：
+ *   - PRESS/旋钮是**事件**，按下瞬间就发出去；
+ *   - SW 需要**按住时长**，所以本地记按下时刻，松开时判三档。
+ * 三档阈值抄 lm_input.c：< 400 ms OK、400–1200 ms BACK、>= 1200 ms 回主页。 */
+static DWORD s_remoteSwDown = 0;
+static bool  s_remoteSwHeld = false;
+static bool  s_remoteSwLongSent = false;   /* 按住期已发过 LONG BACK */
+
+bool Remote() { return MirrorHid::IsOpen(); }
 
 bool IsDemo() { return host_demo_is_on() != 0; }
 
@@ -61,6 +72,61 @@ void SetDemo(bool demo)
     }
 
     LogPanel::Add("mode: %s", demo ? "自走演示" : "手动");
+}
+
+// ===== 遥控（板子上真的一起动）=====
+//
+// 连上 HID 之后，旋钮 / SW 一律走**板上**，本地线程那份模拟驱动就停手 ——
+// 否则屏幕上会出现"板和本地各转一格"的双份状态。
+// 这就是用户说的"遥控功能"。
+
+void RemoteStep(int dir)
+{
+    if (!MirrorHid::IsOpen()) return;
+
+    /* 旋钮一格就是一个 PRESS 事件，和板上 pump_encoder() 一模一样。
+     * 连转多格就发多次，板端按键环 32 格，够用。 */
+    MirrorHid::SendKey(dir > 0 ? 1 /* NEXT */ : 0 /* PREV */, 0);
+}
+
+void RemoteSwDown()
+{
+    if (!MirrorHid::IsOpen()) return;
+    if (s_remoteSwHeld) return;
+
+    s_remoteSwHeld = true;
+    s_remoteSwLongSent = false;
+    s_remoteSwDown = GetTickCount();
+
+    /* >= 1200 ms 的"回主页"在板上是**按住即触发**（lm_input.c 的 enter3），
+     * 所以这里不能等到松开才发：RemoteSwTick() 到点补发一个 LONG BACK。 */
+}
+
+void RemoteSwUp()
+{
+    if (!MirrorHid::IsOpen() || !s_remoteSwHeld) return;
+
+    s_remoteSwHeld = false;
+
+    if (s_remoteSwLongSent) {
+        /* 按住期已经发过 LONG BACK 了，板上那条路也已 resolved，
+         * 松开什么都不用做 */
+        return;
+    }
+
+    DWORD held = GetTickCount() - s_remoteSwDown;
+    MirrorHid::SendKey(held >= 400 ? 3 /* BACK */ : 2 /* OK */, 0);
+}
+
+/* 主循环每帧调一次：把"按住超过 1200 ms"这件事补发出去。 */
+void RemoteSwTick()
+{
+    if (!MirrorHid::IsOpen() || !s_remoteSwHeld) return;
+    if (s_remoteSwLongSent) return;
+    if (GetTickCount() - s_remoteSwDown < 1200) return;
+
+    s_remoteSwLongSent = true;
+    MirrorHid::SendKey(3 /* BACK */, 1 /* LONG */);
 }
 
 // ===== 键盘 =====
@@ -110,6 +176,24 @@ void PumpKeyboard()
     bool next = Down(VK_DOWN) || Down(VK_RIGHT) || Down(VK_OEM_6);  // ']'
     bool sw   = Down(VK_RETURN) || Down(VK_SPACE);
 
+    /* **连上 HID 就发到板上**，本地模拟那份不再动。
+     *
+     * 这里的分支必须粗粒度（整个模式二选一），不能"本地也动 + 板也动"：
+     * 板上 oled_ui 自己那份状态才是用户眼睛看到的（屏幕面板显示的是
+     * 板子的镜像），本地再转一格只是把看不见的另一份状态改掉，
+     * 但会让"切回本机模拟"时画面莫名跳一下。 */
+    if (Remote()) {
+        if (prev && !s_prevPrev) RemoteStep(-1);
+        if (next && !s_prevNext) RemoteStep(1);
+
+        if (sw && !s_prevSw) RemoteSwDown();
+        else if (!sw && s_prevSw) RemoteSwUp();
+        RemoteSwTick();
+
+        s_prevPrev = prev; s_prevNext = next; s_prevSw = sw;
+        return;
+    }
+
     if (prev && !s_prevPrev) host_enc_post_steps(-1);
     if (next && !s_prevNext) host_enc_post_steps(1);
 
@@ -138,9 +222,12 @@ void Render()
                            "自走演示 —— 界面上看到的一切都是它自己动的");
         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
                            "此时旋钮 / SW 被忽略");
+    } else if (Remote()) {
+        ImGui::TextColored(ImVec4(0.5f, 0.9f, 1.0f, 1.0f),
+                           "遥控 —— 按键发给板子，屏幕上看到的是板子的画面");
     } else {
         ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f),
-                           "手动 —— 只响应下面的旋钮 / SW / 键盘");
+                           "手动 —— 只响应下面的旋钮 / SW / 键盘（本机模拟）");
     }
 
     ImGui::Spacing();
@@ -165,12 +252,12 @@ void Render()
     ImGui::BeginDisabled(IsDemo());
 
     if (ImGui::Button("<< Prev", ImVec2(-1, 30))) {
-        host_enc_post_steps(-1);
+        if (Remote()) RemoteStep(-1); else host_enc_post_steps(-1);
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("旋钮上一格（键盘 ↑ 或 [）");
 
     if (ImGui::Button("Next >>", ImVec2(-1, 30))) {
-        host_enc_post_steps(1);
+        if (Remote()) RemoteStep(1); else host_enc_post_steps(1);
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("旋钮下一格（键盘 ↓ 或 ]）");
 
@@ -190,7 +277,11 @@ void Render()
     bool held = ImGui::IsItemActive();
     if (held != s_swBtn) {
         s_swBtn = held;
-        host_enc_set_sw_src(HOST_SW_BUTTON, held ? 1 : 0);
+        if (Remote()) {
+            if (held) RemoteSwDown(); else RemoteSwUp();
+        } else {
+            host_enc_set_sw_src(HOST_SW_BUTTON, held ? 1 : 0);
+        }
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("按住不放，松开时判定（键盘 Enter / 空格同效）");

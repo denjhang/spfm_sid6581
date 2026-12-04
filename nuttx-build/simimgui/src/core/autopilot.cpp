@@ -50,6 +50,14 @@ const char *s_actName = "";
 bool        s_actNeedsChange = true;
 int         s_actMode = 1;
 
+/* mode 3（投屏 + 遥控）的观测量 */
+unsigned char s_mirrorPrev[2048];
+bool        s_mirrorSawFrame = false;
+bool        s_mirrorSawChange = false;
+bool        s_mirrorKeySent = false;
+unsigned    s_mirrorKeyAt = 0;
+unsigned    s_mirrorFramesAtStart = 0;
+
 FILE       *s_report = nullptr;
 
 std::string ReportPath()
@@ -117,6 +125,34 @@ void ActSample()
             host_oled_ui_running());
     }
 
+    /* mode 3：投屏 + 遥控。观测量全部来自 MirrorHid（板子的真实画面）。
+     *
+     * 为什么要**发一次按键再去比帧内容**：板子的界面可以合法地静止
+     * （停在同一页、动画播完），光看"收到新帧"证明不了遥控通。发一个
+     * NEXT 之后画面必须换一页 —— 那才是"主机把按键送到了板上"。 */
+    if (s_actMode == 3 && MirrorHid::IsOpen()) {
+        unsigned char fb[2048];
+        if (MirrorHid::Snapshot(fb)) {
+            if (!s_mirrorSawFrame) {
+                s_mirrorSawFrame = true;
+                memcpy(s_mirrorPrev, fb, sizeof(fb));
+            }
+            else if (memcmp(fb, s_mirrorPrev, sizeof(fb))) {
+                memcpy(s_mirrorPrev, fb, sizeof(fb));
+                if (s_mirrorKeySent) s_mirrorSawChange = true;
+            }
+        }
+
+        /* 先等 1.2 s 收几帧，再发键，之后 2.5 s 看画面变没变 */
+        if (!s_mirrorKeySent && now - s_actT0 >= 1200) {
+            if (MirrorHid::SendKey(1 /* NEXT */, 0)) {
+                s_mirrorKeySent = true;
+                s_mirrorKeyAt = now;
+                Say("    info  已发遥控 NEXT");
+            }
+        }
+    }
+
     /* 全黑 = 帧缓冲 2048 字节全 0。有内容的画面哪怕只有几个字也不算黑。
      * 只在前 1.5 s 判定：之后可能是用户/脚本故意关屏。 */
     if (now - s_actT0 < 1500) {
@@ -161,6 +197,32 @@ void ActEnd()
     if (s_sawBlank && !s_sawNonBlank) {
         ok = false;
         Say("    FAIL  %s —— 帧缓冲一直全黑", s_actName);
+    }
+
+    /* mode 3：投屏 + 遥控。
+     *
+     * 两个硬判据，缺一不可：
+     *   1. 收到帧           —— 板子真的在吐 chunk，主机真的拼得起来
+     *   2. 发键后画面变了   —— 遥控真的把板子的界面推动了
+     *
+     * 没有板子时（MirrorHid 打不开）这一步跳过，由 ActMirrorVerify
+     * 把 mode 设成 0，所以这里只处理"连上了"的情况。 */
+    if (s_actMode == 3) {
+        if (!MirrorHid::IsOpen()) {
+            Say("    SKIP  %s —— HID 没连上（无板子）", s_actName);
+            return;
+        }
+        if (!s_mirrorSawFrame) {
+            ok = false;
+            Say("    FAIL  %s —— 一帧都没收到", s_actName);
+        }
+        if (!s_mirrorKeySent) {
+            ok = false;
+            Say("    FAIL  %s —— 遥控按键没发出去", s_actName);
+        } else if (!s_mirrorSawChange) {
+            ok = false;
+            Say("    FAIL  %s —— 发了 NEXT 但画面没变（遥控不通）", s_actName);
+        }
     }
 
     if (ok) Say("    PASS  %s  (%u ms, 上屏 %d 帧, 按键 转%d/SW%d, hash 变 %u 次)",
@@ -258,6 +320,20 @@ void ActReconnect()
     }
 }
 
+/* 投屏 + 遥控一起验（本文件里唯一真正碰板子那条功能链的步骤）。 */
+void ActMirrorVerify()
+{
+    memset(s_mirrorPrev, 0, sizeof(s_mirrorPrev));
+    s_mirrorSawFrame = false;
+    s_mirrorSawChange = false;
+    s_mirrorKeySent = false;
+    s_mirrorKeyAt = 0;
+    ActBegin("投屏收帧 + 遥控 NEXT", MirrorHid::IsOpen() ? 3 : 0);
+    if (!MirrorHid::IsOpen()) {
+        Say("    info  HID 没连上，这一步跳过");
+    }
+}
+
 struct Action {
     unsigned    atMs;
     const char *name;
@@ -269,10 +345,12 @@ const Action kActions[] = {
     { 4500,  "knob",            ActKnob },
     { 6500,  "demo on",         ActDemoOn },
     { 9000,  "connect hid",     ActConnectHid },
-    { 12500, "disconnect hid",  ActHidDisconnect },
-    { 15000, "replay demo",     ActReplayDemo },
-    { 18000, "reconnect hid",   ActReconnect },
-    { 21500, "disconnect hid2", ActHidDisconnect },
+    { 12500, "mirror + keys",   ActMirrorVerify },
+    { 18000, "disconnect hid",  ActHidDisconnect },
+    { 20500, "replay demo",     ActReplayDemo },
+    { 24000, "reconnect hid",   ActReconnect },
+    { 27500, "mirror + keys 2", ActMirrorVerify },
+    { 33000, "disconnect hid2", ActHidDisconnect },
 };
 const size_t kN = sizeof(kActions) / sizeof(kActions[0]);
 
