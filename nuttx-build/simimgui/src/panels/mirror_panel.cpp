@@ -77,6 +77,16 @@ void Render()
         ImGui::Text("bad      %u", MirrorHid::BadChunks());
         ImGui::Text("half     %u", MirrorHid::Incomplete());
 
+        /* 失败次数是"设备不应答"的证据。HID 一旦开始超时，
+         * 收帧线程会退让而不是死撞，所以这里必须能看到它在涨。 */
+        unsigned f = MirrorHid::Fails();
+        if (f) {
+            ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f),
+                               "fails    %u (%u timeout)", f, MirrorHid::Timeouts());
+        } else {
+            ImGui::Text("fails    0");
+        }
+
         ImGui::Spacing();
         ImGui::SetNextItemWidth(-1);
         int g = MirrorHid::GetsPerPoll();
@@ -95,6 +105,7 @@ void Render()
         return;
     }
 
+    ImGui::TextDisabled("板子上必须已经跑着 mirror，否则收不到任何 chunk");
     if (ImGui::Button("Connect HID (2E8A:1090)", ImVec2(-1, 34))) {
         std::string err;
         if (MirrorHid::Open(&err)) {
@@ -109,7 +120,8 @@ void Render()
     }
 
     ImGui::Spacing();
-    ImGui::TextDisabled("板端：nsh> run /APPS/MIRROR.ELF");
+    ImGui::TextWrapped("板上：runelf /mnt/xipfs/oled_ui --rot=90 &");
+    ImGui::TextWrapped("      runelf /mnt/xipfs/mirror &");
     ImGui::Separator();
     ImGui::TextDisabled("— or serial (needs 2nd CDC) —");
     ImGui::Spacing();

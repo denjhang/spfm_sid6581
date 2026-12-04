@@ -2150,6 +2150,8 @@ int main(int argc, char **argv)
   lm_port_t port;
   int i;
 
+  s_quit = 0;
+
   s_status.base.ops   = &status_ops;
   s_status.base.title = "Status";
 

@@ -32,6 +32,16 @@ void host_panel_page(int page, uint8_t *out_cols128);
 /* 面板上的字符指纹，用来判断"画面有没有变"——避免每帧都重建纹理。 */
 uint32_t host_panel_hash(void);
 
+/* 帧缓冲是否全 0（一个字都没点亮）。自检用它判"黑屏"。 */
+int host_panel_blank(void);
+
+/* publish 累计次数。判"oled_ui 线程还在不在刷"比判 hash 变没变更可靠：
+ * 画面可以合法地静止（停在同一页），但线程停不停是另一回事。 */
+int host_panel_frames(void);
+
+/* 强杀 oled_ui 线程后重建锁。见 host_panel.c 的说明：不重建就会永久死锁。 */
+void host_panel_recover(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -24,6 +24,9 @@ static uint32_t         s_hash;
 
 static CRITICAL_SECTION s_lock;
 static volatile LONG    s_lockInit;
+static volatile LONG    s_frames;   /* publish 次数，判"线程还活着吗" */
+static uint32_t         s_lastTick; /* 最近一次 publish 的时刻（ms） */
+static uint32_t         s_maxGap;   /* 观测到的最大 publish 间隔 */
 
 static void ensure_lock(void)
 {
@@ -79,6 +82,7 @@ void host_panel_publish(const uint8_t *fb, int bytes, int rot, int display_on, i
     s_display_on = display_on;
     s_contrast   = contrast;
     s_valid      = 1;
+    s_frames++;
 
     /* FNV-1a */
     uint32_t h = 2166136261u;
@@ -144,4 +148,38 @@ uint32_t host_panel_hash(void)
     uint32_t h = s_hash;
     LeaveCriticalSection(&s_lock);
     return h;
+}
+
+int host_panel_blank(void)
+{
+    ensure_lock();
+    EnterCriticalSection(&s_lock);
+
+    int blank = 1;
+    for (int i = 0; i < PANEL_BYTES; i++) {
+        if (s_fb[i]) { blank = 0; break; }
+    }
+
+    LeaveCriticalSection(&s_lock);
+    return blank;
+}
+
+int host_panel_frames(void)
+{
+    return (int)InterlockedCompareExchange(&s_frames, 0, 0);
+}
+
+/* 强杀 oled_ui 线程之后必须调这个。
+ *
+ * TerminateThread 是唯一会把锁永久留死的操作：线程可能正好停在
+ * EnterCriticalSection 和 LeaveCriticalSection 之间。留死之后任何一次
+ * host_panel_publish / host_panel_page 都会永远阻塞 —— 表现就是
+ * "切一下模式，屏就黑了，再也不动"。所以强杀之后重建这把锁。 */
+void host_panel_recover(void)
+{
+    /* 先确保初始化过（若从未初始化，DeleteCriticalSection 是未定义行为） */
+    ensure_lock();
+
+    DeleteCriticalSection(&s_lock);
+    InitializeCriticalSection(&s_lock);
 }

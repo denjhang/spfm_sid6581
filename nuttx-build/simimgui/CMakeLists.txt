@@ -119,6 +119,8 @@ set(APP_SOURCES
     src/app_icon.rc
     src/core/gui_renderer.cpp
     src/core/log_panel.cpp
+    src/core/crash_handler.cpp
+    src/core/autopilot.cpp
     src/file_browser/file_browser.cpp
     src/panels/browser_panels.cpp
     src/panels/oled_panel.cpp
@@ -152,4 +154,5 @@ target_link_libraries(OledSimulator PRIVATE
     uuid
     hid
     setupapi
+    dbghelp
 )

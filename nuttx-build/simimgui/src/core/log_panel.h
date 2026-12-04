@@ -18,6 +18,9 @@ void Add(const char* fmt, ...);
 const std::string& Get();
 void Clear();
 
+// 崩溃报告用：只要最后 maxBytes 字节（从整行处切），不需要格式化。
+std::string DumpTail(size_t maxBytes);
+
 } // namespace LogPanel
 
 #endif // LOG_PANEL_H

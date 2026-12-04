@@ -79,19 +79,36 @@ void PumpKeyboard()
 
 void Render()
 {
-    ImGui::Text("OLED Simulator");
+    ImGui::Text("板上 oled_ui.c");
     ImGui::Separator();
-    ImGui::TextDisabled("SH1107 128x128");
-    ImGui::Spacing();
+    ImGui::TextDisabled("同一份 C 在本机编译运行");
 
+    ImGui::Spacing();
+    ImGui::Text("当前模式");
+    if (s_demo) {
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                           "自走演示 —— 界面上看到的一切都是它自己动的");
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
+                           "此时旋钮 / SW 被忽略");
+    } else {
+        ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f),
+                           "手动 —— 只响应下面的旋钮 / SW / 键盘");
+    }
+
+    ImGui::Spacing();
     bool demo = s_demo;
     if (ImGui::Checkbox("Demo (self-driving)", &demo)) {
         SetDemo(demo);
         LogPanel::Add("demo mode %s", demo ? "on" : "off");
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("板上 --demo：完全不碰编码器，界面自己巡游。\n"
-                          "关掉之后才接收下面的按键。");
+        ImGui::SetTooltip("开：板上 --demo，完全不碰编码器，界面自己巡游。\n"
+                          "关：重启成真实输入模式，才接收下面的按键。\n"
+                          "切换会重启那个线程，屏幕上会闪一下。");
+    }
+    if (ImGui::Button(s_demo ? "切到手动操作" : "切回自走演示", ImVec2(-1, 0))) {
+        SetDemo(!s_demo);
+        LogPanel::Add("demo mode %s", s_demo ? "on" : "off");
     }
 
     ImGui::Spacing();

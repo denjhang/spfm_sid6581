@@ -49,4 +49,14 @@ const std::string& Get() { return s_log; }
 
 void Clear() { s_log.clear(); }
 
+std::string DumpTail(size_t maxBytes)
+{
+    if (s_log.size() <= maxBytes) return s_log;
+
+    size_t cut = s_log.size() - maxBytes;
+    size_t nl  = s_log.find('\n', cut);
+    if (nl == std::string::npos) return s_log.substr(cut);
+    return s_log.substr(nl + 1);
+}
+
 } // namespace LogPanel

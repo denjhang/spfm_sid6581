@@ -26,9 +26,12 @@ bool Open(std::string *err);
 void Close();
 bool IsOpen();
 
-// 每帧调一次：发 n 次 GET_REPORT（默认 8 次，够 1/7 帧），把 chunk 拼起来。
-// 返回这一拍**收齐**的完整帧数（0 = 还没收齐）。
-int Poll(int getsPerFrame = 8);
+// 每帧调一次：**现在是个空动作**。
+//
+// 收帧早就搬到内部线程了。之所以留着这个函数，是因为主循环的调用点
+// （MirrorHid::Poll()）是骨架的一部分，删掉会让下面的 Tick 逻辑和
+// 参考工程对不上；而且以后若要加"暂停收帧"也是挂这里。
+int Poll(int getsPerFrame = 0);
 
 // 调大这个值可以让一帧更快收齐，但会挤占命令通道。
 void SetGetsPerPoll(int n);
@@ -39,9 +42,19 @@ unsigned Frames();       // 收齐的帧数
 unsigned Chunks();       // 收到的 chunk 数
 unsigned BadChunks();    // 魔数不对 / 序号不对
 unsigned Incomplete();   // 因为半帧被丢弃的次数
+unsigned Fails();        // GET_REPORT 失败次数
+unsigned Timeouts();     // 失败里有多少是设备超时（没应答）
+
+// 上一次 Close() 阻塞了多久（毫秒）。自检用它判"断开投屏会不会冻住 UI"。
+unsigned long LastCloseMs();
+const char *LastCloseDetail();   // 分阶段耗时（置标志 / 打断 I/O / 拿锁）
 
 bool HaveFrame();
 int  Pixel(int x, int y);
+
+// 一次性拷走整帧（2048 字节页格式）。ImGui 逐像素调 Pixel() 等于每帧
+// 抢 16384 次锁，改成先拷一份再画。返回 false = 还没有帧。
+bool Snapshot(unsigned char *out2048);
 const char *StatusLine();
 
 void Reset();

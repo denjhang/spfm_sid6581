@@ -25,6 +25,10 @@ void host_oled_ui_stop(void);
 /* 主循环是否还在跑（0 = 已退出）。 */
 int host_oled_ui_running(void);
 
+/* 被 TerminateThread 强杀过几次。优雅退出应为 0 —— 非 0 就说明
+ * on_signal 那条路没走通（板上的 s_quit 没被看到，或卡在某个阻塞调用里）。 */
+int host_oled_ui_forced(void);
+
 #ifdef __cplusplus
 }
 #endif

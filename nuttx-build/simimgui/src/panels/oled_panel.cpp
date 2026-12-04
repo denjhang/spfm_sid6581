@@ -114,8 +114,9 @@ static void ExportPng()
 
     static uint8_t rgba[128 * 128 * 4];
     static uint8_t pages[16][128];
+    static unsigned char hidFb[2048];
 
-    int isHid    = (MirrorHid::IsOpen() && MirrorHid::HaveFrame()) ? 1 : 0;
+    int isHid    = (MirrorHid::IsOpen() && MirrorHid::Snapshot(hidFb)) ? 1 : 0;
     int isMirror = (MirrorClient::IsOpen() && MirrorClient::HaveFrame()) ? 1 : 0;
     int isReplay = PanelReplay::IsLoaded() ? 1 : 0;
 
@@ -125,7 +126,7 @@ static void ExportPng()
 
     for (int y = 0; y < 128; y++) {
         for (int x = 0; x < 128; x++) {
-            int on = isHid    ? MirrorHid::Pixel(x, y)
+            int on = isHid    ? ((hidFb[(y >> 3) * 128 + x] >> (y & 7)) & 1)
                    : isMirror ? MirrorClient::Pixel(x, y)
                    : isReplay ? PanelReplay::Pixel(x, y)
                               : ((pages[y >> 3][x] >> (y & 7)) & 1);
@@ -145,24 +146,61 @@ static void ExportPng()
     }
 }
 
+// 屏幕上方那条"现在是哪一路在喂这块屏"的横幅。
+// 三个数据源画出来的都是 128x128 点阵，肉眼分不出是板子还是本机 —— 所以必须写清楚。
+static void SourceBanner(const char *tag, ImVec4 color, const char *detail)
+{
+    ImGui::PushStyleColor(ImGuiCol_Text, color);
+    ImGui::Text("[%s]", tag);
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", detail);
+    ImGui::Separator();
+}
+
 } // namespace
 
 void OledPanel::Render()
 {
     // 优先级：MIRROR > REPLAY > LIVE
     // MIRROR 有两条传输（HID / 串口），哪个有帧就显示哪个；HID 优先。
-    if (MirrorHid::IsOpen() && MirrorHid::HaveFrame()) {
-        const int scale = fitScale(ImGui::GetContentRegionAvail().x,
-                                   ImGui::GetContentRegionAvail().y);
-        DrawPanel(scale, [](int x, int y) { return MirrorHid::Pixel(x, y); });
+    if (MirrorHid::IsOpen()) {
+        /* 整帧只拷一次。逐像素调 MirrorHid::Pixel() 是每帧 16384 次抢锁，
+         * 足够把 UI 拖到个位数帧率 —— 视觉上和"卡死"没区别。 */
+        static unsigned char fb2048[2048];
+        if (MirrorHid::Snapshot(fb2048)) {
+            SourceBanner("板子实时 / HID", ImVec4(0.4f, 1.0f, 0.5f, 1.0f),
+                         "来自 2E8A:1090 的 GET_REPORT 上行");
+            const int scale = fitScale(ImGui::GetContentRegionAvail().x,
+                                       ImGui::GetContentRegionAvail().y);
+            DrawPanel(scale, [&](int x, int y) {
+                return (fb2048[(y >> 3) * 128 + x] >> (y & 7)) & 1;
+            });
+            ImGui::Spacing();
+            ImGui::TextDisabled("MIRROR/HID  %s", MirrorHid::StatusLine());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Export PNG")) ExportPng();
+            return;
+        }
+
+        /* 连上了但还没收齐一帧：说清楚在等什么，不要退回成本机模拟让人误判 */
+        SourceBanner("板子实时 / HID（等第一帧）", ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
+                     "已连上设备，还没收齐 54 个 chunk");
         ImGui::Spacing();
-        ImGui::TextDisabled("MIRROR/HID  %s", MirrorHid::StatusLine());
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Export PNG")) ExportPng();
+        ImGui::TextDisabled("frames %u  chunks %u  bad %u  half %u  fails %u",
+                            MirrorHid::Frames(), MirrorHid::Chunks(),
+                            MirrorHid::BadChunks(), MirrorHid::Incomplete(),
+                            MirrorHid::Fails());
+        ImGui::Spacing();
+        ImGui::TextWrapped("板上是否在跑 mirror？\n"
+                           "  runelf /mnt/xipfs/oled_ui --rot=90 &\n"
+                           "  runelf /mnt/xipfs/mirror &");
         return;
     }
 
     if (MirrorClient::IsOpen() && MirrorClient::HaveFrame()) {
+        SourceBanner("板子实时 / 串口", ImVec4(0.4f, 1.0f, 0.5f, 1.0f),
+                     "来自 CDC 的 MSH1 整帧包");
         const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                    ImGui::GetContentRegionAvail().y);
         DrawPanel(scale, [](int x, int y) { return MirrorClient::Pixel(x, y); });
@@ -175,6 +213,8 @@ void OledPanel::Render()
 
     // 回放模式
     if (PanelReplay::IsLoaded()) {
+        SourceBanner("本地回放 / .bin", ImVec4(1.0f, 0.85f, 0.4f, 1.0f),
+                     ".bin 事务流由本机模型重放，不碰板子");
         const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                    ImGui::GetContentRegionAvail().y);
 
@@ -202,6 +242,9 @@ void OledPanel::Render()
         ImGui::TextDisabled("waiting for first flush...");
         return;
     }
+
+    SourceBanner("本机模拟 / oled_ui.c", ImVec4(0.55f, 0.8f, 1.0f, 1.0f),
+                 "板上那份 C 在本进程里跑，字节没出过这台电脑");
 
     const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                ImGui::GetContentRegionAvail().y);

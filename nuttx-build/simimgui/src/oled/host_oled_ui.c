@@ -27,12 +27,14 @@
 #include <process.h>
 
 #include "host_oled_ui.h"
+#include "host_panel.h"
 
 /* oled_ui.c 的 main 被 -Dmain=oled_ui_main 改了名 */
 int oled_ui_main(int argc, char **argv);
 
 static HANDLE           s_thread = NULL;
 static volatile LONG    s_running;
+static volatile LONG    s_forced;   /* 被迫强杀过几次 */
 static char           **s_argv = NULL;
 static int              s_argc = 0;
 
@@ -89,16 +91,27 @@ void host_oled_ui_stop(void)
 
     DWORD wr = WaitForSingleObject(s_thread, 3000);
 
-    /* 2) 兜底：真的卡住了才强杀 */
+    /* 2) 兜底：真的卡住了才强杀。
+     *
+     * 强杀会把 host_panel 的临界区永久留死（线程正停在 Enter/Leave 之间），
+     * 之后的每一次 publish 都会永远阻塞 —— 用户看到的就是"切一下模式，
+     * 屏黑了再也不动"。所以强杀之后**必须**重建那把锁。 */
     if (wr != WAIT_OBJECT_0) {
         TerminateThread(s_thread, 0);
         WaitForSingleObject(s_thread, 500);
+        host_panel_recover();
+        InterlockedIncrement(&s_forced);
     }
 
     CloseHandle(s_thread);
     s_thread = NULL;
     InterlockedExchange(&s_running, 0);
     free_argv();
+}
+
+int host_oled_ui_forced(void)
+{
+    return (int)InterlockedCompareExchange(&s_forced, 0, 0);
 }
 
 int host_oled_ui_running(void)

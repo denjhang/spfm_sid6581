@@ -18,6 +18,8 @@
 
 #include "core/gui_renderer.h"
 #include "core/log_panel.h"
+#include "core/crash_handler.h"
+#include "core/autopilot.h"
 #include "file_browser.h"
 #include "panels/browser_panels.h"
 #include "panels/oled_panel.h"
@@ -44,23 +46,43 @@ static bool s_dockLayoutInit = false;
 //   LeftPane(300,0,border) | RightPane
 //     RightPane 上半：Group[ StageArea ] SameLine StatusArea
 //     RightPane 下半：BottomLeft(文件浏览器) | BottomRight(日志 + 历史)
-// 我们暂时把 LeftPane 留成占位（将来放面板控制），
-// StageArea 位置将来放 128x128 屏幕。
+//
+// LeftPane 是**三块常驻**，不是三选一：
+//   ① Live Mirror  板子的实时画面（HID / 串口）
+//   ② Input / Demo 板上 oled_ui 的输入（旋钮、SW、自走演示开关）
+//   ③ Replay       本地 .bin 事务流回放 + 对拍
+// 之前写成互斥的，结果没连 HID 的时候 MirrorPanel 整个不渲染，
+// Connect 按钮根本点不到 —— 用户反馈"看不到按钮"，就是这个原因。
 static void RenderOledWindow() {
     ImGui::SetNextWindowSize(ImVec2(900, 620), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowDockID(ImGui::GetID("MainDockSpace"), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("OLED Simulator")) { ImGui::End(); return; }
 
-    // ---- Left pane：回放时给旋转控制，live 时给旋钮/SW ----
-    ImGui::BeginChild("LeftPane", ImVec2(300, 0), true);
+    ImGui::BeginChild("LeftPane", ImVec2(320, 0), true);
 
-    if (MirrorClient::IsOpen() || MirrorHid::IsOpen()) {
+    if (ImGui::CollapsingHeader("(1) Live Mirror  投屏", ImGuiTreeNodeFlags_DefaultOpen)) {
         MirrorPanel::Render();
-    } else if (PanelReplay::IsLoaded()) {
-        ReplayPanel::Render();
-    } else {
+    }
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("(2) Input / Demo  板上输入", ImGuiTreeNodeFlags_DefaultOpen)) {
         InputPanel::Render();
     }
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("(3) Replay  .bin 回放")) {
+        if (PanelReplay::IsLoaded()) {
+            ReplayPanel::Render();
+        } else {
+            ImGui::TextDisabled("没有载入 .bin。");
+            ImGui::TextWrapped("右下文件浏览器里点一个 .bin，"
+                               "或者把它拖到这个窗口上。");
+            ImGui::Spacing();
+            if (ImGui::Button("Load DEMO.BIN", ImVec2(-1, 0))) {
+                PanelReplay::AddDemo();
+                LogPanel::Add("replay: built-in DEMO.BIN");
+            }
+        }
+    }
+
     ImGui::EndChild();
 
     ImGui::SameLine();
@@ -100,7 +122,8 @@ static void RenderOledWindow() {
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
-    (void)hInstance; (void)hPrevInstance; (void)lpCmdLine; (void)nCmdShow;
+    (void)hInstance; (void)hPrevInstance; (void)nCmdShow;
+    (void)lpCmdLine;
 
     // Set DPI awareness（照抄参考工程第 46-65 行）
     HMODULE user32 = LoadLibraryA("user32.dll");
@@ -124,6 +147,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     }
 
     // Create window（照抄参考工程第 86-104 行）
+    /* 崩溃取证要在任何会崩的代码之前装好 —— 第一件事。 */
+    CrashHandler::Install();
+
     HICON hIcon = LoadIconW(GetModuleHandle(nullptr), MAKEINTRESOURCEW(100));
     WNDCLASSEXW wc = { sizeof(wc), CS_CLASSDC, WndProc, 0L, 0L,
         GetModuleHandle(nullptr), hIcon, nullptr, nullptr, nullptr,
@@ -214,6 +240,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     FileBrowser::Initialize();
     LogPanel::Add("OLED Simulator started");
 
+    /* --autopilot：无人值守自检。命令行从 lpCmdLine 里认，
+     * 因为它不是 ImGui 的输入，也不该被酱油参数干扰。 */
+    if (lpCmdLine && strstr(lpCmdLine, "--autopilot")) {
+        Autopilot::Begin();
+        LogPanel::Add("autopilot: 自检模式启动");
+    }
+
     // 起板上那份 oled_ui.c（独立线程，一行不改）
     // 默认 --demo：第一次跑起来屏上就有东西在动，方便确认链路是通的。
     // LeftPane 里的勾去掉就重启成真实输入模式（旋钮 + SW）。
@@ -258,6 +291,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
         // 键盘灌进编码器替身（旋钮格数 / SW 电平）
         InputPanel::PumpKeyboard();
+
+        // 无人值守自检：每帧推进一次，跑完就退出进程
+        if (Autopilot::Enabled() && Autopilot::Tick()) {
+            done = true;
+        }
 
         // 实时镜像：HID 优先（更快且不用开第二路 CDC），串口兜底
         if (MirrorHid::IsOpen()) {
@@ -339,5 +377,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     CleanupDeviceD3D();
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
-    return 0;
+
+    return Autopilot::Enabled() ? Autopilot::ExitCode() : 0;
 }
