@@ -31,6 +31,7 @@
 #include "mirror/mirror_client.h"
 #include "mirror/mirror_hid.h"
 #include "oled/host_enc.h"
+#include "oled/host_demo.h"
 #include "oled/host_oled_ui.h"
 
 #include "imgui/imgui.h"
@@ -188,8 +189,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         snprintf(inipath, sizeof(inipath), "%S", wbuf);
         io.IniFilename = strdup(inipath);
     }
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard
-                    | ImGuiConfigFlags_DockingEnable
+    /* **不开 NavEnableKeyboard。**
+     *
+     * 开了之后方向键被 ImGui 的键盘导航吃掉：焦点会在各个控件之间跳
+     * （用户看到的就是"光标键一动，焦点跑到 Export PNG 上去"），
+     * 而 Enter 变成"激活当前聚焦的控件"，也不再是我们的按键。
+     *
+     * 这块屏的键盘由 InputPanel 用 GetAsyncKeyState 直接读，
+     * 根本不需要 ImGui 的导航层。关掉它，方向键/回车/Space 就全是我们的。 */
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable
                     | ImGuiConfigFlags_ViewportsEnable;
     io.ConfigViewportsNoDecoration = false;
     io.FontGlobalScale = 1.0f;
@@ -248,14 +256,17 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     }
 
     // 起板上那份 oled_ui.c（独立线程，一行不改）
-    // 默认 --demo：第一次跑起来屏上就有东西在动，方便确认链路是通的。
-    // LeftPane 里的勾去掉就重启成真实输入模式（旋钮 + SW）。
+    //
+    // **不带 --demo。** 自走演示改由 PC 侧的 host_demo.c 驱动（见那里的
+    // 说明）：板上 --demo 是进程内的循环，必须靠重启进程开关，而 PC 端
+    // 重启线程会留下"旧线程复活"的烂摊子 —— 那就是"切了手动还在自走"
+    // 的根因。现在两种模式共用同一条编码器通路，切换只是开关节奏脚本。
     {
-        static const char *argv[] = { "oled_ui", "--demo", NULL };
-        if (host_oled_ui_start(argv, 2) != 0) {
+        static const char *argv[] = { "oled_ui", NULL };
+        if (host_oled_ui_start(argv, 1) != 0) {
             LogPanel::Add("failed to start oled_ui");
         } else {
-            LogPanel::Add("oled_ui started (demo)");
+            LogPanel::Add("oled_ui started");
         }
     }
 
@@ -291,6 +302,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
         // 键盘灌进编码器替身（旋钮格数 / SW 电平）
         InputPanel::PumpKeyboard();
+
+        // 自走演示：PC 侧的节奏脚本，往同一条编码器通路投按键
+        host_demo_tick();
 
         // 无人值守自检：每帧推进一次，跑完就退出进程
         if (Autopilot::Enabled() && Autopilot::Tick()) {

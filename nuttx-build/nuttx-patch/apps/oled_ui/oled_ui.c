@@ -2036,6 +2036,21 @@ static int s_mirror_fd = -1;
 static int s_mirror_off;
 static struct mshm_s *s_mirror_shm;
 
+/* 每次进入 main 必须把这三样也复位：fd 是进程级资源，
+ * 但 s_mirror_off 一旦被置 1，重启后的新一轮运行就再也不投屏了
+ * （PC 仿真器切换模式就是重启 main）。 */
+static void mirror_reset(void)
+{
+  if (s_mirror_fd >= 0)
+    {
+      close(s_mirror_fd);
+    }
+
+  s_mirror_fd   = -1;
+  s_mirror_off  = 0;
+  s_mirror_shm  = NULL;
+}
+
 static void mirror_publish(const uint8_t *fb, int rot)
 {
   if (s_mirror_off)
@@ -2071,6 +2086,8 @@ static void mirror_publish(const uint8_t *fb, int rot)
 }
 
 #else
+
+static void mirror_reset(void) { }
 
 static void mirror_publish(const uint8_t *fb, int rot)
 {
@@ -2150,7 +2167,33 @@ int main(int argc, char **argv)
   lm_port_t port;
   int i;
 
-  s_quit = 0;
+  /* 这些是**每次进入 main 都要复位**的运行期状态，不是进程级常量。
+   *
+   * 板上一个进程只进来一次，所以曾经只写了 s_quit = 0。但 PC 仿真器把
+   * main 放在一个可以重启的线程里跑（切换 demo / 手动就是这个动作），
+   * 而 static 变量不会因为线程退出而复位 ——
+   * 第一次带 --demo 启动把 s_demo 置成 1，之后不带 --demo 重启，
+   * s_demo 仍然是 1，界面继续自走，"切到手动"看起来完全没反应。
+   * 这就是用户报的"切了手动还是在自动演示"。
+   *
+   * 规矩：凡是被 argc/argv 或"这一次运行"决定的 static，全在这里清掉，
+   * 不要依赖零初始化。 */
+  s_quit        = 0;
+  s_demo        = 0;
+  s_demo_target = 0;
+  s_demo_step   = 0;
+  s_demo_sub    = 0;
+  s_demo_inside = 0;
+  s_demo_t      = 0;
+  s_dump        = 0;
+  s_walk        = 0;
+  s_walk_i      = -1;
+  s_walk_t      = 0;
+  s_walk_shots  = 0;
+  s_walk_bad    = 0;
+  g_start_rot   = 0;
+
+  mirror_reset();
 
   s_status.base.ops   = &status_ops;
   s_status.base.title = "Status";

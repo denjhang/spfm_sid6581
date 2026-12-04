@@ -19,60 +19,108 @@
 
 #include "input_panel.h"
 #include "core/log_panel.h"
+#include "file_browser.h"
 #include "oled/host_enc.h"
+#include "oled/host_demo.h"
 #include "oled/host_oled_ui.h"
 
 #include "imgui/imgui.h"
 
+#include <windows.h>
+
 namespace InputPanel {
 
-static bool s_demo = true;      // 默认 demo（第一次跑起来就能看到东西在动）
-static bool s_swDown = false;   // 当前 SW 电平
+/* 三路 SW 电平各自独立（键盘 / 面板按钮 / 演示脚本），
+ * 这里只跟踪 UI 侧那一份用于按钮外观显示。 */
+static bool s_swKbd = false;    // 键盘 Enter/Space 当前电平
+static bool s_swBtn = false;    // 面板按钮当前电平
 
-bool IsDemo() { return s_demo; }
+bool IsDemo() { return host_demo_is_on() != 0; }
 
-// demo 是 oled_ui.c 启动时的命令行参数，改它必须重启那个线程。
+/* 切换演示/手动 = **只开关节奏脚本**，不重启 oled_ui 线程。
+ *
+ * 以前的实现是 host_oled_ui_stop() + start(argv 带/不带 --demo)。
+ * 那是错的：oled_ui.c 的 s_demo / s_quit 是 file-static，旧线程没死透时
+ * 新线程把 s_quit 清 0，旧线程就"复活"继续跑它那份 demo —— 于是
+ * 不管切哪个模式，自动演示都停不下来。而且重启要 3 秒、屏还会黑一下。
+ *
+ * 现在两种模式共用同一条编码器通路，区别只是"谁在按"：
+ *   演示 = host_demo.c 的定时脚本
+ *   手动 = 键盘 / 面板按钮
+ * 切换是瞬时的，不动线程、不动 static。 */
 void SetDemo(bool demo)
 {
-    if (demo == s_demo) return;
-    s_demo = demo;
+    if (demo == IsDemo()) return;
 
-    host_enc_set_sw(0);
-    s_swDown = false;
+    host_demo_set(demo ? 1 : 0);
 
-    host_oled_ui_stop();
-
-    if (demo) {
-        static const char *argv[] = { "oled_ui", "--demo", NULL };
-        host_oled_ui_start(argv, 2);
-        LogPanel::Add("restart: demo (self-driving)");
-    } else {
-        static const char *argv[] = { "oled_ui", NULL };
-        host_oled_ui_start(argv, 1);
-        LogPanel::Add("restart: live input (encoder + SW)");
+    if (!demo) {
+        /* 切手动时把脚本那一路的电平清掉，免得演示最后那一下长按
+         * 被当成用户操作。**只清脚本那一路**，别动键盘/按钮的。 */
+        host_enc_set_sw_src(HOST_SW_SCRIPT, 0);
     }
+
+    LogPanel::Add("mode: %s", demo ? "自走演示" : "手动");
 }
 
 // ===== 键盘 =====
 //
-// 映射照板上三键布局的意思来，但用 PC 上更顺手的键：
-//   上 / 下 或 [ / ]  → 旋钮上一格 / 下一格
-//   空格              → SW 按住（松开才判定，和板上一样）
+// 映射照板上三键布局（NEXT / PREV / ENTER）：
+//   ↑ 或 ← 或 [   旋钮上一格
+//   ↓ 或 → 或 ]   旋钮下一格
+//   Enter 或 Space  按住 SW（松开才判定三档）
+//
+// **用 GetAsyncKeyState，不用 ImGui::IsKeyPressed。**
+//
+// ImGui 的按键只在"某个 ImGui 窗口有焦点"时才收到，而这台机器上还有
+// 文件浏览器输入框、HID 连接面板等一堆控件，用户点一下别处焦点就跑掉了 ——
+// 表现就是"键盘不聚焦在模拟器上、按键没反应"。
+//
+// 另外 main.cpp 里**已经关掉了 ImGuiConfigFlags_NavEnableKeyboard**：
+// 开着的时候方向键被 ImGui 的导航层吃掉，焦点会在控件之间乱跳
+// （用户的原话："光标键一动，聚焦就跑到 Export PNG 上去了"），
+// 回车也变成"激活当前控件"而不是我们的 OK 键。
+namespace {
+
+bool s_prevPrev, s_prevNext, s_prevSw;
+
+bool Down(int vk)
+{
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+void ClearEdge()
+{
+    s_prevPrev = s_prevNext = s_prevSw = false;
+}
+
+} // namespace
+
 void PumpKeyboard()
 {
-    if (s_demo) return;
-    if (ImGui::GetIO().WantTextInput) return;   // 正在输入框里打字就不抢键
+    // 演示模式由脚本驱动，键盘不掺和；但边沿状态要清，
+    // 否则切回手动时"上一帧按着"会吃掉第一次按键。
+    if (IsDemo()) { ClearEdge(); return; }
 
-    if (ImGui::IsKeyPressed(ImGuiKey_UpArrow) || ImGui::IsKeyPressed(ImGuiKey_LeftBracket))
-        host_enc_post_steps(-1);
-    if (ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_RightBracket))
-        host_enc_post_steps(1);
+    // 正在某个输入框里打字：不抢键（否则在文件名里打不了字）
+    if (ImGui::GetIO().WantTextInput) { ClearEdge(); return; }
 
-    bool sw = ImGui::IsKeyDown(ImGuiKey_Space);
-    if (sw != s_swDown) {
-        s_swDown = sw;
-        host_enc_set_sw(sw ? 1 : 0);
+    // 板上是"上一项/下一项"的旋钮，不分上下左右，所以四个方向都收
+    bool prev = Down(VK_UP)   || Down(VK_LEFT)  || Down(VK_OEM_4);  // '['
+    bool next = Down(VK_DOWN) || Down(VK_RIGHT) || Down(VK_OEM_6);  // ']'
+    bool sw   = Down(VK_RETURN) || Down(VK_SPACE);
+
+    if (prev && !s_prevPrev) host_enc_post_steps(-1);
+    if (next && !s_prevNext) host_enc_post_steps(1);
+
+    /* SW 给电平，不给事件（三档按住判定在 lm_input 里）。
+     * 只写"键盘"这一路 —— 面板按钮和演示脚本各有各的，互不覆盖。 */
+    if (sw != s_swKbd) {
+        s_swKbd = sw;
+        host_enc_set_sw_src(HOST_SW_KBD, sw ? 1 : 0);
     }
+
+    s_prevPrev = prev; s_prevNext = next; s_prevSw = sw;
 }
 
 // ===== 面板 =====
@@ -85,7 +133,7 @@ void Render()
 
     ImGui::Spacing();
     ImGui::Text("当前模式");
-    if (s_demo) {
+    if (IsDemo()) {
         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
                            "自走演示 —— 界面上看到的一切都是它自己动的");
         ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
@@ -96,7 +144,7 @@ void Render()
     }
 
     ImGui::Spacing();
-    bool demo = s_demo;
+    bool demo = IsDemo();
     if (ImGui::Checkbox("Demo (self-driving)", &demo)) {
         SetDemo(demo);
         LogPanel::Add("demo mode %s", demo ? "on" : "off");
@@ -106,16 +154,15 @@ void Render()
                           "关：重启成真实输入模式，才接收下面的按键。\n"
                           "切换会重启那个线程，屏幕上会闪一下。");
     }
-    if (ImGui::Button(s_demo ? "切到手动操作" : "切回自走演示", ImVec2(-1, 0))) {
-        SetDemo(!s_demo);
-        LogPanel::Add("demo mode %s", s_demo ? "on" : "off");
+    if (ImGui::Button(IsDemo() ? "切到手动操作" : "切回自走演示", ImVec2(-1, 0))) {
+        SetDemo(!IsDemo());
     }
 
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Text("Encoder");
 
-    ImGui::BeginDisabled(s_demo);
+    ImGui::BeginDisabled(IsDemo());
 
     if (ImGui::Button("<< Prev", ImVec2(-1, 30))) {
         host_enc_post_steps(-1);
@@ -138,14 +185,15 @@ void Render()
 
     // SW 必须给**电平**：按下 = 1，松开 = 0。
     // 用 IsItemActive（"这个按钮正被按住"）拿电平，不能用"点一下投一个事件"。
-    ImGui::Button(s_swDown ? "SW (held)" : "SW", ImVec2(-1, 40));
+    // 只写"面板按钮"这一路，与键盘那一路互不覆盖。
+    ImGui::Button(s_swBtn ? "SW (held)" : "SW", ImVec2(-1, 40));
     bool held = ImGui::IsItemActive();
-    if (held != s_swDown) {
-        s_swDown = held;
-        host_enc_set_sw(held ? 1 : 0);
+    if (held != s_swBtn) {
+        s_swBtn = held;
+        host_enc_set_sw_src(HOST_SW_BUTTON, held ? 1 : 0);
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("按住不放，松开时判定（键盘空格同效）");
+        ImGui::SetTooltip("按住不放，松开时判定（键盘 Enter / 空格同效）");
     }
 
     ImGui::EndDisabled();
@@ -153,14 +201,24 @@ void Render()
     ImGui::Spacing();
     ImGui::Separator();
     ImGui::Text("Keyboard");
-    ImGui::BulletText("Up / [   旋钮上");
-    ImGui::BulletText("Down / ] 旋钮下");
-    ImGui::BulletText("Space    按住 SW");
+    ImGui::BulletText("↑ / ← / [    旋钮上一项");
+    ImGui::BulletText("↓ / → / ]    旋钮下一项");
+    ImGui::BulletText("Enter / Space  按住 SW");
+    ImGui::BulletText("  < 400ms    OK");
+    ImGui::BulletText("  400~1200ms BACK");
+    ImGui::BulletText("  > 1200ms   回主页");
 
-    if (!s_demo) {
+    if (!IsDemo()) {
         int pend = host_enc_pending();
         ImGui::Spacing();
         ImGui::TextDisabled("pending steps: %d", pend);
+
+        /* 键盘走 GetAsyncKeyState，与焦点无关。唯一的例外是正在某个
+         * 输入框里打字（WantTextInput）—— 那时不抢键，这里要说一声。 */
+        if (ImGui::GetIO().WantTextInput) {
+            ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f),
+                               "焦点在输入框 —— 键盘让给文本框，先点空白处");
+        }
     }
 }
 

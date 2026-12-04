@@ -71,6 +71,7 @@ set(OLED_SOURCES
     src/oled/host_enc.c
     src/oled/host_panel.c
     src/oled/host_oled_ui.c
+    src/oled/host_demo.c
     src/oled/host_conmon.c
     src/oled/host_posix.c
 )
