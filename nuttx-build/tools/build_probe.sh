@@ -14,3 +14,13 @@ g++ -O2 -std=c++11 -o "$HERE/mirrorprobe.exe" \
     -lhid -lsetupapi -lwinmm
 
 echo "built $HERE/mirrorprobe.exe"
+
+g++ -O2 -std=c++11 -o "$HERE/libsoak.exe" \
+    "$HERE/libsoak.cpp" \
+    "$SIM/src/mirror/mirror_hid.cpp" \
+    "$SIM/src/core/png_write.c" \
+    -I"$SIM/src" -I"$SIM/src/core" -I"$SIM/src/mirror" \
+    -I"$SRC/boards/arm/rp23xx/common/src" \
+    -lhid -lsetupapi -lwinmm -lcfgmgr32
+
+echo "built $HERE/libsoak.exe"

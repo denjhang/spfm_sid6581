@@ -58,6 +58,10 @@ bool Recovering();
 // 已经自动恢复过多少次（0 = 从没卡过）。
 unsigned Recoveries();
 
+// 看门狗踢过采集线程多少次。设备楔死时卡住的往往是 SET_REPORT
+// （写永不返回），采集线程自己数不到失败轮数；看门狗负责把它踢出来。
+unsigned WatchdogKicks();
+
 // 上一次 Close() 阻塞了多久（毫秒）。自检用它判"断开投屏会不会冻住 UI"。
 unsigned long LastCloseMs();
 const char *LastCloseDetail();   // 分阶段耗时（置标志 / 打断 I/O / 拿锁）

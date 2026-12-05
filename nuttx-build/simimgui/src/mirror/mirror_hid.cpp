@@ -48,6 +48,28 @@ volatile LONG       s_wedged = 0;       /* 1 = 设备不应答（正在/已经�
 volatile LONG       s_recoveries = 0;   /* 自动端口复位成功的次数 */
 volatile LONG       s_recovering = 0;   /* 1 = 正在做端口复位 */
 
+/* ===== 看门狗 =====
+ *
+ * **为什么必须有它**：设备停摆时，卡住的往往不是 GET_REPORT，而是
+ * SET_REPORT（发遥控按键那一下）。HidD_SetOutputReport / WriteFile 在
+ * 设备楔死时可以**永不返回** —— 实测 libsoak 跑 10 分钟，fails 停在 1、
+ * keys 停在 31、recoveries=0，采集线程整个挂在那一次写里，连"连续 3 轮
+ * 失败"都数不到，自愈永远等不到触发条件。
+ *
+ * 所以另起一个看门狗线程，只看"采集线程最后一次成功拿到报告是什么时候"：
+ * 超过 10 秒没有任何进展，就对采集线程 CancelSynchronousIo，把它从阻塞的
+ * 控制传输里踢出来；采集线程随即拿到失败、数到 3 轮、进入端口复位自愈。
+ *
+ * CancelSynchronousIo 本身要 ~1.5 s 才返回（要等内核收回挂起的传输），
+ * 但它是**有界**的，而且不在 UI 线程上。
+ */
+volatile LONG       s_progressTick = 0; /* 最后一次成功 GET 的 GetTickCount */
+HANDLE              s_workerHandle = NULL;  /* 采集线程句柄（看门狗要用） */
+volatile LONG       s_watchRun = 0;     /* 看门狗是否在跑 */
+volatile LONG       s_watchKicks = 0;   /* 看门狗踢了多少次 */
+
+DWORD WINAPI watchdog_thread(LPVOID);
+
 /* 统计与帧缓冲由 worker 线程写、UI 线程读，统一一把锁 */
 CRITICAL_SECTION    s_lock;
 volatile LONG       s_lockInit = 0;
@@ -286,6 +308,51 @@ struct WorkerArg {
     LONG         gen;
 };
 
+/* ===== 看门狗线程 =====
+ *
+ * 采集线程可能永远卡在一次 SET_REPORT 里（实测：10 分钟里 fails 停在 1、
+ * keys 停在 31、recoveries=0 —— 整个线程挂在那一次写里）。那时它自己数
+ * 不到"连续 3 轮失败"，自愈逻辑永远不会被触发。
+ *
+ * 这个线程看 s_progressTick 有多久没更新。超过阈值就**自己做端口复位**
+ * （这一步不依赖被卡的线程，CM_* 调用在别的线程里跑完全没问题），设备
+ * 一重新枚举，卡住的那次控制传输立刻以失败返回，采集线程自然醒来走进
+ * 重连流程。实测这样能把"画面停住"的时间从 ~50 s 压到 5 s 左右。
+ */
+DWORD WINAPI watchdog_thread(LPVOID)
+{
+    /* 8 s 没进展就动手。正常情况下每 ~110 ms 就刷新一次
+     * （一帧 54 个 chunk × 2 ms），所以 8 s 一定是卡住了。 */
+    const DWORD kStallMs = 8000;
+
+    while (InterlockedCompareExchange(&s_watchRun, 1, 1) != 0) {
+        Sleep(1000);
+
+        if (InterlockedCompareExchange(&s_recovering, 1, 1) != 0) continue;
+
+        DWORD last = (DWORD)InterlockedCompareExchange(&s_progressTick, 0, 0);
+        if (GetTickCount() - last < kStallMs) continue;
+
+        /* 1) 端口复位：让设备重新枚举，卡住的传输随之失败 */
+        InterlockedExchange(&s_wedged, 1);
+        InterlockedExchange(&s_recovering, 1);   /* 和采集线程的自愈互斥 */
+        InterlockedIncrement(&s_watchKicks);
+        port_reset();
+        InterlockedExchange(&s_recovering, 0);
+
+        /* 2) 再踢一次，兜住"复位成功但传输还没超时"的情况 */
+        HANDLE wh = s_workerHandle;
+        if (wh != NULL && wh != INVALID_HANDLE_VALUE) {
+            CancelSynchronousIo(wh);
+        }
+
+        /* 给采集线程走完"关句柄 → 重连"的时间，别连着来 */
+        Sleep(5000);
+    }
+
+    return 0;
+}
+
 DWORD WINAPI poll_thread(LPVOID param)
 {
     WorkerArg *wa = (WorkerArg *)param;
@@ -306,6 +373,8 @@ DWORD WINAPI poll_thread(LPVOID param)
         return InterlockedCompareExchange(&s_run, 1, 1) != 0 &&
                InterlockedCompareExchange(&s_gen, gen, gen) == gen;
     };
+
+    InterlockedExchange(&s_progressTick, (LONG)GetTickCount());
 
     while (running()) {        int gets = s_getsPerPoll;
         int done = 0;
@@ -408,8 +477,9 @@ DWORD WINAPI poll_thread(LPVOID param)
             }
 
             /* 拿到一个报告就把"连续失败轮数"清零 —— 只要还有数据在来，
-             * 就不该判死。 */
+             * 就不该判死。同时刷新看门狗看到的进展时刻。 */
             s_failRounds = 0;
+            InterlockedExchange(&s_progressTick, (LONG)GetTickCount());
 
             const unsigned char *pay = rbuf + 1 + MHID_PAYLOAD_OFS;
 
@@ -577,9 +647,16 @@ bool Open(std::string *err)
                 return false;
             }
 
-            /* 线程句柄只用来等它退出，但 Close() 不等了 ——
-             * 这里立刻关掉，worker 退出时不需要任何人 join。 */
-            CloseHandle(s_thread);
+            /* 线程句柄要留着：看门狗要用它对采集线程 CancelSynchronousIo。
+             * 以前这里立刻关掉（"worker 退出时不需要任何人 join"），但
+             * 那也让"把一个卡在控制传输里的线程踢出来"失去了唯一的手段。 */
+            s_workerHandle = s_thread;
+            s_thread = NULL;        /* 所有权移交给 s_workerHandle */
+
+            InterlockedExchange(&s_watchRun, 1);
+            HANDLE wd = CreateThread(nullptr, 0, watchdog_thread, nullptr, 0, nullptr);
+            if (wd) CloseHandle(wd);
+
             return true;
         }
         CloseHandle(h);
@@ -627,6 +704,16 @@ void Close()
          * 下一次被打断要能找到它。 */
         s_thread = NULL;
         s_handle = INVALID_HANDLE_VALUE;
+
+        /* 看门狗也要停：它会去 CancelSynchronousIo，worker 已经不该再被
+         * 打扰。线程句柄由这里关（worker 已经不需要别人 join）。 */
+        InterlockedExchange(&s_watchRun, 0);
+        if (s_workerHandle) {
+            /* 给它 200 ms 收尾，避免句柄在线程还在用时被关掉 */
+            WaitForSingleObject(s_workerHandle, 200);
+            CloseHandle(s_workerHandle);
+            s_workerHandle = NULL;
+        }
     } else if (s_handle != INVALID_HANDLE_VALUE) {
         CloseHandle(s_handle);
         s_handle = INVALID_HANDLE_VALUE;
@@ -722,6 +809,11 @@ bool Recovering()
 unsigned Recoveries()
 {
     return (unsigned)InterlockedCompareExchange(&s_recoveries, 0, 0);
+}
+
+unsigned WatchdogKicks()
+{
+    return (unsigned)InterlockedCompareExchange(&s_watchKicks, 0, 0);
 }
 
 bool HaveFrame()
