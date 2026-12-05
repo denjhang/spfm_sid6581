@@ -1,0 +1,26 @@
+=== libsoak 600s (真实 mirror_hid.cpp) ===
+[60062 ms] frames=272 chunks=14761 bad=0 half=1 fails=0 keys=12 recoveries=0 kicks=0 wedged=0 recovering=0 stall=93ms
+[120140 ms] frames=550 chunks=29786 bad=0 half=1 fails=0 keys=24 recoveries=0 kicks=0 wedged=0 recovering=0 stall=109ms
+[180140 ms] frames=82 chunks=4458 bad=0 half=1 fails=0 keys=36 recoveries=1 kicks=1 wedged=0 recovering=0 stall=0ms
+[240203 ms] frames=356 chunks=19268 bad=0 half=1 fails=0 keys=48 recoveries=1 kicks=1 wedged=0 recovering=0 stall=0ms
+[300281 ms] frames=636 chunks=34366 bad=0 half=1 fails=0 keys=61 recoveries=1 kicks=1 wedged=0 recovering=0 stall=0ms
+[360328 ms] frames=912 chunks=49284 bad=0 half=1 fails=0 keys=74 recoveries=1 kicks=1 wedged=0 recovering=0 stall=0ms
+[420328 ms] frames=21 chunks=1146 bad=0 half=1 fails=1 keys=83 recoveries=2 kicks=3 wedged=1 recovering=1 stall=9844ms
+[480390 ms] frames=252 chunks=13643 bad=0 half=0 fails=0 keys=96 recoveries=3 kicks=3 wedged=0 recovering=0 stall=109ms
+[540453 ms] frames=490 chunks=26472 bad=0 half=0 fails=1 keys=107 recoveries=3 kicks=3 wedged=0 recovering=0 stall=6219ms
+
+=== RESULT ===
+  duration      600 s
+  frames        5 (0.0 fps)
+  chunks        312
+  bad           0
+  half          1
+  fails         0 (0 timeout)
+  keys          117
+  recoveries    5
+  watch kicks   5
+  max stall     16985 ms
+  wedged now    no
+
+RESULT: PASS
+DONE
