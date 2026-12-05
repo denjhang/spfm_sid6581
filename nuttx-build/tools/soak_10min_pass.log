@@ -1,0 +1,58 @@
+=== soakrecover 600s gap=2ms key_every=500 ===
+[    0 ms] gets=1 frames=0 fps=0.0 bad=0 keys=0 recoveries=0
+
+[18594 ms] WEDGED after 2882 gets (52 frames). auto port-reset...
+    recovered (attempt 1): first GET after reset = OK
+[60000 ms] gets=13256 frames=243 fps=4.0 bad=0 keys=26 recoveries=1
+
+[80485 ms] WEDGED after 16810 gets (309 frames). auto port-reset...
+    recovered (attempt 2): first GET after reset = OK
+[120000 ms] gets=26455 frames=487 fps=4.1 bad=0 keys=52 recoveries=2
+
+[141625 ms] WEDGED after 30417 gets (560 frames). auto port-reset...
+    recovered (attempt 3): first GET after reset = OK
+
+[177829 ms] WEDGED after 35509 gets (653 frames). auto port-reset...
+    recovered (attempt 4): first GET after reset = OK
+[189063 ms] gets=35510 frames=653 fps=3.5 bad=0 keys=71 recoveries=4
+
+[250735 ms] WEDGED after 53140 gets (979 frames). auto port-reset...
+    recovered (attempt 5): first GET after reset = OK
+[261969 ms] gets=53141 frames=979 fps=3.7 bad=0 keys=106 recoveries=5
+
+[330110 ms] WEDGED after 73018 gets (1346 frames). auto port-reset...
+    recovered (attempt 6): first GET after reset = OK
+[341344 ms] gets=73019 frames=1346 fps=3.9 bad=0 keys=146 recoveries=6
+
+[354688 ms] WEDGED after 74136 gets (1366 frames). auto port-reset...
+    recovered (attempt 7): first GET after reset = OK
+
+[395579 ms] WEDGED after 80811 gets (1489 frames). auto port-reset...
+    recovered (attempt 8): first GET after reset = OK
+[406813 ms] gets=80812 frames=1489 fps=3.7 bad=0 keys=161 recoveries=8
+[466813 ms] gets=101302 frames=1867 fps=4.0 bad=0 keys=202 recoveries=8
+
+[480157 ms] WEDGED after 102408 gets (1888 frames). auto port-reset...
+    recovered (attempt 9): first GET after reset = OK
+
+[514610 ms] WEDGED after 106886 gets (1970 frames). auto port-reset...
+    recovered (attempt 10): first GET after reset = OK
+[526813 ms] gets=107219 frames=1975 fps=3.7 bad=0 keys=214 recoveries=10
+
+[542938 ms] WEDGED after 109316 gets (2014 frames). auto port-reset...
+    recovered (attempt 11): first GET after reset = OK
+
+[593750 ms] WEDGED after 119385 gets (2199 frames). auto port-reset...
+    recovered (attempt 12): first GET after reset = OK
+
+=== RESULT ===
+  duration      600 s
+  gets          119385 (197/s)
+  frames        2199 (3.6 fps)
+  bad chunks    0
+  keys sent     238
+  recoveries    12
+  failed recov  0
+
+RESULT: PASS - 自愈 12 次，无坏包
+DONE
