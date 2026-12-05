@@ -102,13 +102,6 @@
  * Private Types
  ****************************************************************************/
 
-struct rpfm_event_s
-{
-  uint32_t due;      /* absolute deadline, µs since start */
-  uint8_t  addr;
-  uint8_t  data;
-};
-
 /* Provided by rp23xx_usbguard.c */
 
 extern void rp23xx_usbguard_enumerated(void);
@@ -147,14 +140,10 @@ extern void     sid_hw_set_ntsc(int ntsc);
  * Private Data
  ****************************************************************************/
 
-static struct rpfm_event_s g_events[RPFM_MAX_EVENTS];
-
-static volatile uint32_t g_head;      /* producer: HID OUT callback */
-static volatile uint32_t g_tail;      /* consumer: the writer (not yet) */
 static volatile uint32_t g_last_seq;
 static volatile uint8_t  g_status;
 static volatile uint32_t g_writes;    /* accepted register writes */
-static volatile uint32_t g_dropped;   /* ring overflow count */
+static volatile uint32_t g_dropped;   /* ring overflow count (always 0 now) */
 static volatile uint32_t g_tick;      /* playback position, µs */
 static volatile bool     g_configured;
 static uint8_t           g_phi2_ntsc; /* 0 = PAL 985248, 1 = NTSC 1022727 */
@@ -184,33 +173,9 @@ static uint8_t rpfm_crc8(FAR const uint8_t *data, size_t len)
 
 static uint32_t rpfm_used(void)
 {
-  /* The queue the scheduler actually drains is the sid source's.  The local
-   * g_head/g_tail pair is only kept for the old counter arithmetic, so ask
-   * the source where it is. */
+  /* The queue the scheduler actually drains is the sid source's. */
 
   return sid_source_used();
-}
-
-static void rpfm_push(uint8_t addr, uint8_t data, uint32_t due)
-{
-  uint32_t next = (g_head + 1) % RPFM_MAX_EVENTS;
-
-  if (next == g_tail)
-    {
-      /* Full: drop the newest and remember that it happened.  Dropping the
-       * newest rather than the oldest keeps the timestamps monotonic, which
-       * is what a future consumer relies on when it re-anchors.
-       */
-
-      g_dropped++;
-      g_status |= STATUS_ERROR;
-      return;
-    }
-
-  g_events[g_head].due  = due;
-  g_events[g_head].addr = addr;
-  g_events[g_head].data = data;
-  g_head = next;
 }
 
 /****************************************************************************
@@ -275,8 +240,6 @@ static int rpfm_rxreport(FAR const uint8_t *buf, size_t len)
         break;
 
       case CMD_RESET:
-        g_head   = 0;
-        g_tail   = 0;
         g_tick   = 0;
         g_status = 0;
 
@@ -665,8 +628,6 @@ static void rpfm_configured(bool on)
        * file left open is closed and any pending reply dropped.
        */
 
-      g_head   = 0;
-      g_tail   = 0;
       g_status = 0;
       rp23xx_fscmd_reset();
     }
@@ -691,8 +652,6 @@ int rp23xx_hidrpfm_initialize(void)
     rpfm_configured,
   };
 
-  g_head      = 0;
-  g_tail      = 0;
   g_last_seq  = 0;
   g_status    = 0;
   g_writes    = 0;
