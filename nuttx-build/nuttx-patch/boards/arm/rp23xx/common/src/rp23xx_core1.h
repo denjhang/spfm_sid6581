@@ -60,6 +60,12 @@ extern volatile uint32_t g_core1_ticks;
 extern volatile uint32_t g_core1_parks;
 extern volatile uint32_t g_core1_state;
 
+/* park 检查。**两个函数都要能从调度器的自旋/睡眠路径里调**，所以它们
+ * 不是 static，也不在头文件之外可见。core1_park_poll() 整段在 RAM 里。 */
+
+bool core1_park_requested(void);
+void core1_park_poll(void);
+
 /* 这两个由 flash 驱动以弱符号调用，未启动 Core 1 时就什么都不做。
  *
  * 语义必须是"可重入 + 可嵌套"：调用方会成对出现，中间不管发生什么都

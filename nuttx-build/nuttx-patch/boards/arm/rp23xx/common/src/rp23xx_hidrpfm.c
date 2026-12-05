@@ -126,6 +126,23 @@ extern uint32_t rp23xx_fscmd_fill_reply(FAR uint8_t *buffer, size_t maxlen,
                                         FAR uint8_t *seq);
 extern void     rp23xx_fscmd_reset(void);
 
+/* Provided by rp23xx_sid_source.c.  Core 0 (this file) submits; Core 1's
+ * scheduler consumes.  The local ring g_events is no longer the playback
+ * path - it is kept so the status counters and the dropped/tick reporting
+ * keep their existing meaning for the host.
+ */
+
+extern bool     sid_source_push(uint16_t dt_us, uint8_t addr, uint8_t data);
+extern void     sid_source_start(void);
+extern void     sid_source_stop(void);
+extern void     sid_source_reset(void);
+extern uint32_t sid_source_used(void);
+
+/* Provided by rp23xx_sid_hw.c */
+
+extern void     sid_hw_set_hold(uint32_t cycles);
+extern void     sid_hw_set_ntsc(int ntsc);
+
 /****************************************************************************
  * Private Data
  ****************************************************************************/
@@ -167,10 +184,11 @@ static uint8_t rpfm_crc8(FAR const uint8_t *data, size_t len)
 
 static uint32_t rpfm_used(void)
 {
-  uint32_t head = g_head;
-  uint32_t tail = g_tail;
+  /* The queue the scheduler actually drains is the sid source's.  The local
+   * g_head/g_tail pair is only kept for the old counter arithmetic, so ask
+   * the source where it is. */
 
-  return (head >= tail) ? (head - tail) : (RPFM_MAX_EVENTS - tail + head);
+  return sid_source_used();
 }
 
 static void rpfm_push(uint8_t addr, uint8_t data, uint32_t due)
@@ -261,6 +279,11 @@ static int rpfm_rxreport(FAR const uint8_t *buf, size_t len)
         g_tail   = 0;
         g_tick   = 0;
         g_status = 0;
+
+        /* The real playback queue lives in the sid source now, and only Core 1
+         * may touch the chip.  Queue the IC# pulse + register clear there. */
+
+        sid_source_reset();
         break;
 
       case CMD_BOOTSEL:
@@ -276,25 +299,42 @@ static int rpfm_rxreport(FAR const uint8_t *buf, size_t len)
         if (plen >= 1)
           {
             g_phi2_ntsc = buf[3] ? 1 : 0;
+            sid_hw_set_ntsc(g_phi2_ntsc);
           }
         break;
 
       case CMD_SID_STEP:
-        /* [hold] - the data phase width.  Stored by the bus layer once it
-         * exists; accepted here so the host's setup sequence does not error.
-         */
+        /* [hold] - the /CS low window in PHI2 periods. This is the knob that
+         * decides whether a write lands; clamping lives in the bus layer. */
+
+        if (plen >= 1)
+          {
+            sid_hw_set_hold(buf[3]);
+          }
         break;
 
       case CMD_SID_START:
       case CMD_SID_STOP:
         g_status = (cmd == CMD_SID_START) ? STATUS_PLAYING : 0;
+
+        /* Gate the source rather than the local counters: start opens it and
+         * begins a new timeline, stop closes it and drops the backlog. */
+
+        if (cmd == CMD_SID_START)
+          {
+            sid_source_start();
+          }
+        else
+          {
+            sid_source_stop();
+          }
         break;
 
       case CMD_SID_WRITE:
         /* [addr, data] x N, immediate */
         for (i = 0; i + 1 < plen; i += 2)
           {
-            rpfm_push(buf[3 + i], buf[3 + i + 1], g_tick);
+            (void)sid_source_push(0, buf[3 + i], buf[3 + i + 1]);
             g_writes++;
           }
         break;
@@ -306,7 +346,8 @@ static int rpfm_rxreport(FAR const uint8_t *buf, size_t len)
             uint32_t dt = (uint32_t)buf[3 + i] |
                           ((uint32_t)buf[3 + i + 1] << 8);
             g_tick += dt;
-            rpfm_push(buf[3 + i + 2], buf[3 + i + 3], g_tick);
+            (void)sid_source_push((uint16_t)dt, buf[3 + i + 2],
+                                  buf[3 + i + 3]);
             g_writes++;
           }
         break;

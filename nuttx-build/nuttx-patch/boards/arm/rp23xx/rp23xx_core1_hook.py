@@ -38,43 +38,94 @@ def blk(nl, *lines):
 def patch_make():
     p = f"{NUTTX}/boards/arm/rp23xx/common/src/Make.defs"
     s = read(p)
-    if "rp23xx_core1.c" in s:
-        print("   Make.defs: already present")
-        return
     nl = nl_of(s)
     anchor = "  CSRCS += rp23xx_hidrpfm.c" + nl
     assert anchor in s, "Make.defs anchor"
-    s = s.replace(anchor, anchor + "  CSRCS += rp23xx_core1.c" + nl, 1)
-    write(p, s)
-    print("   Make.defs: rp23xx_core1.c added")
+    add = ""
+    for f in ("rp23xx_core1.c", "rp23xx_sched.c", "rp23xx_sid_hw.c",
+              "rp23xx_sid_source.c"):
+        if f not in s:
+            add += "  CSRCS += " + f + nl
+    if add:
+        s = s.replace(anchor, anchor + add, 1)
+        write(p, s)
+        print("   Make.defs:" + add.replace(nl, " ").strip())
+    else:
+        print("   Make.defs: already present")
 
 # ---- 2) bringup ---------------------------------------------------------
 
 def patch_bringup():
     p = f"{NUTTX}/boards/arm/rp23xx/common/src/rp23xx_common_bringup.c"
     s = read(p)
-    if MARK in s:
-        print("   bringup: already hooked")
-        return
     nl = nl_of(s)
 
-    decl_anchor = "#ifdef CONFIG_USBHIDDEV_COMPOSITE" + nl
-    if decl_anchor in s:
-        s = s.replace(decl_anchor, blk(nl,
-            "/* " + MARK + " */",
-            "int rp23xx_core1_start(void);",
-            "int rp23xx_core1_register(void);",
-            "",
-        ) + decl_anchor, 1)
-    else:
-        raise SystemExit("bringup: declaration anchor missing")
+    # v1（第 0 步）只启动 Core 1；v2 还要先装 SID 硬件和源。
+    # 已经有 v2 就跳过；只有 v1 的话先把它整段摘掉再装 v2，别叠加。
 
-    body = blk(nl,
-        "  /* " + MARK + " ---- Core 1 归裸机，NuttX 只调度 Core 0 ----",
+    if "RPFM-CORE1-OWNERSHIP-V2" in s:
+        print("   bringup: already hooked (v2)")
+        return
+
+    old_decl = blk(nl,
+        "/* RPFM-CORE1-OWNERSHIP */",
+        "int rp23xx_core1_start(void);",
+        "int rp23xx_core1_register(void);",
+        "",
+    )
+    old_body = blk(nl,
+        "  /* RPFM-CORE1-OWNERSHIP ---- Core 1 归裸机，NuttX 只调度 Core 0 ----",
         "   *",
         "   * 启动它、给它一个 /dev/core1 心跳，并且在擦 flash 时把它停住",
         "   * （flash 驱动里有弱符号调用，见 rp23xx_core1.c 的文件头）。",
         "   */",
+        "",
+        "  ret = rp23xx_core1_start();",
+        "  if (ret < 0)",
+        "    {",
+        "      serr(\"ERROR: Core 1 failed to start: %d\\n\", ret);",
+        "    }",
+        "  else",
+        "    {",
+        "      ret = rp23xx_core1_register();",
+        "      if (ret < 0)",
+        "        {",
+        "          serr(\"ERROR: /dev/core1 registration failed: %d\\n\", ret);",
+        "        }",
+        "    }",
+        "",
+    )
+    if old_decl in s:
+        s = s.replace(old_decl, "", 1)
+        print("   bringup: removed v1 declarations")
+    if old_body in s:
+        s = s.replace(old_body, "", 1)
+        print("   bringup: removed v1 body")
+
+    decl_anchor = "#ifdef CONFIG_USBHIDDEV_COMPOSITE" + nl
+    if decl_anchor not in s:
+        raise SystemExit("bringup: declaration anchor missing")
+
+    s = s.replace(decl_anchor, blk(nl,
+        "/* RPFM-CORE1-OWNERSHIP-V2 */",
+        "int  rp23xx_core1_start(void);",
+        "int  rp23xx_core1_register(void);",
+        "void rp23xx_sid_bringup(void);",
+        "",
+    ) + decl_anchor, 1)
+
+    body = blk(nl,
+        "  /* RPFM-CORE1-OWNERSHIP-V2 ---- Core 1 归裸机，NuttX 只调度 Core 0",
+        "   *",
+        "   * 顺序有讲究：",
+        "   *   1. SID 硬件 + sid 源先起来。必须排在 spidev_setup 之后 ——",
+        "   *      NuttX 的 .config 把 GPIO0-3 登记成了 SPI0，SPI 驱动初始化",
+        "   *      时会把它们切成 SPI 功能，我们再切回 PIO。",
+        "   *   2. sid 源注册进调度器（此时 Core 1 还没跑，队列是空的）。",
+        "   *   3. 最后才启动 Core 1 —— 它一进 sched_run() 就开始查队首。",
+        "   */",
+        "",
+        "  rp23xx_sid_bringup();",
         "",
         "  ret = rp23xx_core1_start();",
         "  if (ret < 0)",
@@ -97,7 +148,7 @@ def patch_bringup():
     assert idx > 0, "bringup tail anchor"
     s = s[:idx] + body + s[idx:]
     write(p, s)
-    print("   bringup: Core 1 started after bringup")
+    print("   bringup: SID hw + source registered, then Core 1 started")
 
 # ---- 3) flash park ------------------------------------------------------
 

@@ -53,6 +53,10 @@ cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_core1.c" \
    "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_core1.c"
 cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_core1.h" \
    "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_core1.h"
+cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_sched.c" \
+   "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_sched.c"
+cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_sched.h" \
+   "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_sched.h"
 
 echo "==> hooking Core 1 (Make.defs / bringup / flash park / timer1)"
 python3 "$PATCH/boards/arm/rp23xx/rp23xx_core1_hook.py"

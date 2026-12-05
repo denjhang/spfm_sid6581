@@ -72,6 +72,7 @@
 #include "hardware/rp23xx_timer.h"
 
 #include "rp23xx_core1.h"
+#include "rp23xx_sched.h"
 
 /****************************************************************************
  * Pre-processor Definitions
@@ -99,11 +100,17 @@
 #define CORE1_PARK_ENTER    0xa5a50001u
 #define CORE1_PARK_EXIT     0xa5a50002u
 
-/* park 最多等多久。擦一页 flash 是毫秒级，等 50 ms 还没停住说明出事了，
- * 这时候**继续擦比死等更危险**（Core 1 很可能已经崩在自己那边）——
- * 所以超时就放弃 park 并记录下来，让上层决定。 */
+/* park 最多等多久。
+ *
+ * 不能只按"擦一页 flash 是毫秒级"来定，因为 Core 1 可能正处在一个**长
+ * 服务**里：`sid_hw_ic_reset()` 的 IC# 脉冲是两个 50 ms 的等待，加起来
+ * 100 ms。Core 0 恰好在这期间擦 flash，50 ms 会超时，然后它带着还在 flash
+ * 里跑的 Core 1 去擦 —— 那就是 HardFault + 整板复位。
+ *
+ * 所以给它 200 ms：盖住 100 ms 脉冲还有一倍余量。正常情况下 ack 是微秒级，
+ * 这个上限只在异常时才会碰到。 */
 
-#define CORE1_PARK_TIMEOUT_US  (50 * 1000)
+#define CORE1_PARK_TIMEOUT_US  (200 * 1000)
 
 /****************************************************************************
  * Private Data
@@ -115,13 +122,17 @@ static uint64_t g_core1_stack[CORE1_STACK_WORDS / 2]
 
 /* Core 1 的向量表：16 个 ARMv8-M 异常入口 + 若干个外部中断。
  *
- * **每一个入口都是 core1_fault。** 早先这里给 SIO FIFO（IRQ 25）留了一个
- * 中断入口来做 park 握手 —— 那是错的：中断入口本身在 flash 里，擦写时取不到
- * 指。park 现在完全靠 RAM 标志轮询（见文件头），Core 1 一个中断都不需要，
- * 所以表里没有任何例外。 */
+ * **唯一的例外是 timer1 的 alarm 0（IRQ 4）**，那是调度器的"远处唤醒"。
+ * 其余全部 core1_fault：Core 1 不跑 NuttX，多出来的中断都是接线错误，
+ * 应该立刻显形，而不是静默跑进别人的分发表。
+ *
+ * 那个 ISR 自己也在 flash 里，这没问题 —— 擦写期间 Core 1 已经 `cpsid i`
+ * 了，中断投递不进来；等 XIP 回来、`cpsie i` 之后挂起的 alarm 才真正触发。
+ * 前提是**进 park 一定先关中断**，见 core1_park_spin()。 */
 
 extern void core1_entry(void);
 extern void core1_fault(void);
+extern void core1_timer1_isr(void);
 
 #define CORE1_VECTORS  48
 
@@ -144,9 +155,10 @@ static void *const g_core1_vectors[CORE1_VECTORS]
   [13] = (void *)core1_fault,
   [14] = (void *)core1_fault,
   [15] = (void *)core1_fault,
+  /* IRQ 0 起：只放开 timer1 alarm 0（IRQ 4） */
+  [16 + 4] = (void *)core1_timer1_isr,
 };
 
-volatile uint32_t g_core1_ticks;
 volatile uint32_t g_core1_parks;
 volatile uint32_t g_core1_state = CORE1_STATE_OFF;
 
@@ -237,11 +249,27 @@ void core1_fault(void)
  * 里面只碰 RAM 里的两个标志，不打印、不调用任何函数 —— 反汇编确认过：
  * 编译出来在 0x20000000，`ldr` 的常量池也在同一段里。 */
 
-static void core1_park_spin(void)
-  __attribute__((noinline, used, section(".time_critical.core1_park_spin")));
-
-static void core1_park_spin(void)
+bool core1_park_requested(void)
 {
+  return g_park_req == CORE1_PARK_ENTER;
+}
+
+void core1_park_poll(void)
+  __attribute__((noinline, used, section(".time_critical.core1_park_poll")));
+
+void core1_park_poll(void)
+{
+  /* **先关本核中断，再 ACK。**
+   *
+   * 第 1 步之后 Core 1 上有 timer1 的 alarm 中断，它的入口在 flash。park
+   * 期间 XIP 是关的，这时候来一个中断就是从 flash 取指 ⇒ HardFault，而
+   * HardFault 处理程序也在 flash ⇒ 和当初 FIFO 那个坑一模一样。
+   *
+   * `cpsid i` 本身是一条寄存器写，在 RAM 里执行没问题。退出时再 `cpsie i`，
+   * 那时 Core 0 已经擦完、XIP 回来了，任何挂起的中断安全触发。 */
+
+  __asm__ volatile ("cpsid i" ::: "memory");
+
   g_core1_parks++;
   __asm__ volatile ("dmb" ::: "memory");
   g_park_ack = CORE1_PARK_ENTER;   /* "我已经在 RAM 里了，你可以擦" */
@@ -255,65 +283,23 @@ static void core1_park_spin(void)
 
   __asm__ volatile ("dmb" ::: "memory");
   g_park_ack = CORE1_PARK_EXIT;
+
+  __asm__ volatile ("cpsie i" ::: "memory");
 }
 
 void core1_entry(void)
 {
-  /* 第 0 步：只数数 + 允许被 park。
+  /* 第 0 步这里是"数数 + 响应 park"的自旋循环。第 1 步把数数换成了
+   * sched_run()：Core 1 现在有自己的总定时器，park 的响应散在它的
+   * 自旋/睡眠路径里（见 rp23xx_sched.c 文件头第二节）。
    *
-   * 下一步这里会换成 sched_run()；那时 sched.c 的 alarm 中断要接到这张
-   * 表上（现在是 core1_fault，会立刻显形 —— 这是故意的，装家具时漏接线
-   * 应该立刻可见）。 */
+   * **g_core1_ticks 的语义随之改变**：以前是"1 ms 心跳次数"，现在是
+   * "alarm 唤醒次数"。空闲时调度器按 20 ms 上限睡，所以空闲读数约 50/s，
+   * 播放密集时更高。它仍然是"核还活着"的证据，只是不再标定成 1 ms。 */
 
   g_core1_state = CORE1_STATE_RUNNING;
 
-  uint32_t next = getreg32(RP23XX_TIMER_BASE(1) + RP23XX_TIMER_TIMERAWL_OFFSET);
-
-  for (;;)
-    {
-      /* **每轮先看 park 标志，再数心跳。**
-       *
-       * 这里只读一个 RAM 变量（`g_park_req` 在 .bss），即使此刻 XIP 已经被
-       * Core 0 关掉，这条读指令本身也早就取好了 —— 但**下面那条跳转到
-       * core1_park_spin 的指令**必须在 RAM 里，所以 `core1_park_spin` 是
-       * 独立函数、单独放 `.time_critical`，不内联进这个循环。 */
-
-      if (g_park_req == CORE1_PARK_ENTER)
-        {
-          core1_park_spin();
-          continue;
-        }
-
-      uint32_t now = getreg32(RP23XX_TIMER_BASE(1) + RP23XX_TIMER_TIMERAWL_OFFSET);
-
-      /* **必须用有符号差值。**
-       *
-       * 第一版写 ，看起来对，
-       * 实际上在 next 被推到 now 之后（next = now + 1000）那一轮，
-       * now - next = -1000 = 0xFFFFFC18，作为 uint32_t 是个天文数字，
-       * 条件恒真 ⇒ 每轮都 +1。实测 3 分钟数出 6260 万次（应为 18 万）。
-       *
-       * 有符号差值在"等待 < 2^31 us"时是对的，而这里最多等 1000。 */
-
-      if ((int32_t)(now - next) >= 0)
-        {
-          g_core1_ticks++;
-
-          next += CORE1_TICK_US;
-          if ((int32_t)(now - next) >= 0)
-            {
-              next = now + CORE1_TICK_US;   /* 落后就重锚，不追赶 */
-            }
-        }
-
-      /* **这里不能 wfe。** 第一版写的是 __wfe()，结果 ticks 永远是 0：
-       * wfe 等的是"事件"，而第 0 步没有任何人会 ev 我们（Core 0 只在
-       * park 时 sev 一次）。起来的第一轮 now == next，差值 0 < 1000，
-       * 于是立刻躺进 wfe，此后再也不出来。
-       *
-       * 第 0 步只是心跳，自旋比睡死划算。等 sched.c 装进来，这里会换成
-       * "有源就自旋 / 没源才 wfe"，那时才有人负责 ev。 */
-    }
+  sched_run();                      /* 永不返回 */
 }
 
 /* ---- 启动 ------------------------------------------------------------ */
@@ -405,6 +391,12 @@ void board_flash_park_core1(void)
   g_park_ack = 0;
   g_park_req = CORE1_PARK_ENTER;
   __asm__ volatile ("dmb" ::: "memory");
+
+  /* **顺带 sev。** Core 1 可能正睡在 `wfe` 里（空闲时调度器按 20 ms 上限
+   * 睡），不把它叫醒的话 park 请求要等到那个 alarm 到期才被看见。事件
+   * 寄存器是粘性的，所以即使 sev 落在"检查完标志、还没进 wfe"之间也不会丢。 */
+
+  __asm__ volatile ("sev" ::: "memory");
 
   /* 等 Core 1 报到。它报到的那个写**发生在 RAM 里的函数里**，所以"看到
    * ack"就等于"Core 1 已经从 flash 搬到 RAM 了"，此后擦 flash 不会打断它。
