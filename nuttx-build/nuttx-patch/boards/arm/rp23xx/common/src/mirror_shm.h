@@ -89,6 +89,27 @@ struct mshm_s
   uint8_t           keys[MSHM_KEY_SLOTS];
   volatile uint32_t keys_in;            /* 累计收到（调试） */
   volatile uint32_t keys_drops;         /* 环满丢弃 */
+
+  /* ---- 主机 → 板端 SW 电平（遥控的“按住”状态）----
+   *
+   * **为什么不能只发离散事件。** LUMEN 的 SW 是**有状态**的：
+   *   - lm_keys_hold() 用 keys.stable 这个**电平**算按住进度；
+   *   - lm_keys_scan() 靠电平降沿判 OK / BACK，靠电平持续时长判回主页；
+   *   - 页面底部那条进度条（lm_ui.c render() 里的 lm_hold_progress）
+   *     就是按这个进度画的。
+   * 而物理按键是 port_keys() **每帧返回一个电平掩码**。
+   *
+   * 遥控原来只推“按下 / 松开”两个离散事件，板上因此从来没有“正在按住”
+   * 这个状态：进度条恒为 0，三档判定也只能由主机按阈值猜 —— 用户看到的
+   * 就是“长按看不见动画条、按键特别不稳定”。
+   *
+   * 所以主机把 SW 的当前电平也写在这里，板子每帧把它和物理按键 OR 起来
+   * 交给 LUMEN。遥控 SW 和真按键走的是**同一条**状态机，不是近似。
+   *
+   * 语义：1 = 按下（等价物理键闭合），0 = 松开。
+   */
+  volatile uint32_t sw_level;
+  volatile uint32_t sw_seq;             /* 每变一次 +1，便于看出抖动 */
 };
 
 /* 内核态取地址（getreport 用）。未注册时返回 NULL。 */

@@ -16,6 +16,7 @@
 // "后半帧 + 下一帧前半帧" —— 那样会显示一张不存在的画面。
 #include "mirror_hid.h"
 #include "mirror_hid_proto.h"
+#include "../core/log_file.h"
 
 #include <windows.h>
 #include <cfgmgr32.h>
@@ -116,6 +117,26 @@ int                 s_keyHead = 0;
 int                 s_keyTail = 0;
 unsigned            s_keySeq = 0;
 volatile unsigned   s_keysSent = 0;
+
+/* ===== SW 电平（遥控的"按住"状态）=====
+ *
+ * **为什么要单独一条通道。** 板上 LUMEN 的 SW 是有状态的：
+ *   - 页面底部那条按住进度条读的是 `keys.stable` 这个**电平**；
+ *   - OK / BACK / 回主页三档由 lm_input 按电平持续时长判定。
+ *
+ * 以前遥控的 SW 被主机合成成 SendKey(OK/BACK) 两个离散事件 —— 主机按
+ * 400/1200 ms 阈值猜，板上根本没有"正在按住"，于是进度条永远不出现、
+ * 三档判定也跟着抖。用户的原话："长按回车看不见屏幕底下的动画条，
+ * 按键操作特别不稳定。"
+ *
+ * 现在按下发 level=1、松开发 level=0（CMD_UI_SW 0x39），其余全交给板上的
+ * lm_input —— 遥控 SW 和真按键走**同一条**状态机。
+ *
+ * 电平**不入队**：它是状态，不是事件。总在下一个 GET 之前写出。
+ * s_swLevel / s_swDirty 用 Interlocked 交换，UI 线程只置值不等待。 */
+volatile LONG       s_swLevel = 0;      /* 最近一次要求板子处于的电平 */
+volatile LONG       s_swDirty = 0;      /* 1 = 还没写出去 */
+volatile unsigned   s_swSent  = 0;
 
 void ensure_lock(void)
 {
@@ -269,7 +290,18 @@ void flush_keys(HANDLE h)
         b[64] = crc8_frame(b + 1, 63);
 
         DWORD n = 0;
-        if (!WriteFile(h, b, sizeof(b), &n, nullptr)) {
+        DWORD w0 = GetTickCount();
+        BOOL okWrite = WriteFile(h, b, sizeof(b), &n, nullptr);
+        DWORD wms = GetTickCount() - w0;
+
+        /* 每一次真实的下行写都落一行。用户的抱怨"按键特别卡 / 长按看不到
+         * 动画条 / 经常说 USB 断联"全在这一行上：wms 就是遥控的写时延，
+         * 上百毫秒就是卡的原因；失败就是断联的那一刻。 */
+        LogFile::Line("key: ev=0x%02X seq=%u -> %s in %lu ms",
+                      ev, (unsigned)(b[2] & 0xff),
+                      okWrite ? "ok" : "FAIL", (unsigned long)wms);
+
+        if (!okWrite) {
             /* 写失败就丢掉这一格：重试会把采集线程卡在控制端点上，
              * 那样连帧都收不到了。按键是"按一下算一下"的东西。 */
             s_keyTail = tail;
@@ -277,6 +309,47 @@ void flush_keys(HANDLE h)
         }
         s_keysSent++;
     }
+}
+
+/* 采集线程里调：把"SW 电平"写出去（CMD_UI_SW 0x39）。
+ *
+ * 电平是**状态**，所以不入队、不重试、总用最新的值：UI 线程按下 → 
+ * level=1，松开 → level=0，中间那一段不需要任何事件。板子每帧把它和
+ * 物理按键 OR 起来，进度条和三档判定全部由 lm_input 按时间完成。
+ *
+ * 只在电平真的变过时才写（dirty 标志），所以一直按住不会持续占链路。 */
+void flush_sw(HANDLE h)
+{
+    if (InterlockedExchange(&s_swDirty, 0) == 0) return;
+
+    LONG lvl = InterlockedCompareExchange(&s_swLevel, 0, 0);
+
+    unsigned char b[65];
+    memset(b, 0, sizeof(b));
+    b[0] = 0;                           /* report id */
+    b[1] = 0x39;                        /* CMD_UI_SW */
+    b[2] = (unsigned char)(s_keySeq++ & 0xff);
+    b[3] = 1;                           /* plen */
+    b[4] = (unsigned char)(lvl ? 1 : 0);
+    b[64] = crc8_frame(b + 1, 63);
+
+    DWORD n = 0;
+    DWORD w0 = GetTickCount();
+    BOOL okWrite = WriteFile(h, b, sizeof(b), &n, nullptr);
+    DWORD wms = GetTickCount() - w0;
+
+    LogFile::Line("sw: level=%ld seq=%u -> %s in %lu ms",
+                  (long)lvl, (unsigned)(b[2] & 0xff),
+                  okWrite ? "ok" : "FAIL", (unsigned long)wms);
+
+    if (!okWrite) {
+        /* 写失败就把 dirty 立回去，下一轮再试 —— 电平是状态，
+         * 丢掉一次会让板子一直以为键按着（或一直以为没按）。 */
+        InterlockedExchange(&s_swDirty, 1);
+        return;
+    }
+
+    s_swSent++;
 }
 
 /* 一次 GET_REPORT，返回 true 表示拿到了报告。
@@ -436,6 +509,7 @@ DWORD WINAPI poll_thread(LPVOID param)
         /* 先发按键再收帧：两者都在这一个线程里，永远串行。
          * 顺序反过来也行，但"发完立刻能收到新画面"更符合直觉。 */
         flush_keys(h);
+        flush_sw(h);
 
         /* **连续多轮一个报告都拿不到，就认定设备不应答，停手。**
          *
@@ -606,7 +680,15 @@ DWORD WINAPI poll_thread(LPVOID param)
      * 定时器精度也由这里还：Close() 不等我们（那是"点断开不卡 UI"的
      * 前提），所以它不敢提前降精度，否则我们还挂在一次超时里的时候
      * Sleep(2) 又变成 15.6 ms。 */
-    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    /* 退出前把 SW 电平收尾成 0：这一句在**采集线程自己**里执行，所以
+     * 不会和 GET/SET_REPORT 并发（Close() 只改状态，不碰设备）。
+     * 板子重新配置时也会清零，这个是双保险。 */
+    if (h != INVALID_HANDLE_VALUE) {
+        InterlockedExchange(&s_swLevel, 0);
+        InterlockedExchange(&s_swDirty, 1);
+        flush_sw(h);
+        CloseHandle(h);
+    }
     if (self) CloseHandle(self);
     timeEndPeriod(1);
     return 0;
@@ -751,6 +833,20 @@ void Close()
      * 正原因（2026-12-05 自检复现：第二次进投屏 frames 冻在 3）。
      */
     bool haveWorker = (s_thread != NULL) || (s_workerHandle != NULL);
+
+    /* **这里不能写 SW=0。**
+     *
+     * 第一版在这里同步发了一次 CMD_UI_SW(0)，结果是自检直接失败：
+     * Close() 跑在 UI 线程上，而采集线程此刻正在做 GET/SET_REPORT ——
+     * 两个线程同时打控制端点正是本文件开头反复警告的那件事（设备
+     * 会卡到 5 秒超时）。实测：`fails=1 chunks=0`、Close 阻塞 3734 ms。
+     *
+     * 正确的做法是**只改状态**：把 s_swLevel 清 0 并置 dirty，让采集
+     * 线程在退出前顺手把 0 写出去（它本来就串行做这件事）。板子那边
+     * 还有第二道保险：USB 断开重新配置时 mirror_shm 的清零分支会把
+     * sw_level 归零。
+     */
+    InterlockedExchange(&s_swLevel, 0);
 
     if (haveWorker) {
         /* **UI 线程一秒都不等。**
@@ -999,6 +1095,27 @@ bool SendKey(int key, int kind)
 unsigned KeysSent()
 {
     return s_keysSent;
+}
+
+unsigned SwSent()
+{
+    return s_swSent;
+}
+
+bool SendSw(int level)
+{
+    if (s_handle == INVALID_HANDLE_VALUE) return false;
+
+    LONG want = level ? 1 : 0;
+
+    /* 只有真的变了才置 dirty：一直按着不重复占链路。
+     * 注意**必须比较后再置**，否则按住期间每帧都会写一次。 */
+    LONG cur = InterlockedCompareExchange(&s_swLevel, 0, 0);
+    if (cur == want) return true;
+
+    InterlockedExchange(&s_swLevel, want);
+    InterlockedExchange(&s_swDirty, 1);
+    return true;
 }
 
 } // namespace MirrorHid

@@ -19,6 +19,7 @@
 
 #include "core/gui_renderer.h"
 #include "core/log_panel.h"
+#include "core/log_file.h"
 #include "core/crash_handler.h"
 #include "core/autopilot.h"
 #include "core/app_mode.h"
@@ -327,7 +328,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     });
 
     FileBrowser::Initialize();
-    LogPanel::Add("OLED Simulator started");
+
+    /* **文件日志必须在第一条 LogPanel 之前开。**
+     * 用户报的现象（按键卡、长按看不到动画条、USB 断联）都发生在一次
+     * 具体操作里；内存日志一关进程就没了。oled_sim.log 是唯一的事后
+     * 依据，放在 exe 旁边。 */
+    LogFile::Init();
+    LogPanel::Add("OLED Simulator started (log: %s)", LogFile::Path());
 
     /* --autopilot：无人值守自检。命令行从 lpCmdLine 里认，
      * 因为它不是 ImGui 的输入，也不该被酱油参数干扰。 */

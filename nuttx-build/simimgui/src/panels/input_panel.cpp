@@ -20,6 +20,7 @@
 #include "input_panel.h"
 #include "core/app_mode.h"
 #include "core/log_panel.h"
+#include "core/log_file.h"
 #include "file_browser.h"
 #include "mirror/mirror_hid.h"
 #include "oled/host_enc.h"
@@ -130,11 +131,17 @@ void RemoteSwDown()
     if (s_remoteSwHeld) return;
 
     s_remoteSwHeld = true;
-    s_remoteSwLongSent = false;
     s_remoteSwDown = GetTickCount();
 
-    /* >= 1200 ms 的"回主页"在板上是**按住即触发**（lm_input.c 的 enter3），
-     * 所以这里不能等到松开才发：RemoteSwTick() 到点补发一个 LONG BACK。 */
+    /* **只发一个电平，不发事件。**
+     *
+     * OK（<400 ms）/ BACK（400–1200 ms）/ 回主页（>=1200 ms）三档现在
+     * 全部由板上的 lm_input 按电平持续时长判定 —— 和物理按键同一条
+     * 状态机。主机不再猜阈值，所以"按下去多久算 BACK"不会因为链路延迟
+     * 而错档。
+     *
+     * 页面底部那条按住进度条也是读这个电平画的，所以它现在会真的动。 */
+    MirrorHid::SendSw(1);
 }
 
 void RemoteSwUp()
@@ -142,26 +149,13 @@ void RemoteSwUp()
     if (!MirrorHid::IsOpen() || !s_remoteSwHeld) return;
 
     s_remoteSwHeld = false;
-
-    if (s_remoteSwLongSent) {
-        /* 按住期已经发过 LONG BACK 了，板上那条路也已 resolved，
-         * 松开什么都不用做 */
-        return;
-    }
-
-    DWORD held = GetTickCount() - s_remoteSwDown;
-    MirrorHid::SendKey(held >= 400 ? 3 /* BACK */ : 2 /* OK */, 0);
+    MirrorHid::SendSw(0);
 }
 
-/* 主循环每帧调一次：把"按住超过 1200 ms"这件事补发出去。 */
+/* 保留这个名字给调用点用（主循环每帧调）。
+ * 现在没有任何"到点补发事件"的事要做：板上自己按电平计时。 */
 void RemoteSwTick()
 {
-    if (!MirrorHid::IsOpen() || !s_remoteSwHeld) return;
-    if (s_remoteSwLongSent) return;
-    if (GetTickCount() - s_remoteSwDown < 1200) return;
-
-    s_remoteSwLongSent = true;
-    MirrorHid::SendKey(3 /* BACK */, 1 /* LONG */);
 }
 
 // ===== 键盘 =====
@@ -187,6 +181,51 @@ bool Down(int vk)
     return (GetAsyncKeyState(vk) & 0x8000) != 0;
 }
 
+/* **"这一帧里有没有按下过" —— 必须用锁存位，不能用当前电平。**
+ *
+ * GetAsyncKeyState 返回两个位：
+ *   0x8000  现在按着
+ *   0x0001  自**上一次调用本函数**以来按下过（内核侧锁存，读一次清一次）
+ *
+ * 主循环 60 fps、一帧 16 ms。真人快速点一下常常只有 20~40 ms，但更快的
+ * 连点（或者帧率掉到 30 fps 时）会让"按下"和"松开"整个发生在两帧之间 ——
+ * 只读 0x8000 的话这一下**根本看不见**，用户的感觉就是"按了没反应、
+ * 按键特别不稳定"。
+ *
+ * 锁存位就是为这种情况存在的：哪怕按下已经过去，只要这中间读过一次，
+ * 那一位就是 1。所以边沿判定改成"当前按着 || 这一帧按下过"。
+ *
+ * 注意它每次调用都会清掉，所以**每个键每帧只能问一次**（下面 DownEdge
+ * 里就是这么用的）。 */
+bool PressedEdge(int vk)
+{
+    SHORT s = GetAsyncKeyState(vk);
+    return ((s & 0x8001) != 0);
+}
+
+/* **本进程的窗口是不是前台窗口。**
+ *
+ * 用户的原话："我怀疑下位机在干扰键盘，导致我打字被干扰。"
+ * 实测板子根本没有键盘身份（它是 vendor 定义的 HID，service=HidUsb，
+ * 子类 None，不在 Keyboard 类里），注入不了按键（kbtest 全程
+ * "外来按键注入 0 次"）。真正在干扰他打字的是**这里**：
+ *
+ *   GetAsyncKeyState 读的是**全局**键盘状态，不看焦点。窗口在后台时，
+ *   他打字敲的回车/方向键照样被当成遥控发到板上 —— 板上翻页，他这边的
+ *   输入框却在吞字符，看起来就像"键盘被抢了"。
+ *
+ * 所以：只有本进程的窗口在前台时才接管按键。前台不是我们，就一个键都
+ * 不发 —— 打字、切到别的程序、锁屏，全都不受影响。 */
+bool GuiFocused()
+{
+    HWND fg = GetForegroundWindow();
+    if (fg == nullptr) return false;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    return pid == GetCurrentProcessId();
+}
+
 void ClearEdge()
 {
     s_prevPrev = s_prevNext = s_prevSw = false;
@@ -201,9 +240,25 @@ void PumpKeyboard()
     // 正在某个输入框里打字：不抢键（否则在文件名里打不了字）
     if (ImGui::GetIO().WantTextInput) { ClearEdge(); return; }
 
+    /* 窗口不在前台：完全不接管。这一条就是"打字被干扰"的根治 ——
+     * 以前窗口在后台也照样读全局键盘，用户在任何输入框里敲回车都会被
+     * 当成遥控 SW 发到板上。 */
+    if (!GuiFocused()) { ClearEdge(); return; }
+
     // 板上是"上一项/下一项"的旋钮，不分上下左右，所以四个方向都收
-    bool prev = Down(VK_UP)   || Down(VK_LEFT)  || Down(VK_OEM_4);  // '['
-    bool next = Down(VK_DOWN) || Down(VK_RIGHT) || Down(VK_OEM_6);  // ']'
+    //
+    /* **用 PressedEdge 而不是 Down：快点的按键不能漏。**
+     *
+     * 原来的写法是 `prev && !s_prevPrev` —— 只认"上一帧没按、这一帧按着"
+     * 的电平跳变。主循环 60 fps，一帧 16 ms，而测试里注入的按键有些只有
+     * 几毫秒；那种按键在两帧之间按下又松开，**一帧都看不见**，用户就是
+     * "按了没反应"（实测日志：注入 207 次，板上只收到 4 个键）。
+     *
+     * PressedEdge 读的是 GetAsyncKeyState 的锁存位（0x0001），"这中间
+     * 按下过"就算数，所以再快也不会漏。SW 仍然要真实的按下/松开两个
+     * 时刻（板上要按持续时间判三档），所以 SW 继续用电平。 */
+    bool prev = PressedEdge(VK_UP)   | PressedEdge(VK_LEFT)  | PressedEdge(VK_OEM_4);
+    bool next = PressedEdge(VK_DOWN) | PressedEdge(VK_RIGHT) | PressedEdge(VK_OEM_6);
     bool sw   = Down(VK_RETURN) || Down(VK_SPACE);
 
     /* **连上 HID 就发到板上**，本地模拟那份不再动。

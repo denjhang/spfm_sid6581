@@ -85,6 +85,15 @@
  * 0x40..0x4A 文件命令撞车。 */
 #define CMD_UI_KEY       0x38
 
+/* SW 电平：payload = [level] (0/1)。和 CMD_UI_KEY 分开是因为它不是
+ * “一个事件”，而是一个**状态** —— 板子每帧把它和物理按键 OR 起来。
+ *
+ * 为什么必须是电平：LUMEN 靠电平的降沿判 OK/BACK、靠电平持续时长判
+ * 回主页、靠它算页面底部那条按住进度条。只发按下/松开两个事件的话，
+ * 板上根本没有“正在按住”这个状态（见 mirror_shm.h 的 sw_level 注释）。
+ */
+#define CMD_UI_SW        0x39
+
 #define STATUS_PLAYING   0x01
 #define STATUS_BUF_HIGH  0x02
 #define STATUS_ERROR     0x04
@@ -323,6 +332,30 @@ static int rpfm_rxreport(FAR const uint8_t *buf, size_t len)
           for (i = 0; i < plen; i++)
             {
               (void)mshm_key_push(shm, buf[3 + i]);
+            }
+        }
+        break;
+
+      case CMD_UI_SW:
+        {
+          /* SW 电平。0 = 松开、1 = 按住。
+           *
+           * oled_ui 的 port_keys() 每帧把它和物理按键 OR 起来交给 LUMEN，
+           * 这样遥控的 SW 和真按键走同一条状态机 —— 进度条、OK/BACK/
+           * 回主页三档全部由 LUMEN 自己按时间判定，主机不猜阈值。
+           */
+
+          FAR struct mshm_s *shm = mirror_shm_get();
+
+          if (shm != NULL && plen >= 1)
+            {
+              uint32_t lvl = buf[3] ? 1u : 0u;
+
+              if (shm->sw_level != lvl)
+                {
+                  shm->sw_level = lvl;
+                  shm->sw_seq++;
+                }
             }
         }
         break;

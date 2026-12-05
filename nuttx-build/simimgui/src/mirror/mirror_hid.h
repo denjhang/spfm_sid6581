@@ -83,6 +83,20 @@ int  Pixel(int x, int y);
 bool SendKey(int key, int kind = 0);
 unsigned KeysSent();
 
+// **SW 电平**（不是事件）：1 = 按住，0 = 松开。
+//
+// 板上 LUMEN 的 SW 是**有状态**的 —— 底部那条进度条读电平，
+// OK / BACK / 回主页三档也全部由它自己按按住时长判。所以遥控必须发
+// 电平，不能发"按下/松开两个事件"：
+//
+//   以前 SendKey(OK/BACK) 是主机按 400/1200 ms 阈值猜出来的，
+//   板上根本没有"正在按住"这个状态 ⇒ 进度条永远不出现、
+//   三档判定也不稳（用户实测："长按看不见动画条、按键特别不稳定"）。
+//
+// 现在 SW 走这一条：按下发 1，松开发 0，其余全交给板上的 lm_input。
+bool SendSw(int level);
+unsigned SwSent();
+
 // 一次性拷走整帧（2048 字节页格式）。ImGui 逐像素调 Pixel() 等于每帧
 // 抢 16384 次锁，改成先拷一份再画。返回 false = 还没有帧。
 bool Snapshot(unsigned char *out2048);

@@ -1,6 +1,11 @@
 // log_panel.cpp - 日志面板缓冲实现
+//
+// **每一行同时追加到 oled_sim.log。** 用户报的现象（按键卡、长按看不到
+// 动画条、USB 断联）都发生在一次具体操作里，内存日志一关进程就没了，
+// 事后没法分析。文件日志才是底账，见 core/log_file.h。
 
 #include "log_panel.h"
+#include "log_file.h"
 #include "oled/host_conmon.h"
 
 #include <cstdarg>
@@ -21,7 +26,9 @@ void Add(const char* fmt, ...)
     GetLocalTime(&st);
 
     char line[2048];
-    int n = snprintf(line, sizeof(line), "[%02d:%02d:%02d] ", st.wHour, st.wMinute, st.wSecond);
+    /* 毫秒是必须的：按键相关的现象都在几十到几百毫秒量级。 */
+    int n = snprintf(line, sizeof(line), "[%02d:%02d:%02d.%03d] ",
+                     st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
     if (n < 0) n = 0;
     if ((size_t)n >= sizeof(line)) n = (int)sizeof(line) - 1;
 
@@ -32,6 +39,10 @@ void Add(const char* fmt, ...)
 
     s_log += line;
     s_log += '\n';
+
+    /* 文件底账：这一行本身已经带毫秒时间戳，用 Raw 直接落，
+     * 不要再套一层（否则变成 "[..] [..] 正文"）。 */
+    LogFile::Raw(line);
 
     // 镜像一份给 Console 页（板上 /dev/conmon 那条 read 路径）
     host_conmon_write(line, (int)strlen(line));

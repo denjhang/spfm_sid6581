@@ -120,6 +120,7 @@ set(APP_SOURCES
     src/app_icon.rc
     src/core/gui_renderer.cpp
     src/core/log_panel.cpp
+    src/core/log_file.cpp
     src/core/crash_handler.cpp
     src/core/autopilot.cpp
     src/core/app_mode.cpp

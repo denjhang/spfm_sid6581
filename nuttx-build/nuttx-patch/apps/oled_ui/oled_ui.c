@@ -1782,18 +1782,42 @@ static void pump_encoder(void)
     }
 }
 
-/* read_keys 只负责 SW：3 键布局按按住时长分辨 OK / BACK / 回主页。 */
+/* read_keys 只负责 SW：3 键布局按按住时长分辨 OK / BACK / 回主页。
+ *
+ * **遥控的 SW 也走这里，而且是电平不是事件。**
+ * 主机往共享内存写 sw_level（HID CMD_UI_SW 0x39），这里和物理按键
+ * 做 OR。这样：
+ *   - 页面底部那条按住进度条会真的动（lm_keys_hold 读的是电平）；
+ *   - OK / BACK / 回主页三档由 LUMEN 自己按时间判定，主机不猜阈值；
+ *   - 抖一下（按下几毫秒就松）也走和真按键完全一样的 12 ms 去抖。
+ * 以前遥控只推离散事件，板上没有"正在按住"这个状态，进度条恒为 0 ——
+ * 那就是"长按看不见动画条"的根因。 */
+
+/* 共享内存指针定义在文件后面的 mirror_publish 小节里，但 port_keys()
+ * 要用它读遥控 SW 电平，所以先声明一次。 */
+#ifdef HAVE_MIRROR_SHM
+static struct mshm_s *s_mirror_shm;
+#endif
 
 static uint8_t port_keys(void *ctx)
 {
+  uint8_t mask = 0;
+
   (void)ctx;
 
   if (enc_sw_pressed())
     {
-      return (uint8_t)LM_KEYBIT(LM_KEY_ENTER);
+      mask |= (uint8_t)LM_KEYBIT(LM_KEY_ENTER);
     }
 
-  return 0;
+#ifdef HAVE_MIRROR_SHM
+  if (s_mirror_shm != NULL && s_mirror_shm->sw_level)
+    {
+      mask |= (uint8_t)LM_KEYBIT(LM_KEY_ENTER);
+    }
+#endif
+
+  return mask;
 }
 
 /****************************************************************************
@@ -2034,7 +2058,7 @@ static void demo_tick(uint32_t now)
 
 static int s_mirror_fd = -1;
 static int s_mirror_off;
-static struct mshm_s *s_mirror_shm;
+/* s_mirror_shm 在上面 port_keys() 前已定义（那里要用它读遥控 SW 电平） */
 
 /* 每次进入 main 必须把这三样也复位：fd 是进程级资源，
  * 但 s_mirror_off 一旦被置 1，重启后的新一轮运行就再也不投屏了
