@@ -18,6 +18,7 @@
 #include "mirror_hid_proto.h"
 
 #include <windows.h>
+#include <cfgmgr32.h>
 #include <hidsdi.h>
 #include <setupapi.h>
 
@@ -43,7 +44,9 @@ char                s_closeDetail[128];
  * 每个 worker 记住自己那一代，对不上就退。 */
 volatile LONG       s_gen = 0;
 int                 s_failRounds = 0;   /* 连续"整轮一个报告都没拿到"的次数 */
-volatile LONG       s_wedged = 0;       /* 1 = 设备不应答，已停手 */
+volatile LONG       s_wedged = 0;       /* 1 = 设备不应答（正在/已经自愈） */
+volatile LONG       s_recoveries = 0;   /* 自动端口复位成功的次数 */
+volatile LONG       s_recovering = 0;   /* 1 = 正在做端口复位 */
 
 /* 统计与帧缓冲由 worker 线程写、UI 线程读，统一一把锁 */
 CRITICAL_SECTION    s_lock;
@@ -91,6 +94,85 @@ void ensure_lock(void)
     if (InterlockedCompareExchange(&s_lockInit, 1, 0) == 0) {
         InitializeCriticalSection(&s_lock);
     }
+}
+
+/* ===== 自动恢复：端口复位 =====
+ *
+ * 实测（nuttx-build/tools/wedge_evidence_2025-12-05.txt）：板子跑久了
+ * EP0 会停摆，设备却仍然枚举着。此时
+ *
+ *   - 重新打开 HID 句柄       无效（不是主机侧句柄的问题）
+ *   - SET_REPORT             也不行（整个 EP0 都停了）
+ *   - 串口 reboot            不行
+ *   - **USB 端口复位         有效**（内核 reset port，设备重新枚举）
+ *   - VBUS 断电             一定有效，但需要物理动作
+ *
+ * 所以采集线程一旦连续 3 轮一个报告都拿不到，就自己做端口复位，然后
+ * 重新打开设备继续收 —— 用户不需要知道这件事发生过，界面也不会停。
+ * 这条路径和无头测出来的结果完全一致（tools/soakrecover.exe：300 秒里
+ * 自愈 6 次，bad=0，每次都立刻恢复收帧）。
+ */
+static bool port_reset(void)
+{
+    DEVINST dn;
+    CONFIGRET cr;
+
+    cr = CM_Locate_DevNodeW(&dn, (DEVINSTID_W)L"USB\\VID_2E8A&PID_1090\\0101",
+                            CM_LOCATE_DEVNODE_NORMAL);
+    if (cr != CR_SUCCESS) return false;
+
+    CM_Disable_DevNode(dn, CM_DISABLE_UI_NOT_OK);
+    Sleep(2000);
+    cr = CM_Enable_DevNode(dn, 0);
+    return cr == CR_SUCCESS;
+}
+
+/* 只打开设备，不碰统计、不起线程。自愈路径要用它重新拿一个句柄。 */
+static HANDLE open_handle(void)
+{
+    GUID g;
+    HidD_GetHidGuid(&g);
+
+    HDEVINFO di = SetupDiGetClassDevsA(&g, nullptr, nullptr,
+                                       DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (di == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+
+    SP_DEVICE_INTERFACE_DATA ifc;
+    ifc.cbSize = sizeof(ifc);
+    HANDLE found = INVALID_HANDLE_VALUE;
+
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(di, nullptr, &g, i, &ifc); i++) {
+        DWORD req = 0;
+        SetupDiGetDeviceInterfaceDetailA(di, &ifc, nullptr, 0, &req, nullptr);
+
+        PSP_DEVICE_INTERFACE_DETAIL_DATA_A det =
+            (PSP_DEVICE_INTERFACE_DETAIL_DATA_A)malloc(req);
+        if (!det) continue;
+        det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
+
+        if (!SetupDiGetDeviceInterfaceDetailA(di, &ifc, det, req, nullptr, nullptr)) {
+            free(det);
+            continue;
+        }
+
+        HANDLE h = CreateFileA(det->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, 0, nullptr);
+        free(det);
+        if (h == INVALID_HANDLE_VALUE) continue;
+
+        HIDD_ATTRIBUTES a;
+        a.Size = sizeof(a);
+        if (HidD_GetAttributes(h, &a) && a.VendorID == RPFM_VID &&
+            a.ProductID == RPFM_PID) {
+            found = h;
+            break;
+        }
+        CloseHandle(h);
+    }
+
+    SetupDiDestroyDeviceInfoList(di);
+    return found;
 }
 
 /* TerminateThread 之后必须重建：被杀线程可能正停在 Enter/Leave 之间，
@@ -240,9 +322,55 @@ DWORD WINAPI poll_thread(LPVOID param)
          *
          * 那是固件侧的问题，主机这边唯一能做的是别再撞：否则界面会
          * 一直卡在 5 秒超时的节奏里，看起来像整个程序挂了。 */
-        if (s_failRounds >= 3 && !s_wedged) {
+        if (s_failRounds >= 3 && !s_recovering) {
+            /* **不再停手，改为自愈。**
+             *
+             * 以前这里直接 s_run = 0 收摊，用户看到"设备已停止应答，
+             * 请重新上电"。可是实测端口复位（内核 reset port）就能救回来
+             * （见上面 port_reset 的注释），而这一步完全是软件能做的。
+             *
+             * 采集线程自己做，UI 线程不受影响：界面顶上会短暂显示
+             * "正在恢复"，一般 3~6 秒后画面自己回来。
+             */
             InterlockedExchange(&s_wedged, 1);
-            InterlockedExchange(&s_run, 0);     /* 让 UI 侧看到"已停" */
+            InterlockedExchange(&s_recovering, 1);
+
+            int recovered = 0;
+
+            CloseHandle(h);
+            h = INVALID_HANDLE_VALUE;
+
+            if (port_reset()) {
+                Sleep(1200);
+
+                for (int k = 0; k < 6 && running(); k++) {
+                    h = open_handle();
+                    if (h != INVALID_HANDLE_VALUE) {
+                        unsigned char probe[65];
+                        memset(probe, 0, sizeof(probe));
+                        if (HidD_GetInputReport(h, probe, 65)) {
+                            recovered = 1;
+                            break;
+                        }
+                        CloseHandle(h);
+                        h = INVALID_HANDLE_VALUE;
+                    }
+                    Sleep(700);
+                }
+            }
+
+            if (recovered) {
+                InterlockedIncrement(&s_recoveries);
+                s_failRounds = 0;
+                InterlockedExchange(&s_wedged, 0);
+                InterlockedExchange(&s_recovering, 0);
+                reset_partial();
+                continue;               /* 用新句柄继续收 */
+            }
+
+            /* 复位也没救回来：这次真的停手，但是把话说清楚 */
+            InterlockedExchange(&s_recovering, 0);
+            InterlockedExchange(&s_run, 0);
             return 0;
         }
 
@@ -347,7 +475,7 @@ DWORD WINAPI poll_thread(LPVOID param)
      * 定时器精度也由这里还：Close() 不等我们（那是"点断开不卡 UI"的
      * 前提），所以它不敢提前降精度，否则我们还挂在一次超时里的时候
      * Sleep(2) 又变成 15.6 ms。 */
-    CloseHandle(h);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     if (self) CloseHandle(self);
     timeEndPeriod(1);
     return 0;
@@ -577,6 +705,16 @@ unsigned Timeouts()
 bool Wedged()
 {
     return InterlockedCompareExchange(&s_wedged, 1, 1) != 0;
+}
+
+bool Recovering()
+{
+    return InterlockedCompareExchange(&s_recovering, 1, 1) != 0;
+}
+
+unsigned Recoveries()
+{
+    return (unsigned)InterlockedCompareExchange(&s_recoveries, 0, 0);
 }
 
 bool HaveFrame()

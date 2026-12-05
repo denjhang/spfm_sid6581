@@ -1,0 +1,36 @@
+=== 卡死性质的实测判定（wedgediag + dualprobe，2026-12-05） ===
+
+[1] wedgediag：2ms 间隔 + 每 500 次插一帧按键，约 67 s / 21327 次后卡死
+    [WEDGE] at get #21327, 67.4 s, this call burned 5000 ms
+    [A] same handle retry : FAIL (5000 ms)      -> 不是"句柄要重开"
+    [B0..B2] reopen+GET : FAIL x3               -> 新句柄也救不回来
+    [C] SET_REPORT : "OK" 但耗时 5000 ms        -> OUT 方向同样被拖住
+    [D] serial 'ps' : 0 bytes                   -> 串口也不通
+    结论：不只是 EP0 IN 丢一次完成中断；整个 USB 通路都没了，
+          而且设备仍然枚举着（pnputil disable/enable 救不回来）。
+
+[2] dualprobe：从第一毫秒就同时握串口 + HID，每秒在串口敲回车
+    serial echo=0 miss=239（全程一个字节都没回）
+    HID: 65752 gets / 1217 frames / 240 s 全程正常，然后超时结束
+    结论：串口这一路在**任何时刻**都没回显 —— 说明之前"串口能当见证"
+          这个假设不成立（DTR/console 抢占问题），不能用它判活着。
+          但它也证明：HID 单独跑 240 s 不卡（65752 次，0 失败）。
+
+[3] soak：342~370 次/s 连跑 20000 次（58 s）通过
+    -> 单纯高频 GET_REPORT 不卡。卡死必须**混入 SET_REPORT**。
+
+[4] 关键推论：设备仍然枚举、disable/enable（端口复位）无效、
+    只有 VBUS 断电重上电才恢复 => 设备侧 USB 中断处理已经不再推进，
+    或者 ISR 卡死在某个循环里（中断被关掉，所以任何后续中断都进不来）。
+
+代码里有一个正好符合的位置：
+    rp23xx_usbinterrupt():
+        while (rp23xx_usbintr_buffstat(priv));      <-- 无上界
+    rp23xx_usbintr_buffstat() 每次重新读 BUFF_STATUS，只要有任何一个
+    位清不掉就永远返回 true。RP2350 寄存器手册对 BUFF_STATUS 的原话是
+    "clearing the buffer status bit may instantly re set it on the next
+     clock cycle"（双缓冲两次完成）。一旦某位清不掉 =>
+     ISR 里死循环、IRQ 一直关着 => USB 全死、串口全死、CPU 别的活也停、
+     端口复位（中断）也进不来、只有断电才恢复。
+
+    这和全部实测现象吻合，是本次要修的目标。

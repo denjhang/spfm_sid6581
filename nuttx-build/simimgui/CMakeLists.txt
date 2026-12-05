@@ -152,6 +152,8 @@ target_link_libraries(OledSimulator PRIVATE
     d3dcompiler
     dwmapi
     winmm
+    cfgmgr32
+    setupapi
     gdi32
     comdlg32
     ole32

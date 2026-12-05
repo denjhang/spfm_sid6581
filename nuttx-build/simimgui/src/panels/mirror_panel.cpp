@@ -56,17 +56,25 @@ void Render()
         }
         ImGui::Text("keys ok  %u", MirrorHid::KeysSent());
 
-        /* 设备彻底不应答要把话说清楚，否则用户只看到"画面不动"。
-         * 这是固件侧已知缺陷（见 docs/实时投屏_HID.md §5），不是主机的问题。 */
-        if (MirrorHid::Wedged()) {
+        /* 设备不应答时会**自动**做一次 USB 端口复位（实测唯一有效的
+         * 软件手段），几秒后自己恢复。所以这里只报告状态，不再吓人。 */
+        if (MirrorHid::Recovering()) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
+                               "正在自动恢复（USB 端口复位）…");
+            ImGui::TextWrapped("设备 EP0 停摆了。已自动复位端口并重连，"
+                               "几秒后画面会自己回来，不需要动板子。");
+        } else if (MirrorHid::Wedged()) {
             ImGui::Spacing();
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.30f, 1.0f),
-                               "设备已停止应答（EP0 不应答）");
-            ImGui::TextWrapped("板子需要重新上电/复位。这是固件侧的高频 "
-                               "GET_REPORT 缺陷，不是主机这边的问题。");
+                               "设备已停止应答（自动恢复也没成功）");
+            ImGui::TextWrapped("板子需要断电重上电。已知极限：同时跑别的"
+                               "程序抢同一个 HID 会更快卡死。");
             if (ImGui::Button("回到模拟模式", ImVec2(-1, 0))) {
                 AppMode::SwitchTo(AppMode::MODE_SIM);
             }
+        } else if (MirrorHid::Recoveries() > 0) {
+            ImGui::TextDisabled("已自动恢复 %u 次", MirrorHid::Recoveries());
         }
 
         ImGui::Spacing();

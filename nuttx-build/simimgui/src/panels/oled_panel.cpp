@@ -201,11 +201,15 @@ void OledPanel::Render()
                             MirrorHid::BadChunks(), MirrorHid::Incomplete(),
                             MirrorHid::Fails());
         ImGui::Spacing();
+        if (MirrorHid::Recovering()) {
+            ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
+                               "正在自动恢复：设备 EP0 停摆，已复位端口重连…");
+            return;
+        }
         if (MirrorHid::Wedged()) {
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.30f, 1.0f),
                                "设备已停止应答 —— 板子需要重新上电/复位");
-            ImGui::TextWrapped("固件侧已知缺陷：高频 GET_REPORT 打一段时间后 "
-                               "EP0 不应答，重新打开句柄也没用。");
+            ImGui::TextWrapped("已尝试自动端口复位但没恢复。");
             return;
         }
         if (MirrorHid::Fails() > 0 && MirrorHid::Frames() == 0) {
