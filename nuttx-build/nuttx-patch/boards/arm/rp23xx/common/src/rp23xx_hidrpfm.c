@@ -383,23 +383,20 @@ static int rpfm_rxreport(FAR const uint8_t *buf, size_t len)
 }
 
 /****************************************************************************
- * Name: rpfm_getreport
+ * Name: rpfm_frame_head
  *
  * Description:
- *   Host asked for the uplink frame.  Task context.
+ *   Fill bytes 0..7 (seq / status / queue depth / tick) and 12..19 (the
+ *   diagnostic counters).  Bytes 8..11 are cleared so nothing here can be
+ *   mistaken for the file-transfer magic 0xF1,0xF2.
+ *
+ *   Shared by rpfm_getreport() (EP0) and rpfm_stream() (interrupt IN).
  *
  ****************************************************************************/
 
-static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
+static void rpfm_frame_head(FAR uint8_t *buf)
 {
   uint32_t used;
-
-  if (maxlen < RPFM_FRAME_SIZE)
-    {
-      return -EINVAL;
-    }
-
-  memset(buf, 0, RPFM_FRAME_SIZE);
 
   used = rpfm_used();
   if (used > (RPFM_MAX_EVENTS * 3 / 4))
@@ -421,25 +418,108 @@ static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
   buf[6] = (uint8_t)((g_tick >> 16) & 0xff);
   buf[7] = (uint8_t)((g_tick >> 24) & 0xff);
 
+  buf[8]  = 0;
+  buf[9]  = 0;
+  buf[10] = 0;
+  buf[11] = 0;
+
+  buf[12] = (uint8_t)(g_writes & 0xff);
+  buf[13] = (uint8_t)((g_writes >> 8) & 0xff);
+  buf[14] = (uint8_t)((g_writes >> 16) & 0xff);
+  buf[15] = (uint8_t)((g_writes >> 24) & 0xff);
+
+  buf[16] = (uint8_t)(g_dropped & 0xff);
+  buf[17] = (uint8_t)((g_dropped >> 8) & 0xff);
+  buf[18] = (uint8_t)((g_dropped >> 16) & 0xff);
+  buf[19] = (uint8_t)((g_dropped >> 24) & 0xff);
+}
+
+/****************************************************************************
+ * Name: rpfm_frame_pop_chunk
+ *
+ * Description:
+ *   Move one mirror chunk out of the shared-memory ring into buf[20..].
+ *   Returns 1 when a chunk was moved, 0 when the ring is empty.
+ *
+ ****************************************************************************/
+
+static int rpfm_frame_pop_chunk(FAR uint8_t *buf)
+{
+  FAR struct mshm_s *shm = mirror_shm_get();
+  FAR struct mshm_chunk_s *c;
+  uint32_t head;
+  uint32_t tail;
+  uint8_t  n;
+
+  if (shm == NULL || !shm->consumer_run)
+    {
+      return 0;
+    }
+
+  head = shm->ring_head;
+  tail = shm->ring_tail;
+
+  if (head == tail)
+    {
+      return 0;
+    }
+
+  c = &shm->ring[tail & (MSHM_RING_SLOTS - 1)];
+  n = c->len;
+
+  /* 环里存的就是拼好的 payload（含 'M','R' 头），这里只搬 */
+
+  if (n > 0 && n <= MSHM_PAYLOAD_MAX)
+    {
+      memcpy(&buf[20], c->payload, n);
+    }
+
+  shm->ring_tail = tail + 1;
+  shm->chunks_out++;
+
+  return 1;
+}
+
+/****************************************************************************
+ * Name: rpfm_getreport
+ *
+ * Description:
+ *   Host asked for the uplink frame.  Task context (EP0).
+ *
+ *   指令/回执通道。频率由主机决定，人按一下才有一次，所以这条路留在
+ *   EP0 上完全够用 —— 反倒是把投屏数据也走这条路才是真问题（见
+ *   rpfm_stream）。
+ *
+ ****************************************************************************/
+
+static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
+{
+  uint8_t rseq;
+  int     fs_pending;
+
+  if (maxlen < RPFM_FRAME_SIZE)
+    {
+      return -EINVAL;
+    }
+
+  memset(buf, 0, RPFM_FRAME_SIZE);
+  rpfm_frame_head(buf);
+
   /* Bytes 8 on are shared: a pending file-transfer reply owns them as
    * [8]'F' [9]'S' [10]version [11]status [12..15]value [16..19]aux
    * [20..63]payload.  When nothing is pending, bytes 8..11 must not be left
    * holding something that happens to look like the magic - the host treats
-   * 0xF1,0xF2 at 8..9 as "this reply is mine".  So the diagnostic counters
-   * move to 12..19 and 8..11 are cleared.
+   * 0xF1,0xF2 at 8..9 as "this reply is mine".
    */
-
-  uint8_t rseq;
-  int     fs_pending;
 
   fs_pending = (rp23xx_fscmd_fill_reply(buf + 8, RPFM_FRAME_SIZE - 8, &rseq) != 0);
 
   if (!fs_pending)
     {
-      buf[8]  = 0;
-      buf[9]  = 0;
-      buf[10] = 0;
-      buf[11] = 0;
+      /* 回执没占用，把计数器写回去（head 已经写过一遍，这里是无害的重写，
+       * 留着是为了保证 fill_reply 返回 0 时一个字节都没动过这个前提不被
+       * 将来的实现改动破坏）。
+       */
 
       buf[12] = (uint8_t)(g_writes & 0xff);
       buf[13] = (uint8_t)((g_writes >> 8) & 0xff);
@@ -451,7 +531,6 @@ static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
       buf[18] = (uint8_t)((g_dropped >> 16) & 0xff);
       buf[19] = (uint8_t)((g_dropped >> 24) & 0xff);
     }
-
   else
     {
       /* The FS reply belongs to its own request, which is not necessarily
@@ -468,9 +547,6 @@ static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
    * 这一段的开关完全由 mirror.elf 控制：它不跑就不往环里写，
    * 这里弹出的就是"环空"，payload 保持全 0，主机看到没有 'M','R' 就知道没开。
    *
-   * 为什么在这里做而不是 app 直接写 HID：getreport 在 EP0 中断里，
-   * 只有它能回答 GET_REPORT。app 只能准备数据。
-   *
    * **只在 fs_pending == 0 时才填。** 这两个通道的字节范围是重叠的：
    *
    *   8..63   文件传输回执（fscmd 用满 56 字节）
@@ -485,30 +561,39 @@ static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
    */
 
   if (!fs_pending)
-  {
-    FAR struct mshm_s *shm = mirror_shm_get();
+    {
+      (void)rpfm_frame_pop_chunk(buf);
+    }
 
-    if (shm != NULL && shm->consumer_run)
-      {
-        uint32_t head = shm->ring_head;
-        uint32_t tail = shm->ring_tail;
+  return RPFM_FRAME_SIZE;
+}
 
-        if (head != tail)
-          {
-            FAR struct mshm_chunk_s *c = &shm->ring[tail & (MSHM_RING_SLOTS - 1)];
-            uint8_t n = c->len;
+/****************************************************************************
+ * Name: rpfm_stream
+ *
+ * Description:
+ *   中断 IN 的连续上行。**中断上下文**（HID 中断 IN 的完成回调）。
+ *
+ *   只送状态 + 投屏 chunk，**绝不碰文件传输回执** —— 回执必须留在 EP0，
+ *   因为那是 rpfm_fs 等的那条路，两条路混在一起会丢命令。
+ *
+ *   永远返回 RPFM_FRAME_SIZE（64），哪怕这一拍环是空的。端点只有拿到
+ *   一份新提交才会继续转：返回 0 会让上行永久停住，那比发空帧糟得多。
+ *   空拍的 payload 全 0，主机看 20..21 不是 'M','R' 就知道没数据。
+ *
+ ****************************************************************************/
 
-            /* 环里存的就是拼好的 payload（含 'M','R' 头），这里只搬 */
-            if (n > 0 && n <= MSHM_PAYLOAD_MAX)
-              {
-                memcpy(&buf[20], c->payload, n);
-              }
+static ssize_t rpfm_stream(FAR uint8_t *buf, size_t maxlen)
+{
+  if (maxlen < RPFM_FRAME_SIZE)
+    {
+      return -EINVAL;
+    }
 
-            shm->ring_tail = tail + 1;
-            shm->chunks_out++;
-          }
-      }
-  }
+  memset(buf, 0, RPFM_FRAME_SIZE);
+  rpfm_frame_head(buf);
+
+  (void)rpfm_frame_pop_chunk(buf);
 
   return RPFM_FRAME_SIZE;
 }
@@ -559,8 +644,9 @@ int rp23xx_hidrpfm_initialize(void)
 {
   static const struct hiddev_ops_s ops =
   {
-    rpfm_rxreport,
-    rpfm_getreport,
+    rpfm_rxreport,   /* SET_REPORT，EP0，低频 */
+    rpfm_getreport,  /* GET_REPORT，EP0，低频（命令/回执探针） */
+    rpfm_stream,     /* 中断 IN，连续流：状态 + 投屏 chunk */
     rpfm_configured,
   };
 

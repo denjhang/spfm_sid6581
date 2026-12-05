@@ -75,6 +75,31 @@ volatile LONG       s_watchRun = 0;     /* 看门狗是否在跑 */
 volatile LONG       s_watchKicks = 0;   /* 看门狗踢/重启了多少次 */
 volatile LONG       s_watchRestart = 0; /* 1 = 这次 Open 是看门狗发起的 */
 
+/* ===== 上行通道：中断 IN 还是 EP0 =====
+ *
+ * 2026-12-05 定型：投屏数据必须走**中断 IN**（`ReadFile`），不能走
+ * `HidD_GetInputReport`（EP0 控制传输）。
+ *
+ * 实测证据（干净板子、每次断电重枚举、只发 GET、连 mirror 都删掉让
+ * chunk 环恒空）：
+ *
+ *   342 次/s → 卡在 26,426 次 / 92 秒
+ *    92 次/s → 卡在  4,478 次 / 63 秒
+ *    20 次/s → 5,908 次跑满 300 秒不卡
+ *
+ * 也就是说卡死的是 **EP0 控制传输本身**，与 chunk 数据、与遥控 SET 都
+ * 无关 —— 用户看到的"只能操作 5 秒"就是它。固件侧现在把状态 + chunk
+ * 放在中断 IN 上连续送（`hiddev_push_report` → `rpfm_stream`），EP0 只
+ * 承担频率极低的 SET_REPORT / GET_REPORT。
+ *
+ * 兼容性：老固件的中断 IN 端点从来没武装过，`ReadFile` 会永远等不到
+ * 数据。所以这里先试中断 IN，连续超时若干次就退回 GET_REPORT ——
+ * 新固件走新路，老固件照旧能看（只是照样会卡）。 */
+enum { UPLINK_PROBE = 0, UPLINK_INTR = 1, UPLINK_EP0 = 2 };
+volatile LONG       s_uplink = UPLINK_PROBE;
+volatile LONG       s_intrFails = 0;    /* 中断 IN 连续拿不到数据的次数 */
+volatile unsigned   s_intrReports = 0;
+
 DWORD WINAPI watchdog_thread(LPVOID);
 
 /* 统计与帧缓冲由 worker 线程写、UI 线程读，统一一把锁 */
@@ -176,8 +201,12 @@ static bool port_reset(void)
     return cr == CR_SUCCESS;
 }
 
-/* 只打开设备，不碰统计、不起线程。自愈路径要用它重新拿一个句柄。 */
-static HANDLE open_handle(void)
+/* 只打开设备，不碰统计、不起线程。自愈路径要用它重新拿一个句柄。
+ *
+ * overlapped = true 时带 FILE_FLAG_OVERLAPPED：中断 IN 的 ReadFile 必须
+ * 用这种句柄，否则设备没数据时 ReadFile 会**阻塞到有数据为止**，采集
+ * 线程就没法响应 Close()。 */
+static HANDLE open_handle_ex(bool overlapped)
 {
     GUID g;
     HidD_GetHidGuid(&g);
@@ -206,7 +235,8 @@ static HANDLE open_handle(void)
 
         HANDLE h = CreateFileA(det->DevicePath, GENERIC_READ | GENERIC_WRITE,
                                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               nullptr, OPEN_EXISTING, 0, nullptr);
+                               nullptr, OPEN_EXISTING,
+                               overlapped ? FILE_FLAG_OVERLAPPED : 0, nullptr);
         free(det);
         if (h == INVALID_HANDLE_VALUE) continue;
 
@@ -222,6 +252,11 @@ static HANDLE open_handle(void)
 
     SetupDiDestroyDeviceInfoList(di);
     return found;
+}
+
+static HANDLE open_handle(void)
+{
+    return open_handle_ex(false);
 }
 
 /* TerminateThread 之后必须重建：被杀线程可能正停在 Enter/Leave 之间，
@@ -352,7 +387,7 @@ void flush_sw(HANDLE h)
     s_swSent++;
 }
 
-/* 一次 GET_REPORT，返回 true 表示拿到了报告。
+/* 一次 GET_REPORT（EP0），返回 true 表示拿到了报告。
  *
  * **绝不在这里拿 s_lock**：这是唯一会阻塞几秒的调用（设备不回话时
  * Windows 的 HID 控制传输要等超时）。如果它持着锁，UI 线程就会跟着卡。
@@ -373,6 +408,62 @@ bool get_once(HANDLE h, unsigned char *rbuf)
         return false;
     }
     return true;
+}
+
+/* 一次中断 IN 读取（新固件的上行）。
+ *
+ * 和 get_once 的区别是**它不经过 EP0**：设备按 bInterval 主动把报告推到
+ * 端点上，主机只是取走。所以这里没有 5 秒超时那种灾难，只有"这一拍没
+ * 数据"。用 overlapped + 事件等一个有限的时间，超时就取消，绝不无限阻塞。
+ *
+ * 读句柄必须是用 FILE_FLAG_OVERLAPPED 打开的（open_read_handle）。
+ *
+ * 布局：ReadFile 给的是**不含 report id** 的 64 字节报告，而调用方
+ * （以及 EP0 那条路）都按 "rbuf[0] = report id, 数据从 rbuf+1 开始"
+ * 解析，所以这里数据放到 rbuf+1，rbuf[0] 补 0。
+ *
+ * 返回 1 = 拿到一份，0 = 这一拍没有（超时/取消），-1 = 句柄级错误。 */
+int read_once(HANDLE hr, HANDLE ev, unsigned char *rbuf, DWORD timeoutMs)
+{
+    OVERLAPPED ov;
+    DWORD got = 0;
+    BOOL ok;
+
+    memset(&ov, 0, sizeof(ov));
+    ov.hEvent = ev;
+    ResetEvent(ev);
+
+    memset(rbuf, 0, 65);
+
+    /* **必须读 65 字节**，不是 64。
+     *
+     * HID 的 InputReportByteLength 含 1 字节 report ID，驱动要求请求长度
+     * 正好等于它；少一字节 ReadFile 直接失败（GetLastError()=1784
+     * ERROR_INVALID_USER_BUFFER），一个字节都收不到。踩过一次。
+     *
+     * 读回来的 rbuf[0] 是 report ID（本设备恒 0），后面 64 字节才是报告 ——
+     * 和 EP0 那条路的布局完全一致，所以解析代码不用分叉。 */
+    ok = ReadFile(hr, rbuf, 65, &got, &ov);
+    if (!ok) {
+        DWORD e = GetLastError();
+        if (e != ERROR_IO_PENDING) {
+            return -1;
+        }
+
+        DWORD w = WaitForSingleObject(ev, timeoutMs);
+        if (w != WAIT_OBJECT_0) {
+            CancelIo(hr);
+            WaitForSingleObject(ev, 1000);
+            return 0;
+        }
+
+        if (!GetOverlappedResult(hr, &ov, &got, FALSE)) {
+            return -1;
+        }
+    }
+
+    if (got == 0) return 0;            /* 0 长度 = 这一拍没有内容 */
+    return 1;
 }
 
 /* worker 线程：不停地收，收到的整帧落进 s_fb。
@@ -480,6 +571,48 @@ DWORD WINAPI watchdog_thread(LPVOID)
     return 0;
 }
 
+/* 取一份上行报告。三态：
+ *
+ *   1  拿到了
+ *   0  这一拍没有（中断 IN 空一拍，不算失败）
+ *  -1  失败（真出错 / 老固件的 EP0 超时）
+ *
+ * 优先中断 IN。连续 kIntrGiveUp 拍一个字节都没有，就判定这块板子的
+ * 固件还是老的（端点没武装），退回 EP0 —— 老固件至少还能用，只是照样
+ * 会卡；新固件一上来第一拍就能拿到。 */
+int fetch_report(HANDLE h, HANDLE hr, HANDLE ev, unsigned char *rbuf)
+{
+    if (InterlockedCompareExchange(&s_uplink, 1, 1) != UPLINK_EP0 &&
+        hr != INVALID_HANDLE_VALUE) {
+        int r = read_once(hr, ev, rbuf, 200);
+
+        if (r > 0) {
+            s_intrFails = 0;
+            s_intrReports++;
+
+            if (InterlockedCompareExchange(&s_uplink, UPLINK_INTR, UPLINK_INTR)
+                == UPLINK_PROBE) {
+                InterlockedExchange(&s_uplink, UPLINK_INTR);
+                LogFile::Line("uplink: 中断 IN 已通（bInterval=1ms，不再走 EP0）");
+            }
+            return 1;
+        }
+
+        if (r == 0) {
+            if (++s_intrFails < 8) {
+                return 0;
+            }
+
+            /* 8 × 200 ms 都没有一个字节：这块板子的中断 IN 没被武装，
+             * 也就是老固件。退回 EP0，行为和 v1.14 完全一样。 */
+            InterlockedExchange(&s_uplink, UPLINK_EP0);
+            LogFile::Line("uplink: 中断 IN 无数据（老固件？）→ 退回 EP0");
+        }
+    }
+
+    return get_once(h, rbuf) ? 1 : -1;
+}
+
 DWORD WINAPI poll_thread(LPVOID param)
 {
     WorkerArg *wa = (WorkerArg *)param;
@@ -488,6 +621,17 @@ DWORD WINAPI poll_thread(LPVOID param)
     delete wa;
 
     unsigned char rbuf[65];
+
+    /* 中断 IN 的读句柄必须是 overlapped 的（见 open_handle_ex），
+     * 否则设备这一拍没数据时 ReadFile 会把线程按在那里，Close 就等不到
+     * 它退出。写（SET_REPORT）仍用原来那个非 overlapped 的 h。 */
+    HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+    HANDLE hr = open_handle_ex(true);
+
+    if (hr == INVALID_HANDLE_VALUE || ev == NULL) {
+        InterlockedExchange(&s_uplink, UPLINK_EP0);
+        LogFile::Line("uplink: 打不开 overlapped 句柄，走 EP0");
+    }
 
     HANDLE self = NULL;
     DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
@@ -503,7 +647,11 @@ DWORD WINAPI poll_thread(LPVOID param)
 
     InterlockedExchange(&s_progressTick, (LONG)GetTickCount());
 
-    while (running()) {        int gets = s_getsPerPoll;
+    while (running()) {
+        /* 中断 IN 模式下不用 GetsPerPoll：read_once 自己有 200 ms 超时，
+         * 设备有数据就返回，天然跟着设备的 bInterval 走。 */
+        int gets = (InterlockedCompareExchange(&s_uplink, 1, 1) == UPLINK_INTR)
+                       ? 1 : s_getsPerPoll;
         int done = 0;
 
         /* 先发按键再收帧：两者都在这一个线程里，永远串行。
@@ -537,6 +685,11 @@ DWORD WINAPI poll_thread(LPVOID param)
             CloseHandle(h);
             h = INVALID_HANDLE_VALUE;
 
+            if (hr != INVALID_HANDLE_VALUE) {
+                CloseHandle(hr);
+                hr = INVALID_HANDLE_VALUE;
+            }
+
             if (port_reset()) {
                 Sleep(1200);
 
@@ -553,6 +706,14 @@ DWORD WINAPI poll_thread(LPVOID param)
                         h = INVALID_HANDLE_VALUE;
                     }
                     Sleep(700);
+                }
+
+                /* 中断 IN 的句柄要在重新枚举之后单独再开一次 —— 它绑的是
+                 * 旧的接口实例，端口复位之后就失效了。 */
+                if (recovered) {
+                    hr = open_handle_ex(true);
+                    InterlockedExchange(&s_uplink, UPLINK_PROBE);
+                    s_intrFails = 0;
                 }
             }
 
@@ -572,36 +733,33 @@ DWORD WINAPI poll_thread(LPVOID param)
         }
 
         for (int k = 0; k < gets && running(); k++) {
-            /* **每一次取样之前都必须让出 2 ms。**
+            /* **EP0 模式下每次取样前必须让出 2 ms。**
              *
              * 这里原来是 `if (k && (k & 15) == 0) Sleep(2)` —— 一轮只取
              * 8 次（GetsPerPoll 默认 8），k 永远到不了 16，于是**一次都
              * 没睡**。整轮 8 次 GET_REPORT 背靠背打出去，下一轮紧接着
-             * 又来，实际就是无节流连打。
+             * 又来，实际就是无节流连打。后果就是 EP0 楔死。
              *
-             * 后果和 e2e.c 注释里写的一模一样：连续十来次之后板子 EP0
-             * 开始回 ERROR_SEM_TIMEOUT，然后再也不应答。这就是"GUI 投屏
-             * 模式跑一会儿就坏、只能断电"的**真正原因**，不是固件的锅
-             * —— e2e 每轮都 Sleep(2)，连跑几十分钟 0 失败。
-             *
-             * 每轮取几次（GetsPerPoll）可以调，但**每次取样之间那 2 ms
-             * 不能省**。Open 里的 timeBeginPeriod(1) 也是必须的，否则
-             * Sleep(2) 会睡成 15.6 ms。 */
-            /* **原始注释已过时，保留结论：每次取样之间那 2 ms 不能省。**
-             *
-             * 之前这里写"每 16 次让一次"，实际 `(k & 15) == 0` 在
-             * GetsPerPoll=8 时恒假 —— 一次都没睡，等于无节流连打。
-             * 已改为每次取样前都 Sleep(2)。真正让设备停摆的是别的
-             * （见上面 port_reset 的注释与 docs/投屏卡死_自动恢复.md），
-             * 但节流本身仍然必须保留。 */
-            Sleep(2);
+             * 中断 IN 模式不需要这个节流：read_once 自己带 200 ms 超时，
+             * 设备没数据时它就在那儿等，本来就是"按设备节奏"。 */
+            int got;
 
-            if (!get_once(h, rbuf)) {
+            if (InterlockedCompareExchange(&s_uplink, 1, 1) != UPLINK_INTR) {
+                Sleep(2);
+            }
+
+            got = fetch_report(h, hr, ev, rbuf);
+            if (got < 0) {
                 /* 失败就退一步：设备不应答时不要连着撞 8 次，
                  * 每次都是一整个超时窗口。 */
                 s_failRounds++;
                 Sleep(20);
                 break;
+            }
+
+            if (got == 0) {
+                /* 中断 IN 空一拍：没数据，但设备活着 —— 不算失败。 */
+                continue;
             }
 
             /* 拿到一个报告就把"连续失败轮数"清零 —— 只要还有数据在来，
@@ -663,15 +821,21 @@ DWORD WINAPI poll_thread(LPVOID param)
         }
 
         snprintf(s_statusTmp, sizeof(s_statusTmp),
-                 "HID 2E8A:1090  ·  %u frames  ·  %u chunks  ·  %u bad  ·  %u half",
+                 "HID 2E8A:1090  ·  %s  ·  %u frames  ·  %u chunks  ·  %u bad  ·  %u half",
+                 InterlockedCompareExchange(&s_uplink, 1, 1) == UPLINK_INTR
+                     ? "INTR" : "EP0",
                  s_frames, s_chunks, s_bad, s_incomplete);
 
         EnterCriticalSection(&s_lock);
         memcpy(s_status, s_statusTmp, sizeof(s_status));
         LeaveCriticalSection(&s_lock);
 
-        /* 收齐了一帧就不睡：下一帧可能已经在设备里等着 */
-        if (done == 0) Sleep(2);
+        /* 中断 IN 模式不睡：设备每 1 ms 推一份，Sleep 只会把读数留给
+         * 驱动的队列，反而丢帧。EP0 模式仍然要那 2 ms 节流。 */
+        if (done == 0 &&
+            InterlockedCompareExchange(&s_uplink, 1, 1) != UPLINK_INTR) {
+            Sleep(2);
+        }
     }
 
     /* 自己收尾：设备句柄是参数传进来的，线程句柄是自己复制的那份。
@@ -689,6 +853,8 @@ DWORD WINAPI poll_thread(LPVOID param)
         flush_sw(h);
         CloseHandle(h);
     }
+    if (hr != INVALID_HANDLE_VALUE) CloseHandle(hr);
+    if (ev != NULL) CloseHandle(ev);
     if (self) CloseHandle(self);
     timeEndPeriod(1);
     return 0;
@@ -765,6 +931,12 @@ bool Open(std::string *err)
             s_handle = h;
             s_failRounds = 0;
             InterlockedExchange(&s_wedged, 0);
+
+            /* 每次连接都重新探测上行通道：不知道这块板子刷的是新固件还是
+             * 老的，让 fetch_report 用实际数据说话。 */
+            InterlockedExchange(&s_uplink, UPLINK_PROBE);
+            s_intrFails = 0;
+            s_intrReports = 0;
 
             InterlockedExchange(&s_run, 1);
             InterlockedIncrement(&s_gen);

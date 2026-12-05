@@ -85,7 +85,13 @@
  */
 
 #define HIDDEV_VERSION          0x0111
-#define HIDDEV_BINTERVAL        5
+/* 1 ms，不是原来那个 5 ms。RPFM-UPLINK-IN-ENDPOINT
+ *
+ * 上行现在走中断 IN：主机的读速率就是 bInterval。
+ *   5 ms ⇒ 200 份/s ⇒ 54 chunk 一帧 ⇒ 只有 3.7 屏/s（比原来还慢）
+ *   1 ms ⇒ 1000/s   ⇒ 约 18 屏/s
+ * 全速设备的中断端点允许 1 ms。 */
+#define HIDDEV_BINTERVAL        1
 
 /****************************************************************************
  * Private Data

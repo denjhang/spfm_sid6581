@@ -123,6 +123,17 @@ struct hiddev_dev_s
 
   volatile bool               deferred;
 
+  /* ==== RPFM-UPLINK-IN-ENDPOINT ==== 
+   * 
+   * 上行现在走中断 IN，不经过 EP0。EP0 只留给 SET_REPORT / GET_REPORT
+   * 这类低频控制传输 —— 这块板子的 EP0 在 4.5k~26k 次之后会丢完成
+   * 中断，之后每次都要等满 5 秒超时（实测 2026-12-05）。
+   */
+
+  FAR struct usbdev_req_s    *epinreq;   /* 中断 IN 上行的 request */
+  volatile bool               inbusy;    /* 有一份报告还没被主机取走 */
+  volatile bool               instream;  /* 正在连续送 */
+
   uint8_t                     config;
   uint8_t                     idle;
   uint8_t                     protocol;
@@ -153,6 +164,9 @@ static int  hiddev_setconfig(FAR struct hiddev_dev_s *priv, uint8_t config);
 static void hiddev_resetconfig(FAR struct hiddev_dev_s *priv);
 static void hiddev_ep0incomplete(FAR struct usbdev_ep_s *ep,
                                  FAR struct usbdev_req_s *req);
+static void hiddev_epincomplete(FAR struct usbdev_ep_s *ep,
+                                FAR struct usbdev_req_s *req);
+static int  hiddev_instream_submit(FAR struct hiddev_dev_s *priv);
 
 /****************************************************************************
  * Private Data
@@ -214,7 +228,10 @@ static int hiddev_epconfigure(FAR struct usbdev_ep_s *ep)
   epdesc.attr            = USB_EP_ATTR_XFER_INT;
   epdesc.mxpacketsize[0] = LSBYTE(HIDDEV_BUFSIZE);
   epdesc.mxpacketsize[1] = MSBYTE(HIDDEV_BUFSIZE);
-  epdesc.interval        = 5;
+  /* 曾经写死 5（ms）。上行搬到中断 IN 之后，这个值就是主机取报告的
+   * 节奏：5 ms ⇒ 200 份/s ⇒ 54 chunk 一帧 ⇒ 只有 3.7 屏/s。
+   * 全速设备的中断端点允许 1 ms，改回 1。 */
+  epdesc.interval        = 1;
 
   return EP_CONFIGURE(ep, &epdesc, true);
 }
@@ -225,6 +242,14 @@ static int hiddev_epconfigure(FAR struct usbdev_ep_s *ep)
 
 static void hiddev_resetconfig(FAR struct hiddev_dev_s *priv)
 {
+  /* 先停流再 EP_DISABLE：取消一个在飞的中断 IN 请求会触发完成回调，
+   * 那时候 instream 必须已经是 false，否则回调还会想续下一份。
+   * inbusy 一起清，避免旧请求的完成事件把新状态带歪。
+   */
+
+  priv->instream = false;
+  priv->inbusy   = false;
+
   if (priv->epintin != NULL)
     {
       EP_DISABLE(priv->epintin);
@@ -270,11 +295,28 @@ static int hiddev_setconfig(FAR struct hiddev_dev_s *priv, uint8_t config)
       return ret;
     }
 
-  priv->config = config;
+  priv->config   = config;
+  priv->instream = false;
+
+  /* 起流。stream() 为 NULL 的类（没有任何连续上行数据）就什么都不做，
+   * 行为与原版完全一致。
+   *
+   * 注意顺序：先 configured(true) 让应用把数据准备好，再武装端点。
+   */
 
   if (g_hiddev_ops != NULL && g_hiddev_ops->configured != NULL)
     {
       g_hiddev_ops->configured(true);
+    }
+
+  if (g_hiddev_ops != NULL && g_hiddev_ops->stream != NULL &&
+      priv->epinreq != NULL)
+    {
+      priv->instream = true;
+      if (hiddev_instream_submit(priv) < 0)
+        {
+          priv->instream = false;
+        }
     }
 
   return OK;
@@ -324,6 +366,25 @@ static int hiddev_bind(FAR struct usbdevclass_driver_s *driver,
     }
 
   priv->epintin->priv = priv;
+
+  /* 中断 IN 上行的 request（RPFM-UPLINK-IN-ENDPOINT）。
+   *
+   * 不是致命错误：没有它照样能用 GET_REPORT，只是 EP0 会被打满然后
+   * 停摆。所以失败了只警告，不 return。
+   */
+
+  priv->epinreq = usbdev_allocreq(priv->epintin, HIDDEV_BUFSIZE);
+  if (priv->epinreq != NULL)
+    {
+      priv->epinreq->callback = hiddev_epincomplete;
+    }
+  else
+    {
+      uerr("WARNING: no interrupt IN request; uplink stays on EP0\n");
+    }
+
+  priv->inbusy   = false;
+  priv->instream = false;
   g_hiddev_priv       = priv;
   return OK;
 }
@@ -339,6 +400,12 @@ static void hiddev_unbind(FAR struct usbdevclass_driver_s *driver,
     ((FAR struct hiddev_driver_s *)driver)->dev;
 
   hiddev_resetconfig(priv);
+
+  if (priv->epinreq != NULL)
+    {
+      usbdev_freereq(priv->epintin, priv->epinreq);
+      priv->epinreq = NULL;
+    }
 
   if (priv->epintin != NULL)
     {
@@ -638,6 +705,89 @@ static int hiddev_setup(FAR struct usbdevclass_driver_s *driver,
 /****************************************************************************
  * Public Functions
  ****************************************************************************/
+
+/****************************************************************************
+ * Name: hiddev_instream_submit
+ *
+ * Description:
+ *   向 ops->stream() 要一份报告，提交到中断 IN。
+ *
+ *   调用者保证 inbusy 已经是 false。中断和任务上下文都能跑：
+ *   stream() 本身必须是中断安全的（板上实现只做 memcpy + 读共享内存）。
+ *
+ *   stream() 返回 0 表示这一拍没有内容 —— 那就先不提交，等下一次完成
+ *   回调再要。返回负值同样只是跳过这一拍。
+ *
+ ****************************************************************************/
+
+static int hiddev_instream_submit(FAR struct hiddev_dev_s *priv)
+{
+  ssize_t n;
+  int ret;
+
+  if (priv == NULL || priv->epinreq == NULL || priv->epintin == NULL ||
+      g_hiddev_ops == NULL || g_hiddev_ops->stream == NULL)
+    {
+      return -ENODEV;
+    }
+
+  n = g_hiddev_ops->stream(priv->epinreq->buf, HIDDEV_BUFSIZE);
+  if (n <= 0)
+    {
+      return (int)n;
+    }
+
+  priv->inbusy         = true;
+  priv->epinreq->len   = (uint16_t)n;
+  priv->epinreq->flags = 0;
+
+  ret = EP_SUBMIT(priv->epintin, priv->epinreq);
+  if (ret < 0)
+    {
+      priv->inbusy = false;
+    }
+
+  return ret;
+}
+
+/****************************************************************************
+ * Name: hiddev_epincomplete
+ *
+ * Description:
+ *   中断 IN 的完成回调：主机刚取走一份报告。
+ *
+ *   在中断上下文跑，所以这里只做一件事 —— 当场要下一份并立刻再提交。
+ *   这就是整个上行的节拍来源（自时钟）：主机每 bInterval 取一次，
+ *   取完这里就续一份，不需要生产线程，也不会和别的线程抢总线。
+ *
+ *   如果这一拍 stream() 返回 0（没有内容），端点会空一拍，下一次谁
+ *   来续？没有别人 —— 所以 0 的时候这里不退出，而是原地重试几次；
+ *   全空就不提交，等下一次 SET_CONFIGURATION 或者主机重枚举。为了
+ *   避免这个死角，板上实现在环空时仍然会返回一份只有状态帧头的报告
+ *   （见 rp23xx_hidrpfm.c 的 rpfm_stream），永远返回 64。
+ *
+ ****************************************************************************/
+
+static void hiddev_epincomplete(FAR struct usbdev_ep_s *ep,
+                                FAR struct usbdev_req_s *req)
+{
+  FAR struct hiddev_dev_s *priv = (FAR struct hiddev_dev_s *)ep->priv;
+
+  if (priv == NULL)
+    {
+      return;
+    }
+
+  priv->inbusy = false;
+
+  if (!priv->instream || priv->config != HIDDEV_CONFIGID)
+    {
+      return;
+    }
+
+  (void)hiddev_instream_submit(priv);
+}
+
 
 /****************************************************************************
  * Name: hiddev_register

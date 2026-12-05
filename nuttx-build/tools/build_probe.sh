@@ -9,6 +9,7 @@ g++ -O2 -std=c++11 -o "$HERE/mirrorprobe.exe" \
     "$HERE/mirrorprobe.cpp" \
     "$SIM/src/mirror/mirror_hid.cpp" \
     "$SIM/src/core/png_write.c" \
+    "$SIM/src/core/log_file.cpp" \
     -I"$SIM/src" -I"$SIM/src/core" -I"$SIM/src/mirror" \
     -I"$SRC/boards/arm/rp23xx/common/src" \
     -lhid -lsetupapi -lwinmm
@@ -19,6 +20,7 @@ g++ -O2 -std=c++11 -o "$HERE/libsoak.exe" \
     "$HERE/libsoak.cpp" \
     "$SIM/src/mirror/mirror_hid.cpp" \
     "$SIM/src/core/png_write.c" \
+    "$SIM/src/core/log_file.cpp" \
     -I"$SIM/src" -I"$SIM/src/core" -I"$SIM/src/mirror" \
     -I"$SRC/boards/arm/rp23xx/common/src" \
     -lhid -lsetupapi -lwinmm -lcfgmgr32
@@ -31,6 +33,7 @@ g++ -O2 -std=c++11 -o "$HERE/cyclefile.exe" \
     "$HERE/cyclefile.cpp" \
     "$SIM/src/mirror/mirror_hid.cpp" \
     "$SIM/src/core/png_write.c" \
+    "$SIM/src/core/log_file.cpp" \
     -I"$SIM/src" -I"$SIM/src/core" -I"$SIM/src/mirror" \
     -I"$SRC/boards/arm/rp23xx/common/src" \
     -lhid -lsetupapi -lwinmm -lcfgmgr32

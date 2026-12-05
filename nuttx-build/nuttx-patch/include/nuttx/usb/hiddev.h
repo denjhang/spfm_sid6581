@@ -107,6 +107,23 @@ struct hiddev_ops_s
 
   CODE ssize_t (*getreport)(FAR uint8_t *buf, size_t maxlen);
 
+  /* RPFM-UPLINK-IN-ENDPOINT：连续上行。NULL 表示这个类没有连续数据，行为与原版
+   * 完全一致。
+   *
+   * getreport() 走 EP0（命令/回执，频率极低）；这个走**中断 IN**，
+   * SET_CONFIGURATION 之后由端点自时钟地连续送。
+   *
+   * 为什么必须分开：EP0 在这块板子上 4.5k~26k 次控制传输之后会丢完成
+   * 中断，之后每次都要等满 5 秒超时（实测 2026-12-05）。投屏的数据
+   * 速率（几百份/秒）正好能踩到它。中断 IN 不经过 EP0。
+   *
+   * 在**中断上下文**调用：实现必须只做 memcpy / 读共享内存，不许
+   * 分配、不许睡眠、不许拿互斥锁。返回写进 buf 的字节数；返回 0 会
+   * 让端点空一拍，实现应当始终返回一份报告（哪怕只有状态帧头）。
+   */
+
+  CODE ssize_t (*stream)(FAR uint8_t *buf, size_t maxlen);
+
   /* The host configured or deconfigured the device.  Useful for resetting
    * protocol state so a reconnect starts clean.  NULL is allowed.
    */
