@@ -22,7 +22,7 @@ import os
 import zipfile
 
 ROOT = r"E:\working\zcode-projects\spfm_sid6581"
-TAG = "nuttx-v1.14"
+TAG = "nuttx-v1.15"
 
 OUT_BIN = os.path.join(ROOT, f"spfm_sid6581-{TAG}-bin.zip")
 OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
@@ -30,8 +30,8 @@ OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
 # 固件产物 + 上位机工具 + 已编好的热加载 app
 BIN_FILES = [
     # 本版固件（含 CMD_UI_SW 0x39 的 SW 电平通道）
-    ("nuttx-build/nuttx-hidmirror-swbar.uf2",   "firmware/nuttx-v1.14.uf2"),
-    ("nuttx-build/tmp/nuttx-v114.config",       "firmware/nuttx-v1.14.config"),
+    ("nuttx-build/nuttx-hidmirror-inuplink.uf2", "firmware/nuttx-v1.15.uf2"),
+    ("nuttx-build/tmp/nuttx-v115.config",       "firmware/nuttx-v1.15.config"),
     # 上一版（屏幕 v1.13）
     ("nuttx-build/nuttx-usbnsh-v114.uf2",       "firmware/prev-v1.13.uf2"),
     # 救砖用的 CDC-only 固件
@@ -41,8 +41,8 @@ BIN_FILES = [
     ("nuttx-build/simimgui/bin/OledSimulator.exe", "gui/OledSimulator.exe"),
 
     # 已经编好的热加载 app，可以直接 put 上去
-    ("nuttx-build/tmp/oled_ui-v114.elf",        "apps/oled_ui"),
-    ("nuttx-build/tmp/mirror-v114.elf",         "apps/mirror"),
+    ("nuttx-build/tmp/oled_ui-v115.elf",        "apps/oled_ui"),
+    ("nuttx-build/tmp/mirror-v115.elf",         "apps/mirror"),
 
     # 无头验收工具（大多链的是 GUI 那份 mirror_hid.cpp）
     ("nuttx-build/tools/swprobe.exe",           "tools/swprobe.exe"),
@@ -62,6 +62,8 @@ BIN_FILES = [
     ("nuttx-build/tools/dualprobe.exe",         "tools/dualprobe.exe"),
     ("nuttx-build/tools/mirrorprobe.exe",       "tools/mirrorprobe.exe"),
     ("nuttx-build/tools/fwver.exe",             "tools/fwver.exe"),
+    ("nuttx-build/tools/intrprobe.exe",         "tools/intrprobe.exe"),
+    ("nuttx-build/tools/intrsoak.exe",          "tools/intrsoak.exe"),
 
     # 上位机文件/命令通道
     ("build/rpfm_fs.exe",                       "host/rpfm_fs.exe"),
@@ -174,7 +176,7 @@ def make_bin():
             if add_file(zf, os.path.join(ROOT, doc),
                         os.path.join("docs", os.path.basename(doc))):
                 n += 1
-        if add_file(zf, os.path.join(ROOT, "nuttx-build/tmp/relnotes-v114.md"),
+        if add_file(zf, os.path.join(ROOT, "nuttx-build/tmp/relnotes-v115.md"),
                     "RELEASE-NOTES.md"):
             n += 1
     print("bin:", OUT_BIN, os.path.getsize(OUT_BIN), "B,", n, "files")

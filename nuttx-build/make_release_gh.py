@@ -13,11 +13,11 @@ import subprocess
 import urllib.request
 
 REPO = "denjhang/spfm_sid6581"
-TAG = "nuttx-v1.14"
-NAME = "NuttX on RP2350 v1.14：投屏 + 遥控上板（连续可用约 5 秒，功能已齐）"
+TAG = "nuttx-v1.15"
+NAME = "NuttX on RP2350 v1.15：投屏走中断 IN，不再只能操作 5 秒"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NOTES = os.path.join(ROOT, "nuttx-build", "tmp", "relnotes-v114.md")
+NOTES = os.path.join(ROOT, "nuttx-build", "tmp", "relnotes-v115.md")
 
 
 def get_token():
