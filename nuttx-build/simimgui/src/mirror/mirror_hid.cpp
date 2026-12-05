@@ -390,6 +390,13 @@ DWORD WINAPI poll_thread(LPVOID param)
              * 每轮取几次（GetsPerPoll）可以调，但**每次取样之间那 2 ms
              * 不能省**。Open 里的 timeBeginPeriod(1) 也是必须的，否则
              * Sleep(2) 会睡成 15.6 ms。 */
+            /* **原始注释已过时，保留结论：每次取样之间那 2 ms 不能省。**
+             *
+             * 之前这里写"每 16 次让一次"，实际 `(k & 15) == 0` 在
+             * GetsPerPoll=8 时恒假 —— 一次都没睡，等于无节流连打。
+             * 已改为每次取样前都 Sleep(2)。真正让设备停摆的是别的
+             * （见上面 port_reset 的注释与 docs/投屏卡死_自动恢复.md），
+             * 但节流本身仍然必须保留。 */
             Sleep(2);
 
             if (!get_once(h, rbuf)) {
