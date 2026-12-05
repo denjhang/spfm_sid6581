@@ -392,7 +392,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         }
         if (done) break;
 
-        if (g_SwapChainOccluded && g_pSwapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
+        /* **窗口被遮挡时提前 continue 会连带跳过自检和截图。**
+         *
+         * 这是本机环境问题：没有交互桌面（远程/锁屏）时 Present(TEST)
+         * 一直返回 OCCLUDED，主循环就永远走不到 Tick() —— 自检报告只写了
+         * 三行头就没了，看起来像程序卡死。D3D 在不可见时照样能渲染到
+         * RTV，所以自检/截图请求必须不受这个判断影响。 */
+        bool headlessRun = Autopilot::Enabled() || shotN > 0;
+        if (!headlessRun && g_SwapChainOccluded &&
+            g_pSwapChain->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) {
             Sleep(10); continue;
         }
         g_SwapChainOccluded = false;

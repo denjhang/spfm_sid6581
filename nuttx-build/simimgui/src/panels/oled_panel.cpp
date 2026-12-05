@@ -152,8 +152,7 @@ static void ExportPng()
     }
 }
 
-// 屏幕上方那条"现在是哪一路在喂这块屏"的横幅。
-// 三个数据源画出来的都是 128x128 点阵，肉眼分不出是板子还是本机 —— 所以必须写清楚。
+// 屏幕上方那条"现在是哪一路在喂这块屏"的横幅。// 三个数据源画出来的都是 128x128 点阵，肉眼分不出是板子还是本机 —— 所以必须写清楚。
 static void SourceBanner(const char *tag, ImVec4 color, const char *detail)
 {
     ImGui::PushStyleColor(ImGuiCol_Text, color);
@@ -162,6 +161,27 @@ static void SourceBanner(const char *tag, ImVec4 color, const char *detail)
     ImGui::SameLine();
     ImGui::TextDisabled("%s", detail);
     ImGui::Separator();
+}
+
+/* "这一轮等第一帧"的起点。
+ *
+ * 每次**重新进投屏**都要归零，否则第二次进来会立刻被判成"等了很久没数据"，
+ * 那段排查提示就又冒出来了 —— 用户抱怨的就是这个。收到第一帧、或者切走
+ * 模式，都把状态清掉。 */
+bool g_waitingFirstFrame = false;
+DWORD g_waitT0 = 0;
+void WaitReset()
+{
+    g_waitingFirstFrame = false;
+    g_waitT0 = 0;
+}
+
+void WaitBegin()
+{
+    if (!g_waitingFirstFrame) {
+        g_waitingFirstFrame = true;
+        g_waitT0 = GetTickCount();
+    }
 }
 
 } // namespace
@@ -178,6 +198,7 @@ void OledPanel::Render()
          * 足够把 UI 拖到个位数帧率 —— 视觉上和"卡死"没区别。 */
         static unsigned char fb2048[2048];
         if (MirrorHid::Snapshot(fb2048)) {
+            WaitReset();                   /* 收到画面 = 这一轮"等待"结束 */
             SourceBanner("投屏模式 / 板子实时", ImVec4(0.4f, 1.0f, 0.5f, 1.0f),
                          "来自 2E8A:1090 的 GET_REPORT 上行");
             const int scale = fitScale(ImGui::GetContentRegionAvail().x,
@@ -192,35 +213,57 @@ void OledPanel::Render()
             return;
         }
 
-        /* 连上了但还没收齐一帧：说清楚在等什么，不要退回成本机模拟让人误判 */
-        SourceBanner("投屏模式 / 等第一帧", ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
-                     "HID 已连上，还没收齐 54 个 chunk");
-        ImGui::Spacing();
-        ImGui::TextDisabled("frames %u  chunks %u  bad %u  half %u  fails %u",
-                            MirrorHid::Frames(), MirrorHid::Chunks(),
-                            MirrorHid::BadChunks(), MirrorHid::Incomplete(),
-                            MirrorHid::Fails());
-        ImGui::Spacing();
+        /* 连上了但还没收齐一帧。
+         *
+         * **这里原来一进来就摆三行字**（"等第一帧" + 一排统计 + "板上需要
+         * 跑着这两个进程"），用户的原话是"每次都出现那 3 行文字，看得我
+         * 就想吐"。真正的问题当然在下面（Close 不收线程，切回来就是死的），
+         * 但那三行也是设计错误：**正常情况一帧只要 0.5 秒**，为了这 0.5 秒
+         * 摆一整段诊断说明，等于每次进投屏都先挨一顿骂。
+         *
+         * 现在按时长分三档：连上就先说"在连"，真的收到 chunk 就报进度，
+         * 只有 4 秒都没有一个 chunk 才把排查提示拿出来。
+         */
+        WaitBegin();                       /* 本轮等待的起点（只算一次） */
+        unsigned chunks = MirrorHid::Chunks();
+        DWORD waited = GetTickCount() - g_waitT0;
+
+        SourceBanner("投屏模式 / 接收中", ImVec4(1.0f, 0.85f, 0.4f, 1.0f),
+                     "HID 已连上");
+
         if (MirrorHid::Recovering()) {
             ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
-                               "正在自动恢复：设备 EP0 停摆，已复位端口重连…");
+                               "设备停了一下，正在自动恢复…");
             return;
         }
         if (MirrorHid::Wedged()) {
             ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.30f, 1.0f),
-                               "设备已停止应答 —— 板子需要重新上电/复位");
-            ImGui::TextWrapped("已尝试自动端口复位但没恢复。");
+                               "设备已停止应答 —— 板子需要重新上电");
             return;
         }
-        if (MirrorHid::Fails() > 0 && MirrorHid::Frames() == 0) {
-            ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.45f, 1.0f),
-                               "设备不应答（%u 次超时）—— 板上 oled_ui / mirror 没在跑？",
-                               MirrorHid::Timeouts());
-            ImGui::Spacing();
+
+        if (chunks == 0 && waited < 4000) {
+            ImGui::TextDisabled("正在连接板子…");
+            return;
         }
-        ImGui::TextWrapped("板上需要跑着这两个进程，投屏才有数据：\n"
-                           "  runelf /mnt/xipfs/oled_ui --rot=90 &\n"
-                           "  runelf /mnt/xipfs/mirror &");
+
+        if (chunks > 0 && waited < 6000) {
+            ImGui::TextDisabled("正在拼接第 1 帧…");
+            return;
+        }
+
+        /* 到这里说明真的 4 秒一个 chunk 都没来：这才值得把排查提示拿出来 */
+        ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.45f, 1.0f),
+                           "板子没有在发投屏数据");
+        ImGui::Spacing();
+        ImGui::TextDisabled("板上这两个进程必须都在跑：");
+        ImGui::BulletText("runelf /mnt/xipfs/oled_ui --rot=90 &");
+        ImGui::BulletText("runelf /mnt/xipfs/mirror &");
+        if (MirrorHid::Fails() > 0) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("GET_REPORT 失败 %u 次（%u 次超时）",
+                                MirrorHid::Fails(), MirrorHid::Timeouts());
+        }
         return;
     }
 

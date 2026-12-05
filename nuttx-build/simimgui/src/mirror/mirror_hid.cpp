@@ -445,7 +445,7 @@ DWORD WINAPI poll_thread(LPVOID param)
          *
          * 那是固件侧的问题，主机这边唯一能做的是别再撞：否则界面会
          * 一直卡在 5 秒超时的节奏里，看起来像整个程序挂了。 */
-        if (s_failRounds >= 3 && !s_recovering) {
+        if (s_failRounds >= 3 && !s_recovering && running()) {
             /* **不再停手，改为自愈。**
              *
              * 以前这里直接 s_run = 0 收摊，用户看到"设备已停止应答，
@@ -735,60 +735,103 @@ void Close()
     DWORD closeT0 = GetTickCount();
     DWORD tFlag = 0, tCancel = 0, tLock = 0;
 
-    if (s_thread) {
+    /* **判据是"有没有采集线程"，不是 s_thread。**
+     *
+     * 这里原来写成 `if (s_thread)`，而 Open() 起完线程就把 s_thread 清成
+     * NULL（所有权交给 s_workerHandle，看门狗要用）。于是 **Close() 永远
+     * 进不了这个分支**，后果是：
+     *
+     *   - s_run 从来没被置 0，采集线程一直在跑；
+     *   - 看门狗也没停，它在模拟模式下照样每 8 秒对板子做一次端口复位；
+     *   - 还掉进 else 分支 CloseHandle(s_handle)，把 worker 正用着的
+     *     句柄从底下关掉。
+     *
+     * 切几次模式就积下好几个采集线程 + 好几个看门狗，板子被反复端口复位，
+     * 于是**投屏模式永远停在"等第一帧"**。这就是"投屏从来没正常过"的真
+     * 正原因（2026-12-05 自检复现：第二次进投屏 frames 冻在 3）。
+     */
+    bool haveWorker = (s_thread != NULL) || (s_workerHandle != NULL);
+
+    if (haveWorker) {
         /* **UI 线程一秒都不等。**
          *
          * HidD_GetInputReport 是同步控制传输，设备不回话时要等系统超时
-         * （实测约 1.5 s）。以前在 Close() 里等 worker 退出，等于点一下
-         * Disconnect 就把界面冻 1.5 s —— 自检报告里 Close() 阻塞那一行
-         * 就是这个数。
-         *
-         * 现在的分工：
-         *   - UI 线程：置 s_run=0，尽力打断一次 I/O，然后立刻返回；
-         *   - worker：醒来看到 s_run==0，自己关句柄、自己退出。
-         * 句柄的所有权在 s_run 置 0 的那一刻就移交给了 worker。 */
+         * （实测约 1.5 s）。所以这里只发"停"信号就返回：
+         *   - s_run = 0：worker 在循环顶部看到就退；
+         *   - s_gen++：即使 s_run 又被下一次 Open 置回 1，这个 worker 的
+         *     代次也对不上，永远不会"复活"；
+         *   - 句柄由 worker 自己 CloseHandle（它手里那份 h），这里不碰。
+         */
         InterlockedExchange(&s_run, 0);
+        InterlockedIncrement(&s_gen);
         tFlag = GetTickCount();
 
         /* **这里不调 CancelSynchronousIo / CancelIoEx。**
          *
-         * 实测（自检打点）：这两个调用本身就要 1.5 s 才返回 —— 它们会
-         * 等内核把挂起的传输收回来，而 HidD_GetInputReport 是厂商 HID
-         * 栈里的同步控制传输，收不回来。也就是说"打断"比"不等"还慢。
-         *
-         * 所以 Close 只置一次标志就返回。worker 那边最多再挂一次超时
-         * （实测 1.5 s），醒来看到 s_run==0 就自己收尾退出。
-         * UI 线程一秒都不等，这才是用户要的"点 Disconnect 不卡"。 */
+         * 实测：这两个调用本身就要 1.5 s 才返回（要等内核把挂起的传输
+         * 收回来）。"打断"比"不等"还慢，所以 Close 只发信号。 */
         tCancel = GetTickCount();
 
-        /* 句柄和线程句柄都留给 worker 收尾，这里只把引用清空，
-         * 防止 Open() 复用一份已经被别人持有的状态。
-         * s_threadId 留着：Close 之后 worker 可能还在退出路上，
-         * 下一次被打断要能找到它。 */
         s_thread = NULL;
         s_handle = INVALID_HANDLE_VALUE;
 
-        /* 看门狗也要停：它会去 CancelSynchronousIo，worker 已经不该再被
-         * 打扰。线程句柄由这里关（worker 已经不需要别人 join）。
+        /* **看门狗必须停。** 否则它在模拟模式下也会继续对本设备做端口
+         * 复位（它只看 s_progressTick，而这个线程已经不刷新了）。
          *
-         * **但看门狗自己发起重启时不能停它** —— 它正在这个调用栈上，
-         * 停了它下一个 Sleep 之后就退出了，"自动恢复"也就只发生一次。 */
+         * 例外：看门狗自己发起重启时不能停它 —— 它正在这个调用栈上，
+         * 停了下一个 Sleep 之后就退出，"自动恢复"就只发生一次。 */
+        HANDLE wh = s_workerHandle;
+        HANDLE dh = s_workerDev;
+        s_workerHandle = NULL;
+        s_workerDev    = NULL;
+
         if (InterlockedCompareExchange(&s_watchRestart, 1, 1) == 0) {
             InterlockedExchange(&s_watchRun, 0);
-            if (s_workerHandle) {
-                /* 给它 200 ms 收尾，避免句柄在线程还在用时被关掉 */
-                WaitForSingleObject(s_workerHandle, 200);
-                CloseHandle(s_workerHandle);
-                s_workerHandle = NULL;
+
+            /* **保证不留僵尸采集线程，也不留脏设备。**
+             *
+             * 只发 s_run=0 是不够的：线程可能正卡在一次 HID 控制传输里，
+             * 要等 5 秒超时才醒来。那时它手里还握着设备句柄，而切回投屏
+             * 会再开一个 —— 两个采集者抢同一个设备，chunk 交错、帧永远
+             * 拼不齐。
+             *
+             * 更要紧的是：**在线程正卡着控制传输的时候硬关句柄，设备侧
+             * 会留在"EP0 已发出但没人收尾"的状态**，之后新句柄每一次
+             * GET 都不返回（实测：重进投屏 chunks 停在 9 就再也不动）。
+             *
+             * 所以顺序是：先等它自己退（正常情况 0 ms），实在不行才强杀，
+             * 强杀之后**做一次端口复位**把设备恢复到干净状态。
+             */
+            bool killed = false;
+
+            if (wh) {
+                if (WaitForSingleObject(wh, 1500) != WAIT_OBJECT_0) {
+                    TerminateThread(wh, 0);
+                    rebuild_lock();      /* 可能停在锁里 */
+                    killed = true;
+                }
+                CloseHandle(wh);
             }
-        } else if (s_workerHandle) {
+
+            if (killed) {
+                if (dh != NULL && dh != INVALID_HANDLE_VALUE) CloseHandle(dh);
+                port_reset();            /* 把 EP0 收拾干净，下一次 Open 才干净 */
+            }
+        } else {
             /* 重启路径：旧 worker 已经被 TerminateThread 掉，句柄已经关了 */
-            s_workerHandle = NULL;
         }
     } else if (s_handle != INVALID_HANDLE_VALUE) {
         CloseHandle(s_handle);
         s_handle = INVALID_HANDLE_VALUE;
     }
+
+    /* 丢帧：下次进投屏必须老老实实从"等第一帧"开始，不能拿上一次的
+     * 画面冒充。 */
+    ensure_lock();
+    EnterCriticalSection(&s_lock);
+    s_have = false;
+    memset(s_fb, 0, sizeof(s_fb));
+    LeaveCriticalSection(&s_lock);
 
     reset_partial();
     ensure_lock();
@@ -806,13 +849,10 @@ void Close()
 
     /* 和 Open 里的 timeBeginPeriod(1) 配对。
      *
-     * **必须在 worker 真正退出后调。** 如果这里先把精度降回去、worker
-     * 还挂在一次超时里，它醒来后那句 Sleep(2) 又会变成 15.6 ms。
-     * Close 不等 worker（那是"点断开不卡 UI"的前提），所以这里只在
-     * 没有 worker 的情况下降；有 worker 就交给它的收尾去做。 */
-    if (!s_thread) {
-        timeEndPeriod(1);
-    }
+     * worker 自己退出时也会 timeEndPeriod(1)，重复调用无害（引用计数）。
+     * 这里**必须**降回来：采集线程已经不该再存在了，否则整个进程的
+     * 定时器精度会一直挂在 1 ms（白白多耗电）。 */
+    timeEndPeriod(1);
 }
 
 bool IsOpen() { return s_handle != INVALID_HANDLE_VALUE; }
