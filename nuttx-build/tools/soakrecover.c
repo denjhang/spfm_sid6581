@@ -131,7 +131,6 @@ int main(int argc, char **argv)
     int recoveries = 0, fails = 0;
     int lastSeq = -1, got = 0;
     DWORD t0 = GetTickCount(), lastReport = t0;
-    int framesAtLastRecovery = 0;
     int recoveryWithoutFrames = 0;
 
     for (;;) {
@@ -184,7 +183,6 @@ int main(int argc, char **argv)
                        recoveries, ok ? "OK" : "FAIL");
                 if (!ok) recoveryWithoutFrames++;
 
-                framesAtLastRecovery = (int)frames;
                 continue;
             }
 

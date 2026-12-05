@@ -49,6 +49,7 @@ cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_spicallback.c" \
    "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_spicallback.c"
 
 
+
 if ! grep -q 'rp23xx_hidrpfm' "$NUTTX/boards/arm/rp23xx/common/src/Make.defs"; then
     python3 - "$NUTTX/boards/arm/rp23xx/common/src/Make.defs" <<'PY'
 import sys
