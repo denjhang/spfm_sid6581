@@ -228,6 +228,12 @@ with GetInputReport on every frame: 2989 frames/s -> 44836 writes/s
 这个数同时否掉了"走 EP0 的 SET_REPORT 会不会太慢"这个担心：
 一帧 64 B，全速 12 Mbps，控制传输的额外开销在 6444 帧/s 的密度下根本没显形。
 
+**但 2026-12-05 补一句**：`SET_REPORT` 快，不代表 EP0 可以无限用。
+上面那个 `2989 次 GET_REPORT/s` 的上行数字就是这个坑 —— 它确实跑得出来，
+但 `GET_REPORT` 打满几分钟会把 EP0 停摆（跟传什么无关，纯累计量）。
+v1.15 把上行搬到中断 IN 之后，EP0 只留低频 SET/GET。
+**读这一节时请把"快"和"能长期用"分开看。**
+
 ### 4.3 反压链路
 
 ```
@@ -303,10 +309,17 @@ wsl -d Ubuntu-24.04 -- bash /mnt/e/.../nuttx-build/tmp/build.sh
 
 | 端点 | 用途 |
 |---|---|
-| EP0 | 控制（CDC 的 line coding + **HID 的全部下行 SET_REPORT**） |
+| EP0 | 控制（CDC 的 line coding + **HID 的 SET_REPORT / GET_REPORT 命令**） |
 | EP3 IN | CDC 中断通知 |
 | EP4 IN / EP5 OUT | CDC 批量 |
-| EP9 IN | HID 中断（**配好了但从不 arm**，上行走 EP0） |
+| EP9 IN | HID 中断 IN —— **v1.15 起真的在用**：投屏数据连续上行 |
+
+**EP9 的来历值得记一句。** v1.14 及之前它一直"配好了但从不 arm"，上行走
+EP0 的 GET_REPORT。那条路在高速下会把 EP0 打停摆（实测 26,426 次 / 92 秒，
+与传什么无关），也就是用户说的"只能操作 5 秒"。v1.15 把上行搬到 EP9：
+`bInterval` 改 1 ms、由完成回调自时钟续送（`ops->stream()`），EP0 只留
+低频命令。完整定性过程见
+[`docs/投屏卡死_自动恢复.md`](投屏卡死_自动恢复.md) §9。
 
 EP10 是上一版给 interrupt OUT 留的，**现在空着**。别再加回去。
 
