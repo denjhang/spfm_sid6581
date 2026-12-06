@@ -226,21 +226,55 @@ static int sio_fifo_pop(uint32_t *word, uint32_t timeout_us)
 
 /* ---- Core 1 自己的代码 ---------------------------------------------- */
 
-void core1_fault(void)
-{
-  /* 停下来，并且**留下痕迹**：把状态改成 PARKED，这样 /dev/core1 能看出
-   * "Core 1 死过"，而不是只看它不数数。
-   *
-   * 这里**必须自旋，不能 wfe**：wfe 没人 ev 就再也不醒，而"醒了没有"本身
-   * 是诊断里唯一能区分"崩溃"和"正常"的东西 —— 自旋至少还能被调试器看到
-   * 卡在这一行。 */
+/* fault 取证。
+ *
+ * 没有调试器，唯一的观测手段就是 /dev/core1，所以 HardFault 不能只是"停下
+ * 来"——必须留下**哪个异常、卡在哪条指令**。这三个数就够了：
+ *
+ *   ipsr  xPSR 的异常号：3=HardFault 4=MemManage 5=BusFault 6=UsageFault
+ *         16+N=外部中断 N（比如 20 = IRQ4 = timer1 alarm）
+ *   pc    出错的那条指令
+ *   lr    谁调过来的（异常返回地址）
+ *
+ * 读异常帧必须用 naked——C 函数的序言会把栈指针挪开，r0-r3 也已经不是
+ * 异常帧里的值了。naked 里只做"从 MSP 取三个字，交给 C"这一件事。 */
 
-  g_core1_state = CORE1_STATE_PARKED;
+volatile uint32_t g_core1_fault_ipsr;
+volatile uint32_t g_core1_fault_pc;
+volatile uint32_t g_core1_fault_lr;
+
+/* 必须 noinline + used：唯一的调用者在 naked 函数的汇编里，编译器看不见
+ * 那个引用，会把它当死代码删掉，链接时就报 undefined reference。 */
+
+static void core1_fault_report(uint32_t ipsr, uint32_t pc, uint32_t lr)
+  __attribute__((noinline, used));
+
+static void core1_fault_report(uint32_t ipsr, uint32_t pc, uint32_t lr)
+{
+  g_core1_fault_ipsr = ipsr & 0x1ffu;
+  g_core1_fault_pc   = pc;
+  g_core1_fault_lr   = lr;
+  g_core1_state      = CORE1_STATE_PARKED;
 
   for (;;)
     {
       __asm__ volatile ("nop");
     }
+}
+
+void core1_fault(void) __attribute__((naked, used));
+void core1_fault(void)
+{
+  __asm__ volatile
+  (
+    "mrs   r0, msp          \n"   /* 异常帧在 MSP 上（线程模式，无 FP 扩展栈） */
+    "ldr   r1, [r0, #24]    \n"   /* stacked PC */
+    "ldr   r2, [r0, #20]    \n"   /* stacked LR */
+    "ldr   r3, [r0, #28]    \n"   /* xPSR */
+    "mov   r0, r3            \n"  /* ipsr 作第一个参数 */
+    "bl    core1_fault_report\n"
+    "b     .                \n"
+  );
 }
 
 /* park 自旋。**整段必须在 RAM 里**（`.time_critical` 被 NuttX 的链接脚本
@@ -464,7 +498,7 @@ void board_flash_unpark_core1(void)
 static ssize_t core1_read(FAR struct file *filep, FAR char *buffer,
                           size_t buflen)
 {
-  char line[64];
+  char line[112];
   int n;
 
   /* **必须尊重文件位置，否则 cat 读不到 EOF。**
@@ -481,11 +515,15 @@ static ssize_t core1_read(FAR struct file *filep, FAR char *buffer,
       return 0;
     }
 
-  n = snprintf(line, sizeof(line), "state=%s ticks=%lu parks=%lu\n",
+  n = snprintf(line, sizeof(line),
+               "state=%s ticks=%lu parks=%lu fault=%lu/%08lx/%08lx\n",
                g_core1_state == CORE1_STATE_RUNNING ? "RUNNING" :
                g_core1_state == CORE1_STATE_PARKED  ? "PARKED"  : "OFF",
                (unsigned long)g_core1_ticks,
-               (unsigned long)g_core1_parks);
+               (unsigned long)g_core1_parks,
+               (unsigned long)g_core1_fault_ipsr,
+               (unsigned long)g_core1_fault_pc,
+               (unsigned long)g_core1_fault_lr);
 
   if (n > (int)buflen)
     {

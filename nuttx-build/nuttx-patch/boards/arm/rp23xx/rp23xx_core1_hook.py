@@ -43,7 +43,7 @@ def patch_make():
     assert anchor in s, "Make.defs anchor"
     add = ""
     for f in ("rp23xx_core1.c", "rp23xx_sched.c", "rp23xx_sid_hw.c",
-              "rp23xx_sid_source.c"):
+              "rp23xx_sid_source.c", "rp23xx_led.c"):
         if f not in s:
             add += "  CSRCS += " + f + nl
     if add:
@@ -213,7 +213,7 @@ def patch_flash():
     write(p, s)
     print("   flash_mtd: park/unpark hooked")
 
-# ---- 4) timer1 ----------------------------------------------------------
+# ---- 4) timer1 + no /dev/leds0 ------------------------------------------
 
 def patch_config():
     for path in (f"{NUTTX}/.config",
@@ -234,8 +234,36 @@ def patch_config():
         write(path, s)
         print(f"   {os.path.basename(path)}: CONFIG_RP23XX_TIMER1 disabled")
 
+# ---- 5) WS2812：关掉 /dev/leds0，引脚归 rp23xx_led.c -------------------
+#
+# NuttX 自带的 ws2812 驱动要 `open("/dev/leds0")` 才会去 PIO 里装程序，而且
+# 数据格式是 WWRRGGBB（内部换序），和 v1.9 的 0x00GGRRBB 不一致。我们的
+# rp23xx_led.c 自己装一份（PIO2），所以把这套关掉：既省得起个不停猜"到
+# 底哪个在管那颗灯"，也避免将来某处 open 一下把 GPIO16 抢走。
+
+def patch_ws2812_config():
+    for path in (f"{NUTTX}/.config",
+                 f"{NUTTX}/boards/arm/rp23xx/raspberrypi-pico-2/defconfig"):
+        if not os.path.isfile(path):
+            continue
+        s = read(path)
+        if "RPFM-LED-OWNERSHIP" in s:
+            print(f"   {os.path.basename(path)}: ws2812 already ours")
+            continue
+        if "CONFIG_WS2812=y" not in s:
+            print(f"   {os.path.basename(path)}: CONFIG_WS2812 not enabled, skip")
+            continue
+        s = s.replace("CONFIG_WS2812=y",
+            "# RPFM-LED-OWNERSHIP: GPIO16 drive by rp23xx_led.c (PIO2),\n"
+            "# not by /dev/leds0 - the driver only claims the SM on open()\n"
+            "# and takes WWRRGGBB while v1.9 pushes 0x00GGRRBB\n"
+            "# CONFIG_WS2812 is not set", 1)
+        write(path, s)
+        print(f"   {os.path.basename(path)}: CONFIG_WS2812 disabled")
+
 if __name__ == "__main__":
     patch_make()
     patch_bringup()
     patch_flash()
     patch_config()
+    patch_ws2812_config()

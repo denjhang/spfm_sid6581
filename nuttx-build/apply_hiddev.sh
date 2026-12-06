@@ -58,7 +58,15 @@ cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_sched.c" \
 cp "$PATCH/boards/arm/rp23xx/common/src/rp23xx_sched.h" \
    "$NUTTX/boards/arm/rp23xx/common/src/rp23xx_sched.h"
 
-echo "==> hooking Core 1 (Make.defs / bringup / flash park / timer1)"
+echo "==> copying the SID source, bus layer and status LEDs"
+for f in rp23xx_sid_source.c rp23xx_sid_source.h \
+         rp23xx_sid_hw.c rp23xx_sid_hw.h \
+         rp23xx_led.c rp23xx_led.h; do
+    cp "$PATCH/boards/arm/rp23xx/common/src/$f" \
+       "$NUTTX/boards/arm/rp23xx/common/src/$f"
+done
+
+echo "==> hooking Core 1 (Make.defs / bringup / flash park / timer1 / LEDs)"
 python3 "$PATCH/boards/arm/rp23xx/rp23xx_core1_hook.py"
 
 

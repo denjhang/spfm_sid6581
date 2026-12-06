@@ -40,6 +40,7 @@
 #include "rp23xx_pio.h"
 #include "rp23xx_gpio.h"
 #include "rp23xx_core1.h"
+#include "rp23xx_led.h"
 #include "rp23xx_sid_hw.h"
 #include "rp23xx_sid_source.h"
 
@@ -453,4 +454,13 @@ void rp23xx_sid_bringup(void)
 
   sid_hw_init(&pins);
   sid_source_init(&ops);
+
+  /* 状态灯。挂在总线的 activity 回调上，所以必须在 sid_hw_write 之后、
+   * 第一条寄存器写之前装好 —— 装了才有计数。灯的 PIO 走 PIO2，和 SID
+   * 的 PIO0/PIO1 不冲突；点灯的线程在 Core 0，不进 137 µs 的 digi 路径。 */
+
+  if (rp23xx_led_start() == OK)
+    {
+      sid_hw_set_activity_cb(ws_sid_activity);
+    }
 }

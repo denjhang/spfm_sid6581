@@ -60,6 +60,19 @@ extern volatile uint32_t g_core1_ticks;
 extern volatile uint32_t g_core1_parks;
 extern volatile uint32_t g_core1_state;
 
+/* Core 1 出事的现场：ipsr / pc / lr。全 0 表示没出过事。
+ *
+ *   ipsr  异常号：3=HardFault 4=MemManage 5=BusFault 6=UsageFault
+ *         16+N=外部中断 N（20 = IRQ4 = timer1 alarm）
+ *   pc    出错的那条指令地址
+ *   lr    从哪调过来的
+ *
+ * 有 pc 就能直接 objdump 那一行，不用猜"是不是又跑进别人的分发表了"。 */
+
+extern volatile uint32_t g_core1_fault_ipsr;
+extern volatile uint32_t g_core1_fault_pc;
+extern volatile uint32_t g_core1_fault_lr;
+
 /* park 检查。**两个函数都要能从调度器的自旋/睡眠路径里调**，所以它们
  * 不是 static，也不在头文件之外可见。core1_park_poll() 整段在 RAM 里。 */
 
