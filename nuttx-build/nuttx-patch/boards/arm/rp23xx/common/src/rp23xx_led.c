@@ -32,31 +32,47 @@
  * `rp2350/build/ws2812.pio.h`——那是 pioasm 的输出，不是手写的时序。
  * 同时构建配置里关掉 CONFIG_WS2812，免得 `/dev/leds0` 将来把我们引脚抢走。
  *
- * ## 两个核怎么分工
+ * ## v1.16 的偏差出在采样时刻，v1.17 改掉
  *
- *   计数在 Core 1：ws_sid_activity() 挂在 sid_hw_set_activity_cb() 上，
- *   每写一个寄存器顺手判一下地址。只有移位和比较，不给 137 µs 的 digi
- *   路径加负担。
+ * 第一版（v1.16）把 20 ms 采样放在 Core 0 的一个 `nanosleep(20ms)` 线程里。
+ * 点灯的**规则**没错，错的是**什么时候读**：
  *
- *   点灯在 Core 0：一帧 WS2812 约 120 µs，放 Core 1 会直接毁掉鼓点间隔。
- *   所以是一个 20 ms 的 NuttX 线程。
+ *   - NuttX 的 `CONFIG_USEC_PER_TICK=10000`，10 ms 一个 tick，线程只能在
+ *     tick 边界被唤醒。`nanosleep(20ms)` 实际是"等到第 2 个或第 3 个 tick"，
+ *     每次相位还不一样，于是真实采样周期在 20~30 ms 之间飘。
+ *   - 红灯的密度是"这一窗写入数 ÷ 24"，24 对应的是**恰好** 20 ms
+ *     （=1200 次/秒）。窗口被拉长到 25~30 ms 却仍按 20 ms 折算，鼓点的亮度
+ *     就系统性偏低而且每次不一样；采样相位抖动又让同一段鼓点每次亮的时间
+ *     长度不同。听感正常、灯"跟得假"，就是他报的那个现象。
+ *   - v1.9 是裸机，`led_update()` 在主循环里被反复调用，`time_reached()`
+ *     的判定精度是亚微秒——规则一样，但读的时刻准。
  *
- * 两边的交接用独立的 volatile 字节（不是结构体）：半更新的画面最多让某一
- * 帧暗一档，绝不会卡住一个错的电平。
+ * 所以现在 20 ms 的节拍交给 **Core 1 的 sched**（timer1，1 µs 级），并且
+ * 密度**按实测流逝时间归一化**（`span_us`），不再假设窗口正好 20 ms。
+ * 这同时满足"改硬件状态只能由 Core 1 做"：PIO2 的 FIFO 也从 Core 1 推。
+ *
+ * ## 两核分工（v1.17 起）
+ *
+ *   计数和点灯全在 Core 1，但都不是"占时间"的活：
+ *     - ws_sid_activity() 每写一个 SID 寄存器进来一次，只有移位+比较；
+ *     - led_fire() 每 20 ms 一次，算完电平**只把 4 个 32 位字塞进 TX FIFO
+ *       就返回**。真正在线上移 96 个 bit 的是 PIO 硬件（约 120 µs），
+ *       CPU 一点不占。
+ *
+ *   会阻塞的那一下专门防住了：推之前看 TX FIFO 水位，> 4 说明上一帧还没
+ *   发完，这一拍直接跳过（`g_pixels` 不更新，下一拍重试）。Core 1 上**绝
+ *   不许**出现 `sm_put_blocking` 的自旋。
  */
 #include <nuttx/config.h>
 
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
-#include <unistd.h>
-#include <sched.h>
 
-#include <nuttx/kthread.h>
-#include <nuttx/clock.h>
-#include <nuttx/signal.h>
+#include <arch/board/board.h>
 
 #include "rp23xx_pio.h"
+#include "rp23xx_sched.h"
 #include "rp23xx_led.h"
 
 /****************************************************************************
@@ -66,14 +82,22 @@
 #define PIN_WS2812        16    /* 实测：22 是空的，16 才是灯链 */
 #define NUM_WS_LEDS        4
 
-#define WS_TICK_MS        20    /* 刷新周期 = 帧间隙 */
+/* 采样周期。v1.9 也是 20 ms，这个数一个没改。 */
+
+#define LED_TICK_US    20000
+
 #define LED_MAX         0x10    /* 每通道硬上限，四颗同亮 */
 
-/* 一个 20 ms tick 里 $D415-$D418 写入多少次算"满亮"。总线是 PHI2 时钟
- * 驱动的，一个 tick 能装几百次写；24 次 = 1200 次/秒进滤波/音量块，是
+/* 一个 20 ms 窗口里 $D415-$D418 写入多少次算"满亮"。总线是 PHI2 时钟
+ * 驱动的，一个窗口能装几百次写；24 次 = 1200 次/秒进滤波/音量块，是
  * 硬推的 digi 段落，最密的曲子（全通道 4500 次/秒）会把它钉满。 */
 
 #define LED_FULL_HITS     24
+
+/* TX FIFO 里最多留几格才允许再推一帧。joined TX 是 8 深，一帧 4 个。
+ * 留 4 格余量意味着"上一帧已经几乎发完"。 */
+
+#define LED_FIFO_ROOM      4
 
 /* 声部寄存器：voice n 拥有 $D400+n*7 .. $D406+n*7，
  * 其中 +4 是控制寄存器（bit0 = gate），+6 是 sustain（高半字节）。 */
@@ -105,26 +129,40 @@ static const rp23xx_pio_program_t g_ws_prog =
 static uint32_t g_ws_sm;
 static bool     g_ready;
 
-/* 每颗灯当前推上线的内容，0x00GGRRBB。只有变化时才重发。 */
+/* 每颗灯当前推上线的内容，0x00GGRRBB。只有变化时才重发。
+ * 只在 Core 1 上读写（init 那一次除外）。 */
 
 static uint32_t g_pixels[NUM_WS_LEDS];
 
-/* Core 1 写、Core 0 读。 */
+/* Core 1 写、Core 1 读；Core 0 只在 start 时清零。 */
 
 static volatile uint8_t  g_sus[3];    /* sustain 半字节, 0..15 */
 static volatile uint8_t  g_gate[3];   /* 0 或 1，来自控制寄存器 */
-static volatile uint16_t g_digi;      /* 本 tick 的 $D415-$D418 写入数 */
+static volatile uint16_t g_digi;      /* 本窗口的 $D415-$D418 写入数 */
+
+/* 20 ms 节拍的状态，只在 Core 1 上动。 */
+
+static uint64_t g_next_us;    /* 下一拍的时刻；0 = 还没算 */
+static uint64_t g_last_us;    /* 上一拍的实际时刻，用来归一化密度 */
+static bool     g_sampled;    /* 是否已经采过一次（首拍没有 span） */
+
+/* 诊断：`/dev/core1` 会打这三个数。
+ *
+ *   fires   采样了几拍
+ *   maxspan 最长的一次实际间隔（µs）—— 这是"灯跟得准不准"的直接证据，
+ *           稳态应该贴着 20000；被 park 去擦 flash 时会跳一两次
+ *   skips   因为上一帧还没发完而放弃的帧数（正常应为 0）
+ *
+ * 有了 maxspan，就不用再靠眼睛判断"是不是没跟上节拍"了。
+ */
+
+volatile uint32_t g_led_fires;
+volatile uint32_t g_led_max_span_us;
+volatile uint32_t g_led_skips;
 
 /****************************************************************************
  * Private Functions
  ****************************************************************************/
-
-/* 0x00GGRRBB。绿在 23:16，因为 PIO 左移 MSB-first，那一个字节先上线。 */
-
-static uint32_t urgb_u32(uint8_t r, uint8_t g, uint8_t b)
-{
-  return ((uint32_t)g << 16) | ((uint32_t)r << 8) | (uint32_t)b;
-}
 
 /* 电平变成颜色。每个通道都钳到 LED_MAX —— 上限在这里兜底，调用者算错也
  * 越不过去。 */
@@ -168,36 +206,57 @@ static const uint32_t g_col[NUM_WS_LEDS] =
   0x001000u,          /* 红 */
 };
 
-/* 推四颗灯。**不等**——帧间隙来自 20 ms 的 tick，比 280 µs 长两个数量级。
+/* 推四颗灯。**不等**——帧间隙来自 20 ms 的节拍，比 280 µs 长两个数量级。
  *
  * 字是 `value << 8` 推进去的：PIO 左移 MSB-first、autopull 阈值 24，
- * 所以最先上线的是 bit 23:16，正是绿字节。 */
-static void ws2812_update(void)
+ * 所以最先上线的是 bit 23:16，正是绿字节。
+ *
+ * 返回 false 表示这一拍没推（FIFO 里还有上一帧）。调用者据此决定要不要
+ * 更新 g_pixels —— 更新了却没推，那一帧就永远丢了。 */
+
+static bool ws2812_update(const uint32_t *pix)
 {
   int i;
 
   if (!g_ready)
     {
-      return;
+      return false;
+    }
+
+  if (rp23xx_pio_sm_get_tx_fifo_level(LED_PIO, g_ws_sm) > LED_FIFO_ROOM)
+    {
+      return false;
     }
 
   for (i = 0; i < NUM_WS_LEDS; i++)
     {
-      rp23xx_pio_sm_put(LED_PIO, g_ws_sm, g_pixels[i] << 8u);
+      rp23xx_pio_sm_put(LED_PIO, g_ws_sm, pix[i] << 8u);
     }
+
+  return true;
 }
 
-/* Core 0 上的 20 ms 心跳：算电平、有变化才发。 */
+/* 一次 20 ms 采样：算四个电平，有变化就发一帧。
+ *
+ * span_us 是**实测**的流逝时间，不是假定的 20000。正常情况就是 20 ms
+ * （Core 1 有 timer1），但 Core 1 被 park 去擦 flash 时这一拍会晚，晚多少
+ * 就按多少折算，灯不会因为一次擦写凭空闪一下。 */
 
-static void led_tick(void)
+static void led_sample(uint32_t span_us)
 {
+  uint32_t want[NUM_WS_LEDS];
+  uint32_t d;
   int changed = 0;
   int i;
+
+  if (span_us < 1000)
+    {
+      span_us = 1000;          /* 下限，防除零和离谱放大 */
+    }
 
   for (i = 0; i < 3; i++)
     {
       uint32_t lvl = 0;
-      uint32_t want;
 
       if (g_gate[i])
         {
@@ -209,58 +268,136 @@ static void led_tick(void)
           lvl = LED_MAX;
         }
 
-      want = lvl ? ws_frame(g_col[i], lvl) : 0;
-      if (g_pixels[i] != want)
+      want[i] = lvl ? ws_frame(g_col[i], lvl) : 0;
+      if (g_pixels[i] != want[i])
         {
-          g_pixels[i] = want;
           changed = 1;
         }
     }
 
-  {
-    uint32_t lvl = (uint32_t)g_digi * LED_MAX / LED_FULL_HITS;
-    uint32_t want;
+  /* 红：本窗口写入数，按实测窗口长度归一化。满亮基准是"每 20 ms 24 次"，
+   * 也就是 1200 次/秒。
+   *
+   * **不用 64 位除法。** 这段跑在 Core 1 上，一个 __aeabi_uldivmod 要几百
+   * 个周期，落在 digi 边界上会把那一次写推迟几微秒。改成先用 32 位算出
+   * "满亮需要多少次"，再比一下，除法和乘法的量级都压到 32 位。 */
 
-    if (lvl > LED_MAX)
+  d = g_digi;
+  g_digi = 0;
+
+  {
+    uint32_t full = (uint32_t)LED_FULL_HITS * span_us / LED_TICK_US;
+    uint32_t lvl;
+
+    if (full == 0)
       {
-        lvl = LED_MAX;
+        full = 1;
       }
 
-    g_digi = 0;
+    lvl = (d >= full) ? LED_MAX : (d * LED_MAX / full);
 
-    want = lvl ? ws_frame(g_col[3], lvl) : 0;
-    if (g_pixels[3] != want)
+    want[3] = lvl ? ws_frame(g_col[3], lvl) : 0;
+    if (g_pixels[3] != want[3])
       {
-        g_pixels[3] = want;
         changed = 1;
       }
   }
 
-  if (changed)
+  if (!changed)
     {
-      ws2812_update();
+      return;
     }
+
+  if (ws2812_update(want))
+    {
+      memcpy(g_pixels, want, sizeof(g_pixels));
+    }
+  else
+    {
+      g_led_skips++;          /* 上一帧还没发完；下一拍重算再试 */
+    }
+
+  /* 推失败（上一帧还没发完）就什么都不记：下一拍重算，电平自会再比一次。 */
 }
 
-static int led_thread(int argc, char **argv)
+/* ---- sched 源：20 ms 的节拍 ------------------------------------------
+ *
+ * peek 只报"下一拍是什么时候"，不改状态（sched 每轮都会问，可能问很多次）。
+ * fire 推进自己的时刻表并采样。
+ */
+
+static bool led_peek(sched_src_t *src, uint64_t *due_us, sched_ev_t *ev)
 {
-  struct timespec ts =
-  {
-    .tv_sec  = 0,
-    .tv_nsec = WS_TICK_MS * 1000 * 1000,
-  };
+  (void)src;
 
-  (void)argc;
-  (void)argv;
-
-  for (;;)
+  if (!g_ready)
     {
-      led_tick();
-      nanosleep(&ts, NULL);   /* 被信号打断也无所谓，下一轮就补上 */
+      return false;
     }
 
-  return 0;
+  if (g_next_us == 0)
+    {
+      g_next_us = sched_now() + LED_TICK_US;
+    }
+
+  *due_us    = g_next_us;
+  ev->kind   = 0;
+  ev->a      = 0;
+  ev->b      = 0;
+  ev->arg    = 0;
+  return true;
 }
+
+static void led_fire(sched_src_t *src, const sched_ev_t *ev)
+{
+  uint64_t now = sched_now();
+  uint32_t span;
+
+  (void)src;
+  (void)ev;
+
+  if (!g_sampled)
+    {
+      /* 首拍：还没有上一拍，按名义周期算，避免把"上电以来"当成一个窗口。 */
+
+      g_sampled = true;
+      span      = LED_TICK_US;
+    }
+  else
+    {
+      span = (uint32_t)(now - g_last_us);
+    }
+
+  g_last_us = now;
+  led_sample(span);
+
+  g_led_fires++;
+  if (g_sampled && span > g_led_max_span_us)
+    {
+      g_led_max_span_us = span;
+    }
+
+  /* 下一拍按名义周期推进。**但如果这一拍已经晚了**（Core 1 刚被 park 去擦
+   * flash），就从现在重排、绝不补发 —— 补发会连推几帧，那才是"灯乱闪"。
+   *
+   * 判据是"新的 due 是否已经过去"，不是"晚了多少"：哪怕只迟到 1 µs，
+   * 补发的下一拍间隔也不到 20 ms，宁可从此刻重新起算。 */
+
+  g_next_us += LED_TICK_US;
+  if (g_next_us <= now)
+    {
+      g_next_us = now + LED_TICK_US;
+    }
+}
+
+static sched_src_t g_led_src =
+{
+  .name    = "led",
+  .peek    = led_peek,
+  .fire    = led_fire,
+  .service = NULL,
+  .ctx     = NULL,
+};
 
 /****************************************************************************
  * Public Functions
@@ -308,10 +445,10 @@ void ws_sid_activity(uint8_t addr, uint8_t data)
 
 int rp23xx_led_start(void)
 {
+  static const uint32_t blank[NUM_WS_LEDS];
   rp23xx_pio_sm_config c;
   uint32_t offset;
   int sm;
-  int pid;
   int i;
 
   if (g_ready)
@@ -358,12 +495,16 @@ int rp23xx_led_start(void)
       g_gate[i] = 0;
     }
 
-  g_digi = 0;
-  g_ready = true;
+  g_digi    = 0;
+  g_next_us = 0;
+  g_last_us = 0;
+  g_sampled = false;
+  g_ready   = true;
 
-  ws2812_update();          /* 先把链清空，别留着上次的残影 */
+  ws2812_update(blank);     /* 先把链清空，别留着上次的残影 */
 
-  pid = kthread_create("led_meter", SCHED_PRIORITY_DEFAULT, 1536,
-                       led_thread, NULL);
-  return pid < 0 ? pid : OK;
+  /* 20 ms 的节拍交给 Core 1 的 sched。这里只是登记，真正跑起来的时刻由
+   * timer1 决定——NuttX 的 10 ms tick 管不到它，这正是修偏差的关键。 */
+
+  return sched_register(&g_led_src) ? OK : -1;
 }

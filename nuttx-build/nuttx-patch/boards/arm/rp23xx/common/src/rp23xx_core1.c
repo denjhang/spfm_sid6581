@@ -72,6 +72,7 @@
 #include "hardware/rp23xx_timer.h"
 
 #include "rp23xx_core1.h"
+#include "rp23xx_led.h"
 #include "rp23xx_sched.h"
 
 /****************************************************************************
