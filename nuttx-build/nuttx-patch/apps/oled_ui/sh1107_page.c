@@ -372,6 +372,35 @@ static const uint8_t g_init[] =
   0xaf,
 };
 
+/* 上电/复位后先敲总线。
+ *
+ * **这是"软复位之后屏幕不动，只有彻底断电才好"的直接原因。**
+ *
+ * 软复位（reboot / 看门狗）不会断面板的 VCC，所以面板内部状态原封不动：
+ * 它可能正卡在一次传输里、拉着 SDA/SCL 不放，或者 GRAM 与列地址指针停在
+ * 乱处。这种情况下后面那 25 条初始化命令根本到不了它 —— 从机不应答，
+ * 主机看到的就是"屏幕定住"，而重新上电把面板自己的复位电路触发一遍，
+ * 一切又正常了。
+ *
+ * NuttX 的 CONFIG_I2C_RESET 已经打开，`I2CIOC_RESET` 会：
+ *   1. 把两根线临时切成 GPIO；
+ *   2. 敲最多 9 个 SCL 脉冲，让卡住的从机把没发的位移出去；
+ *   3. 发一个 START + STOP 复位从机状态机；
+ *   4. 切回 I2C 功能并复位 I2C 外设。
+ *
+ * 所以每次 open 都先来一遍 —— 健康路径上它只花几十微秒，总线本来就自由。
+ * 返回失败不拦路：有的实现不检查返回值，面板可能照样能用。 */
+
+static void sh1107_bus_reset(void)
+{
+  if (s_fd < 0)
+    {
+      return;
+    }
+
+  (void)ioctl(s_fd, I2CIOC_RESET, 0);
+}
+
 int sh1107_open(void)
 {
   size_t i;
@@ -387,6 +416,10 @@ int sh1107_open(void)
       printf("sh1107: open /dev/i2c0: %d\n", errno);
       return -1;
     }
+
+  /* 先清总线，再初始化面板。顺序不能反：总线还卡着的时候什么命令都发不出去。 */
+
+  sh1107_bus_reset();
 
   for (i = 0; i < sizeof(g_init); i++)
     {
@@ -418,6 +451,11 @@ int sh1107_recover(void)
 
   s_recovering = true;
   s_errors     = 0;
+
+  /* 深度恢复也必须先敲总线：走到这里通常就是"每次事务都失败"，
+   * 而从机卡住正是失败的原因。不清总线，重发 25 条命令一样没人应答。 */
+
+  sh1107_bus_reset();
 
   for (i = 0; i < sizeof(g_init); i++)
     {
