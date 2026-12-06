@@ -200,6 +200,42 @@ static void hw_mute(void)
     rpfm_sid_start();
 }
 
+/* The tune finished on its own: silence the chip **and close the gate**.
+ *
+ * hw_mute() alone leaves the gate open (it has to: it ENDs with START so the
+ * register clear runs). The consequence, measured on 2026-12-06, was that after
+ * "stream end" the board still reported status = PLAYING with an empty queue -
+ * the status bit lies, and anyone debugging by that bit concludes playback is
+ * still going.
+ *
+ * So: mute (clear the chip), let the clear run, then STOP once more. The second
+ * STOP is what makes the bit honest; it is also harmless, because the queue is
+ * already empty.
+ *
+ * **The wait is a plain sleep, not a poll of the queue level.** Polling would
+ * mean repeating EP0 `GET_REPORT`, and v1.15 established that ~340 of those a
+ * second wedges the control endpoint ("only works for 5 seconds"). A 40 ms
+ * sleep is far below that rate and is long enough: the clear is 25 dt==0
+ * events, i.e. one scheduler pass.
+ *
+ * Using this after every tune is safe for the next one: sched_reset() opens
+ * with its own CMD_SID_STOP anyway, and prefill runs while the gate is closed
+ * (the source queues events regardless; START is what releases them).
+ */
+static void hw_idle(void)
+{
+    if (opt.dry_run) return;
+    hw_mute();
+
+#ifdef _WIN32
+    Sleep(40);
+#else
+    usleep(40000);
+#endif
+
+    rpfm_sid_stop();
+}
+
 /* Leaving the program: IC# pulse, queue cleared, every register zeroed.
  *
  * hw_mute() is enough to stop the sound, but it leaves the chip powered with
@@ -1065,7 +1101,7 @@ static int run_playlist(const char *dir, int start_idx)
         opt.subsong = subsong;
         int key = 0;
         play_file(path, &key);
-        hw_mute();
+        hw_idle();
 
         int action = s_interrupt ? s_interrupt : kb_take();
         if (action == 'q') break;
@@ -1298,7 +1334,7 @@ int main(int argc, char **argv)
             opt.subsong = cur;
             int key = 0;
             rc = play_file(path, &key);
-            hw_mute();
+            hw_idle();
             if (rc == 2) break;
 
             int action = s_interrupt ? s_interrupt : kb_take();
@@ -1338,7 +1374,7 @@ int main(int argc, char **argv)
             hw_clear_regs();
             int key = 0;
             rc = play_file(path, &key);
-            hw_mute();
+            hw_idle();
             if (rc == 2) break;
 
             int action = s_interrupt ? s_interrupt : kb_take();
