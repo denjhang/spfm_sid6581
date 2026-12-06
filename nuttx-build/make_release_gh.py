@@ -1,4 +1,4 @@
-"""建 nuttx-v1.14 的 GitHub release，上传 bin/src 两个 zip。
+"""建 nuttx-v1.16 的 GitHub release，上传 bin/src 两个 zip。
 
 没有 gh CLI，token 从 git credential 取。
 
@@ -13,11 +13,11 @@ import subprocess
 import urllib.request
 
 REPO = "denjhang/spfm_sid6581"
-TAG = "nuttx-v1.15"
-NAME = "NuttX on RP2350 v1.15：投屏走中断 IN，不再只能操作 5 秒"
+TAG = "nuttx-v1.16"
+NAME = "NuttX on RP2350 v1.16：Core 1 归裸机，播放器跑在自己的定时器上"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NOTES = os.path.join(ROOT, "nuttx-build", "tmp", "relnotes-v115.md")
+NOTES = os.path.join(ROOT, "nuttx-build", "tmp", "relnotes-v116.md")
 
 
 def get_token():

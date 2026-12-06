@@ -1,28 +1,30 @@
-"""打包 nuttx-v1.14 的 bin 与 src 两个 zip。
+"""打包 nuttx-v1.16 的 bin 与 src 两个 zip。
 
-nuttx-v1.14：投屏 + 遥控功能上板（连续可用性仍受限，见下）
+nuttx-v1.16：Core 1 归裸机，播放器跑在自己的定时器上
 
-  - 投屏走 HID 上行，`mirror` 是可开关的独立 ELF
-  - GUI 有了显式"模拟 / 投屏"两个模式，顶部按钮唯一决定
-  - 遥控：旋钮 / OK / BACK / 回主页三档，SW 走**电平**（0x39）
-  - 长按进度条会动（板上 port_keys 把遥控电平与物理键 OR）
-  - 主机侧自愈：EP0 停摆后自动端口复位，3~17 秒恢复
-  - 文件日志 oled_sim.log（毫秒时间戳 + 每条下行写耗时）
-  - 窗口不在前台时不抢键盘（修掉"打字被干扰"）
-  - 五把无头验收工具：swprobe / keylat / cyclefile / kbtest / devwatch
+  - Core 1 不进 NuttX 调度：自己的向量表 / 栈 / timer1 alarm
+  - sched + sid_source + sid_hw 整体搬进板级，语义一条没改
+  - HID 的 CMD_SID_* 全部真干活（之前只计数）
+  - 擦 flash 时 park Core 1，边播边写文件不再复位
+  - WS2812 状态灯对齐 v1.9（四色 / 亮度上限 / 写入密度都一致）
+  - /dev/core1 现在带故障现场（ipsr/pc/lr）
 
-⚠ 这一版的真实边界：**连续只能操作约 5 秒**，之后 EP0 停摆等自愈。
-功能齐了，连续可用性没齐。固件侧根治 EP0 停摆还没做（三种改法试过回退）。
+⚠ 这一版的已知问题：**WS2812 灯的跟随有偏差** ——
+它不像 v1.9 那样跟着通道时序走，下一次修。
+
+音响 / 播放本身已经听过确认正常。
 
 历史：
-nuttx-v1.13：屏幕不再"随机死机"（I2C 超时 + 自动启动 + 三级自愈 + 四向旋转）
+nuttx-v1.15：投屏上行搬到中断 IN，不再“只能操作 5 秒”
+nuttx-v1.14：投屏 + 遥控（连续可用性仍受限）
+nuttx-v1.13：屏幕不再“随机死机”（I2C 超时 + 自动启动 + 三级自愈）
 nuttx-v1.7 ：屏幕变成终端（/dev/conmon + oled_term）
 """
 import os
 import zipfile
 
 ROOT = r"E:\working\zcode-projects\spfm_sid6581"
-TAG = "nuttx-v1.15"
+TAG = "nuttx-v1.16"
 
 OUT_BIN = os.path.join(ROOT, f"spfm_sid6581-{TAG}-bin.zip")
 OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
@@ -30,10 +32,10 @@ OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
 # 固件产物 + 上位机工具 + 已编好的热加载 app
 BIN_FILES = [
     # 本版固件（含 CMD_UI_SW 0x39 的 SW 电平通道）
-    ("nuttx-build/nuttx-hidmirror-inuplink.uf2", "firmware/nuttx-v1.15.uf2"),
-    ("nuttx-build/tmp/nuttx-v115.config",       "firmware/nuttx-v1.15.config"),
-    # 上一版（屏幕 v1.13）
-    ("nuttx-build/nuttx-usbnsh-v114.uf2",       "firmware/prev-v1.13.uf2"),
+    ("nuttx-build/nuttx-led.uf2",               "firmware/nuttx-v1.16.uf2"),
+    ("nuttx-build/tmp/nuttx-v116.config",       "firmware/nuttx-v1.16.config"),
+    # 上一版（投屏中断 IN）
+    ("nuttx-build/nuttx-hidmirror-inuplink.uf2", "firmware/prev-v1.15.uf2"),
     # 救砖用的 CDC-only 固件
     ("nuttx-build/nuttx-recovery-cdc-only.uf2", "firmware/nuttx-recovery-cdc-only.uf2"),
 
@@ -66,6 +68,8 @@ BIN_FILES = [
     ("nuttx-build/tools/intrsoak.exe",          "tools/intrsoak.exe"),
 
     # 上位机文件/命令通道
+    # 播放器本体（上一版漏了，他跑的就是这个）
+    ("build/rpfm_sid.exe",                      "host/rpfm_sid.exe"),
     ("build/rpfm_fs.exe",                       "host/rpfm_fs.exe"),
     ("build/rpfm_bootsel.exe",                  "host/rpfm_bootsel.exe"),
     ("build/hidbench.exe",                      "host/hidbench.exe"),
@@ -86,6 +90,7 @@ BIN_FILES = [
 
     ("rp2350/tools/rpfm_link.h",                "host-src/rpfm_link.h"),
     ("rp2350/tools/rpfm_link.c",                "host-src/rpfm_link.c"),
+    ("rp2350/tools/rpfm_sid.c",                 "host-src/rpfm_sid.c"),
     ("rp2350/tools/rpfm_fs.c",                  "host-src/rpfm_fs.c"),
     ("rp2350/tools/rpfm_bootsel.c",             "host-src/rpfm_bootsel.c"),
     ("rp2350/tools/hidbench.c",                 "host-src/hidbench.c"),
@@ -122,6 +127,7 @@ SRC_FILES = [
     # 上位机工具：源码 + 一键重编脚本
     "rp2350/tools/rpfm_link.c",
     "rp2350/tools/rpfm_link.h",
+    "rp2350/tools/rpfm_sid.c",
     "rp2350/tools/rpfm_fs.c",
     "rp2350/tools/rpfm_bootsel.c",
     "rp2350/tools/hidbench.c",
@@ -137,6 +143,9 @@ SKIP_EXT = {".o", ".obj", ".a", ".elf", ".uf2", ".bin", ".hex",
 SKIP_NAMES = {"__pycache__", ".git", "build"}
 
 DOCS_BIN = (
+    "docs/Core1归裸机_第0步.md",
+    "docs/Core1归裸机_第1步.md",
+    "docs/WS2812状态灯_对齐v1.9.md",
     "docs/投屏卡死_自动恢复.md",
     "docs/实时投屏_HID.md",
     "docs/板子卡死_远程复位办法.md",
@@ -176,7 +185,7 @@ def make_bin():
             if add_file(zf, os.path.join(ROOT, doc),
                         os.path.join("docs", os.path.basename(doc))):
                 n += 1
-        if add_file(zf, os.path.join(ROOT, "nuttx-build/tmp/relnotes-v115.md"),
+        if add_file(zf, os.path.join(ROOT, "nuttx-build/tmp/relnotes-v116.md"),
                     "RELEASE-NOTES.md"):
             n += 1
     print("bin:", OUT_BIN, os.path.getsize(OUT_BIN), "B,", n, "files")
