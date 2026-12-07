@@ -732,7 +732,7 @@ static int pk_key_from_reg(uint16_t reg)
  * 比例三种都一样：黑 2 px / 白 3 px = 67%、黑 6 px / 白 10 px = 60%
  * （NanoDrive 75% / 60%，128 px 上这是最接近的整数比。）
  */
-int g_pk_style = 0;
+int g_pk_style = 2;   /* 默认 2 = 实心+缝（用户 2026-12-08 指定） */
 
 void oled_ui_set_piano_style(int style)
 {
@@ -767,48 +767,44 @@ static void pk_draw_voice(lm_gfx_t *g, int y, int key, int gated)
 
       if (g_pk_style == 0)
         {
-          /* 空心；按下全填充 */
+          lm_frame(g, (float)x, (float)y, (float)PK_WHITE_W, (float)PK_H);
+
+          /* 按下 = 下半内芯反色（边框不动） */
           if (k == key)
             {
-              lm_box(g, (float)x, (float)y,
-                     (float)PK_WHITE_W, (float)PK_H);
-            }
-          else
-            {
-              lm_frame(g, (float)x, (float)y,
-                       (float)PK_WHITE_W, (float)PK_H);
+              lm_gfx_mode(g, LM_XOR);
+              lm_box(g, (float)x + 1, (float)(y + PK_H / 2),
+                     1.f, (float)(PK_H - PK_H / 2 - 1));
+              lm_gfx_mode(g, LM_SET);
             }
         }
       else if (g_pk_style == 1)
         {
-          /* 实心；按下挖空成边框（反色） */
+          lm_box(g, (float)x, (float)y, (float)PK_WHITE_W, (float)PK_H);
+
+          /* 按下 = 下半内芯反色（边框不动） */
           if (k == key)
             {
-              lm_gfx_mode(g, LM_CLEAR);
-              lm_box(g, (float)x, (float)y,
-                     (float)PK_WHITE_W, (float)PK_H);
+              lm_gfx_mode(g, LM_XOR);
+              lm_box(g, (float)x + 1, (float)(y + PK_H / 2),
+                     1.f, (float)(PK_H - PK_H / 2 - 1));
               lm_gfx_mode(g, LM_SET);
-              lm_frame(g, (float)x, (float)y,
-                       (float)PK_WHITE_W, (float)PK_H);
-            }
-          else
-            {
-              lm_box(g, (float)x, (float)y,
-                     (float)PK_WHITE_W, (float)PK_H);
             }
         }
       else
         {
-          /* 2 px 实心 + 1 px 缝；按下把缝也填满 */
+          /* 2 px 实心 + 1 px 缝 */
+          lm_box(g, (float)x, (float)y,
+                 (float)(PK_WHITE_W - 1), (float)PK_H);
+
+          /* 点亮 = 下半部分反色，且不碰最底一行（键盘下沿保持连续）。
+           * 用户 2026-12-08：点亮的琴键给一半做反色，是下半部分，不反边框。 */
           if (k == key)
             {
-              lm_box(g, (float)x, (float)y,
-                     (float)PK_WHITE_W, (float)PK_H);
-            }
-          else
-            {
-              lm_box(g, (float)x, (float)y,
-                     (float)(PK_WHITE_W - 1), (float)PK_H);
+              lm_gfx_mode(g, LM_XOR);
+              lm_box(g, (float)x, (float)(y + PK_H / 2),
+                     (float)(PK_WHITE_W - 1), (float)(PK_H - PK_H / 2 - 1));
+              lm_gfx_mode(g, LM_SET);
             }
         }
     }
@@ -941,95 +937,162 @@ static void st_update(lm_page_t *p, float dt)
   lm_marquee_update(&s_st_marquee, dt);
 }
 
+/* 通道参数行：`CH1 sin F8A0 R- V0F`
+ *
+ * 4x6 字体约 4 px/字符，18 字符 = 72 px，右侧留白不挤。
+ * 这一行同时是两块钢琴之间的分隔带 —— 用户要求"钢琴不能全部紧贴在一起"。
+ */
+static const char *pk_wave_name(uint8_t ctrl)
+{
+  uint8_t w = ctrl & 0xf0;
+
+  if (w == 0x00) return "off";
+  if (w & 0x80)  return "nse";
+  if (w & 0x40)  return "pls";
+  if (w & 0x20)  return "saw";
+  return "tri";
+}
+
+static void pk_channel_line(lm_gfx_t *g, int y, int ch,
+                            const volatile uint8_t *r)
+{
+  char    b[32];
+  int     ctrl, vol, base;
+  uint16_t cut;
+  int     routed;
+  int     ring;
+
+  base   = (ch - 1) * 7;              /* 0x00 / 0x07 / 0x0E */
+  ctrl   = r[base + 4];
+  vol    = r[base + 6] >> 4;
+  ring   = (ch != 2) && (ctrl & 0x04);
+  cut    = (uint16_t)(((r[0x16] & 0x07) << 8) | r[0x15]);
+  routed = (r[0x17] >> (ch - 1)) & 1;
+
+  if (routed)
+    {
+      snprintf(b, sizeof(b), "CH%d %s %03X %c V%X",
+               ch, pk_wave_name((uint8_t)ctrl), cut, ring ? '+' : '-', vol);
+    }
+  else
+    {
+      snprintf(b, sizeof(b), "CH%d %s --- %c V%X",
+               ch, pk_wave_name((uint8_t)ctrl), ring ? '+' : '-', vol);
+    }
+
+  lm_font(g, LM_FONT_TINY);
+  lm_text(g, 1, y, b);
+}
+
 static void st_render(lm_page_t *p, lm_gfx_t *g)
 {
   status_t *s = (status_t *)p;
-  int v1 = -1;
-  int v2 = -1;
-  int v3 = -1;
-  int g1 = 0;
-  int g2 = 0;
-  int g3 = 0;
-  int vol = 0;
-  int have = 0;
-  int i;
+  int   v1 = -1, v2 = -1, v3 = -1;
+  int   g1 = 0, g2 = 0, g3 = 0;
+  int   vol = 0;
+  int   have = 0;
+  int   elapsed = 0, len = 300;
+  int   cur = 0, tot = 0, fcur = 0, ftot = 0;
+  const char *dir = "sid/games";
 
   status_bar(p->ui, g, 0);
   lm_dotted_hline(g, 0, 8, LM_W, 2);
 
-  lm_marquee_draw(&s_st_marquee, g, 2, 10);
+  lm_marquee_draw(&s_st_marquee, g, 2, 9);
 
 #ifdef HAVE_MIRROR_SHM
   if (s_mirror_shm != NULL)
     {
       const volatile uint8_t *r = s_mirror_shm->sid_reg;
 
-      v1 = pk_voice_key(r, 0x01);            /* voice 1: freq 00/01, ctrl 04 */
-      v2 = pk_voice_key(r, 0x08);            /* voice 2: freq 07/08, ctrl 0B */
-      v3 = pk_voice_key(r, 0x0F);            /* voice 3: freq 0E/0F, ctrl 12 */
+      v1 = pk_voice_key(r, 0x01);
+      v2 = pk_voice_key(r, 0x08);
+      v3 = pk_voice_key(r, 0x0F);
       g1 = (r[0x04] & 0x01) != 0;
       g2 = (r[0x0B] & 0x01) != 0;
       g3 = (r[0x12] & 0x01) != 0;
-      vol  = r[0x18] & 0x0f;                 /* $D418 低 4 位 = 主音量 */
+      vol = r[0x18] & 0x0f;
       have = 1;
+
+      elapsed = (int)s_mirror_shm->elapsed_s;
+      len     = (int)s_mirror_shm->len_s;
+      if (len <= 0) len = 300;
+
+      cur  = (int)s_mirror_shm->subsong_cur;
+      tot  = (int)s_mirror_shm->subsong_n;
+      fcur = (int)s_mirror_shm->file_cur;
+      ftot = (int)s_mirror_shm->file_n;
+
+      if (s_mirror_shm->dirname[0] != ' ')
+        {
+          dir = (const char *)s_mirror_shm->dirname;
+        }
+
+      /* 三行通道参数 + 三行钢琴，交替排列 */
+      pk_channel_line(g, 19, 1, r);
+      pk_draw_voice(g, 25, v1, g1);
+      pk_channel_line(g, 36, 2, r);
+      pk_draw_voice(g, 42, v2, g2);
+      pk_channel_line(g, 53, 3, r);
+      pk_draw_voice(g, 59, v3, g3);
     }
+  else
 #endif
-
-  /* 三个通道的钢琴：20..51 */
-  pk_draw_voice(g, 20, v1, g1);
-  pk_draw_voice(g, 31, v2, g2);
-  pk_draw_voice(g, 42, v3, g3);
-
-  /* $D418 音量条：56..64，和钢琴等宽。
-   *
-   * 注意它大部分时间是满的（多数曲子第一帧就写 0x0F），这是正常的 ——
-   * 它确实是音量，不是活跃度。WS2812 红灯看的是写入密度，两者不是一回事。 */
-  lm_frame(g, (float)PK_X0, 56, (float)PK_TOTAL_W, 9);
-
-  if (have && vol > 0)
     {
-      lm_box(g, (float)PK_X0 + 1, 57,
-             (float)(PK_TOTAL_W - 2) * (float)vol / 15.f, 7);
+      /* 没有共享内存：仍画出骨架，只是全未按 */
+      pk_draw_voice(g, 25, v1, g1);
+      pk_draw_voice(g, 42, v2, g2);
+      pk_draw_voice(g, 59, v3, g3);
     }
 
-  /* 进度条：保持原样。曲长不明、默认无限循环，做百分比是假的，
-   * 这里只保留"有个东西在慢慢走"的观感 —— 用 phase 低频率来回。 */
+  /* ---- $D418 总音量：高 5 px，左侧写 4018 标签 ---- */
   {
-    float t = 0.5f + 0.5f * lm_sinf(s->phase * 0.35f);
+    int lab_w = 20;          /* "4018" + 空隙 */
+    int bar_w = PK_TOTAL_W - lab_w;
 
-    lm_frame(g, 4, 68, LM_W - 8, 9);
-    lm_box(g, 5, 69, (LM_W - 10) * t, 7);
-  }
+    lm_font(g, LM_FONT_TINY);
+    lm_text(g, PK_X0, 70, "4018");
 
-  /* 目录名：82..90 */
-  lm_font(g, LM_FONT_TINY);
+    lm_frame(g, (float)(PK_X0 + lab_w), 70, (float)bar_w, 5);
 
-  {
-    const char *dir = "sid/games";
-
-#ifdef HAVE_MIRROR_SHM
-    if (s_mirror_shm != NULL && s_mirror_shm->dirname[0] != '\0')
+    if (have && vol > 0)
       {
-        dir = (const char *)s_mirror_shm->dirname;
+        lm_box(g, (float)(PK_X0 + lab_w + 1), 71,
+               (float)(bar_w - 2) * (float)vol / 15.f, 3);
       }
-#endif
-
-    lm_text(g, 4, 82, dir);
   }
 
-  /* 子曲 / 文件序号：94..104 */
+  /* ---- 进度条：高 5 px，左侧 M:SS / 5:00 ---- */
+  {
+    char  tb[24];
+    int   text_w = 46;
+    int   bar_x  = PK_X0 + text_w;
+    int   bar_w  = PK_TOTAL_W - text_w - 2;
+    float t      = (float)elapsed / (float)len;
+
+    if (t < 0.f) t = 0.f;
+    if (t > 1.f) t = 1.f;
+
+    snprintf(tb, sizeof(tb), "%d:%02d / %d:%02d",
+             elapsed / 60, elapsed % 60, len / 60, len % 60);
+
+    lm_font(g, LM_FONT_TINY);
+    lm_text(g, PK_X0, 76, tb);
+
+    lm_frame(g, (float)bar_x, 76, (float)bar_w, 5);
+
+    if (t > 0.f)
+      {
+        lm_box(g, (float)(bar_x + 1), 77, (float)(bar_w - 2) * t, 3);
+      }
+  }
+
+  /* ---- 底部两行 ---- */
+  lm_font(g, LM_FONT_TINY);
+  lm_text(g, PK_X0, 84, dir);
+
   {
     char b[32];
-    int  cur = 0;
-    int  tot = 0;
-
-#ifdef HAVE_MIRROR_SHM
-    if (s_mirror_shm != NULL)
-      {
-        cur = (int)s_mirror_shm->subsong_cur;
-        tot = (int)s_mirror_shm->subsong_n;
-      }
-#endif
 
     if (tot > 0)
       {
@@ -1040,26 +1103,19 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
         snprintf(b, sizeof(b), "subsong -/-");
       }
 
-    lm_text(g, 4, 94, b);
+    lm_text(g, PK_X0, 93, b);
 
-#ifdef HAVE_MIRROR_SHM
-    if (s_mirror_shm != NULL && s_mirror_shm->file_n > 0)
+    if (ftot > 0)
       {
-        snprintf(b, sizeof(b), "file %u/%u",
-                 (unsigned)s_mirror_shm->file_cur,
-                 (unsigned)s_mirror_shm->file_n);
-        lm_text_right(g, LM_W - 4, 94, b);
+        snprintf(b, sizeof(b), "file %d/%d", fcur, ftot);
+        lm_text_right(g, LM_W - 2, 93, b);
       }
-#endif
   }
 
-  /* 按住 SW 时的提示：切文件模式 */
   if (s->lock_file)
     {
-      lm_text(g, 4, 106, "[file mode]");
+      lm_text(g, PK_X0, 103, "[file]");
     }
-
-  (void)i;
 }
 
 static const lm_page_ops_t status_ops =

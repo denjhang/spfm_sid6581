@@ -41,6 +41,40 @@ static HANDLE            s_thread;
 static volatile int      s_subsong;           /* 当前子曲（0 基） */
 static volatile int      s_subsong_n;
 static volatile int      s_playing;
+static volatile int      s_backend = HOST_AUDIO_BACKEND_WINMM;
+static void             *s_hwnd;
+
+/* 每首固定放 300 s（.sid 没有长度元数据），到点换下一首。 */
+#define PLAY_SECONDS  300
+
+/* 内置曲目表：上面这些放完了就按目录往下走。路径相对仓库根。 */
+static const char *s_builtin[] =
+{
+    "sid/games/A_Pig_Quest.sid",
+    "sid/games/Great_Giana_Sisters_PSID.sid",
+    "sid/games/R-Type.sid",
+};
+#define BUILTIN_N ((int)(sizeof(s_builtin) / sizeof(s_builtin[0])))
+
+void host_player_set_backend(int backend)
+{
+    s_backend = backend;
+}
+
+int host_player_get_backend(void)
+{
+    return s_backend;
+}
+
+void host_player_set_hwnd(void *hwnd)
+{
+    s_hwnd = hwnd;
+}
+
+unsigned host_player_audio_dropped(void)
+{
+    return host_audio_dropped();
+}
 
 int host_player_is_playing(void) { return s_playing; }
 int host_player_subsong(void)     { return s_subsong; }
@@ -122,6 +156,82 @@ static void publish_song_info(const char *path, int subsong)
     host_sidstate_set_time(8 * 60);    /* 东八区；模拟器里直接取 PC 时间 */
 }
 
+
+/* ---- 5 分钟到点后的换曲 --------------------------------------------
+ *
+ * 顺序：内置曲目表 -> 当前目录的下一首 -> 目录末尾回到第 1 首。
+ *
+ * 目录枚举用 FindFirstFile，只认 .sid（大小写不敏感），跳过子目录。
+ * 之所以要枚举：用户要求"内置曲目用完之后切换下一曲"，
+ * 而 .sid 本身没有播放顺序信息。
+ */
+static int  s_builtin_idx = -1;     /* -1 = 不在内置表里 */
+static char s_dir[512];
+
+/* 把目录里的 .sid 收集成路径数组，返回个数（最多 cap 个）。 */
+static int scan_dir(const char *dir, char paths[][512], int cap)
+{
+    char          pat[600];
+    WIN32_FIND_DATAA fd;
+    HANDLE        h;
+    int           n = 0;
+
+    snprintf(pat, sizeof(pat), "%s/%s", dir, "*.sid");
+    h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+
+    do {
+        const char *e = fd.cFileName;
+        size_t      len = strlen(e);
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (len < 5) continue;
+        if (n >= cap) break;
+
+        snprintf(paths[n], 512, "%s/%s", dir, e);
+        n++;
+    } while (FindNextFileA(h, &fd));
+
+    FindClose(h);
+    return n;
+}
+
+/* 换到下一首：先走内置表，再走目录。 */
+static void player_advance_track(void)
+{
+    static char paths[256][512];
+    int         n, i, cur = -1;
+
+    /* 1) 内置表还没走完 */
+    if (s_builtin_idx >= 0 && s_builtin_idx + 1 < BUILTIN_N) {
+        s_builtin_idx++;
+        snprintf(s_path, sizeof(s_path), "%s", s_builtin[s_builtin_idx]);
+        return;
+    }
+
+    /* 2) 走目录 */
+    n = scan_dir(s_dir, paths, 256);
+    if (n <= 0) {
+        /* 目录读不到：回到内置表第 1 首 */
+        s_builtin_idx = 0;
+        snprintf(s_path, sizeof(s_path), "%s", s_builtin[0]);
+        return;
+    }
+
+    for (i = 0; i < n; i++) {
+        const char *a = strrchr(paths[i], '/');
+        const char *b = strrchr(s_path, '/');
+        const char *c = strrchr(s_path, 0x5C);
+        const char *cur_name = (c > b) ? c : b;
+
+        if (a && cur_name && strcmp(a, cur_name) == 0) { cur = i; break; }
+    }
+
+    i = (cur < 0) ? 0 : (cur + 1) % n;
+    s_builtin_idx = -1;
+    snprintf(s_path, sizeof(s_path), "%s", paths[i]);
+}
+
 /* 打开并跑一首。子曲变化时重开（libsidplayfp 的 selectSong 也能换，
  * 但重开最干净，模拟器不在乎那点开销）。 */
 static void play_loop(void)
@@ -133,6 +243,8 @@ static void play_loop(void)
         sid_lsfp_stream_t *st;
         double frame_ms;
         unsigned last;
+        DWORD    t0;
+        int      adv_file = 0;      /* 5 分钟到点：换曲 */
         int want_subsong = -1;      /* 内层置它表示"换子曲后重开" */
 
         st = sid_lsfp_stream_open(s_path, subsong, err, sizeof(err));
@@ -149,6 +261,7 @@ static void play_loop(void)
 
         frame_ms = sid_lsfp_stream_frame_ms(st);
 
+
         /* 声音：按曲子的 PAL/NTSC 时钟开 reSIDfp + waveOut。
          * 打不开（没有声卡）不影响屏幕，静音继续跑。 */
         {
@@ -159,12 +272,15 @@ static void play_loop(void)
                 clock_hz = hdr.clock_hz;
             }
 
-            if (host_audio_open(clock_hz, 0) != 0) {
+            if (host_audio_open(clock_hz, 0, s_backend, s_hwnd) != 0) {
                 fprintf(stderr, "host_audio: no output device, silent\n");
             }
         }
 
         last = GetTickCount();
+        t0 = GetTickCount();
+        adv_file = 0;
+        host_sidstate_set_progress(0, PLAY_SECONDS);
 
         while (s_run) {
             const sid_event_t *ev = NULL;
@@ -189,14 +305,17 @@ static void play_loop(void)
                 break;
             }
 
+            /* 屏幕和声音分开两条路：
+             *   屏幕 —— 立刻生效（跟手）
+             *   声音 —— 带上 t_ms 塞进事件队列，音频线程按样本计数消费
+             *
+             * **这里绝不渲染、绝不 Sleep 等队列。** 上一版就是在这里
+             * 调 render() 灌队列，队列满了 Sleep(2)，把帧节拍拖成 30~40 ms，
+             * 于是声音一顿一顿的。 */
             for (size_t i = 0; i < n; i++) {
                 host_sidstate_write(ev[i].reg, ev[i].val);
-                host_audio_write(ev[i].reg, ev[i].val);
+                host_audio_write(ev[i].t_ms, ev[i].reg, ev[i].val);
             }
-
-            /* 渲染这一帧的音频（PAL 一帧 = 19.96 ms = 880 个 44.1 kHz 样本）。
-             * 丢进队列会自己按实时节流，所以这里不需要再看表。 */
-            host_audio_render((size_t)(frame_ms * 44.1 + 0.5));
 
             /* 每 2 s 校一次时间（板上是 10 s，模拟器里勤一点便于观察） */
             {
@@ -204,6 +323,21 @@ static void play_loop(void)
                 if (GetTickCount() - last_time > 2000) {
                     last_time = GetTickCount();
                     host_sidstate_set_time(8 * 60);
+                }
+            }
+
+            /* 5 分钟到点：换下一首（不是换子曲，是换曲） */
+            {
+                DWORD elapsed_ms = GetTickCount() - t0;
+                int   el = (int)(elapsed_ms / 1000);
+
+                if (el > PLAY_SECONDS) el = PLAY_SECONDS;
+                if ((el & 1) == 0)    /* 每 2 s 刷一次 shm 就够 */
+                    host_sidstate_set_progress(el, PLAY_SECONDS);
+
+                if (el >= PLAY_SECONDS) {
+                    adv_file = 1;
+                    break;
                 }
             }
 
@@ -216,9 +350,15 @@ static void play_loop(void)
         }
 
         sid_lsfp_stream_close(st);
-        host_audio_close();
+        host_audio_reset();     /* 下一轮的子曲从 t=0 重排，但时间轴不跳 */
 
         if (!s_run) break;
+
+        if (adv_file) {
+            player_advance_track();
+            subsong = 0;
+            continue;
+        }
 
         /* **只在曲终时回 0，换子曲时用新值。** 早先这里无条件
          * `if (s_pending_subsong < 0) subsong = 0`，于是刚切完的子曲
@@ -227,6 +367,7 @@ static void play_loop(void)
     }
 
     s_playing = 0;
+    host_audio_close();
 }
 
 static unsigned __stdcall player_thread(void *arg)
@@ -238,9 +379,35 @@ static unsigned __stdcall player_thread(void *arg)
 
 int host_player_open(const char *path, int subsong)
 {
+    const char *a, *b, *sep;
+
     host_player_stop();
 
     snprintf(s_path, sizeof(s_path), "%s", path);
+
+    /* 记住目录（5 分钟换曲时要用） */
+    a = strrchr(path, 0x5C);
+    b = strrchr(path, '/');
+    sep = (a > b) ? a : b;
+    if (sep) {
+        size_t n = (size_t)(sep - path);
+        if (n >= sizeof(s_dir)) n = sizeof(s_dir) - 1;
+        memcpy(s_dir, path, n);
+        s_dir[n] = 0;
+    } else {
+        snprintf(s_dir, sizeof(s_dir), ".");
+    }
+
+    /* 打开的是不是内置表里的那一首 */
+    s_builtin_idx = -1;
+    for (int i = 0; i < BUILTIN_N; i++) {
+        const char *p = strrchr(s_builtin[i], '/');
+        const char *q = strrchr(s_path, '/');
+        const char *w = strrchr(s_path, 0x5C);
+        const char *nm = (w > q) ? w : q;
+
+        if (p && nm && strcmp(p, nm) == 0) { s_builtin_idx = i; break; }
+    }
     s_pending_subsong = subsong;
     s_pending_file = 0;
     s_run = 1;
@@ -259,6 +426,7 @@ void host_player_stop(void)
         s_thread = NULL;
     }
     s_playing = 0;
+    host_audio_close();
 }
 
 void host_player_next_subsong(int delta)

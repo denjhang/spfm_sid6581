@@ -45,7 +45,7 @@
 #endif
 
 #define MSHM_MAGIC      0x4D53484Du     /* "MSHM" */
-#define MSHM_VERSION    2               /* 2 = 加了播放信息 / SID 影子 / nav */
+#define MSHM_VERSION    3               /* 3 = 加 elapsed_s / len_s（进度条） */
 
 #define MSHM_FRAME_BYTES  2048          /* 128 x 16 页 */
 #define MSHM_PAYLOAD_MAX  44            /* 上行报告 20..63 */
@@ -160,6 +160,9 @@ struct mshm_s
   /* 序号：主机知道自己在播第几首/第几子曲，板上只负责显示。1 基。 */
   volatile uint16_t subsong_cur, subsong_n;
   volatile uint16_t file_cur,    file_n;
+  /* 这首已经放了多少秒（进度条用）。0..300，到 300 主机就换曲。 */
+  volatile uint16_t elapsed_s;
+  volatile uint16_t len_s;              /* 这首的目标时长，现在恒 300 */
 
   /* ---- 板端 SID 影子寄存器（rpfm_rxreport 顺手写，oled_ui 读）----
    *

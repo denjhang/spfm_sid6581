@@ -87,6 +87,13 @@ void host_sidstate_set_song(const char *title, const char *dirname,
     s_shm.info_seq++;
 }
 
+/* 进度条：这首已经放了 elapsed_s 秒，目标 len_s 秒。 */
+void host_sidstate_set_progress(int elapsed_s, int len_s)
+{
+    s_shm.elapsed_s = (uint16_t)(elapsed_s > 0 ? elapsed_s : 0);
+    s_shm.len_s     = (uint16_t)(len_s > 0 ? len_s : 0);
+}
+
 void host_sidstate_set_time(int32_t tz_off_min)
 {
     s_shm.unix_time  = (uint32_t)time(NULL);

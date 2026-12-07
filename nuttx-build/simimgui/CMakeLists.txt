@@ -201,4 +201,5 @@ target_link_libraries(OledSimulator PRIVATE
     hid
     setupapi
     dbghelp
+    dsound
 )

@@ -20,6 +20,18 @@ int  host_player_subsong(void);
 /* 子曲 +1 / -1 */
 void host_player_next_subsong(int delta);
 
+/* 音频后端：0 = WinMM(waveOut)，1 = DirectSound。默认 WinMM。
+ * 从设置里改，正在播放时切换会重开输出。 */
+void host_player_set_backend(int backend);
+int  host_player_get_backend(void);
+
+/* 主窗口句柄（DirectSound 的 SetCooperativeLevel 要用）。
+ * main.cpp 建完窗口就调一次。 */
+void host_player_set_hwnd(void *hwnd);
+
+/* 音频因队列满丢掉的写次数（正常 0）。 */
+unsigned host_player_audio_dropped(void);
+
 /* 把板端 nav 环里的旋钮意图取出来执行（主循环每帧调一次） */
 void host_player_pump_nav(void);
 
