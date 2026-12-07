@@ -132,6 +132,7 @@ static void play_loop(void)
         sid_lsfp_stream_t *st;
         double frame_ms;
         unsigned last;
+        int want_subsong = -1;      /* 内层置它表示"换子曲后重开" */
 
         st = sid_lsfp_stream_open(s_path, subsong, err, sizeof(err));
         if (!st) {
@@ -157,7 +158,7 @@ static void play_loop(void)
 
             /* 换子曲：跳出内层，删掉流重开 */
             if (s_pending_subsong >= 0) {
-                subsong = s_pending_subsong;
+                want_subsong = s_pending_subsong;
                 s_pending_subsong = -1;
                 break;
             }
@@ -195,8 +196,12 @@ static void play_loop(void)
 
         sid_lsfp_stream_close(st);
 
-        if (s_pending_subsong < 0 && !s_run) break;
-        if (s_pending_subsong < 0) subsong = 0;   /* 曲终重来 */
+        if (!s_run) break;
+
+        /* **只在曲终时回 0，换子曲时用新值。** 早先这里无条件
+         * `if (s_pending_subsong < 0) subsong = 0`，于是刚切完的子曲
+         * 又被拧回第 1 首 —— 屏幕上永远显示 [1/16]。 */
+        subsong = (want_subsong >= 0) ? want_subsong : 0;
     }
 
     s_playing = 0;
