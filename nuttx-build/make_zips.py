@@ -1,4 +1,4 @@
-"""打包 nuttx-v1.16 的 bin 与 src 两个 zip。
+"""打包 nuttx-v1.18 的 bin 与 src 两个 zip。
 
 nuttx-v1.17：关屏不再重启 USB，屏和 SID 重新可以共存
 
@@ -24,7 +24,7 @@ import os
 import zipfile
 
 ROOT = r"E:\working\zcode-projects\spfm_sid6581"
-TAG = "nuttx-v1.17"
+TAG = "nuttx-v1.18"
 
 OUT_BIN = os.path.join(ROOT, f"spfm_sid6581-{TAG}-bin.zip")
 OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
@@ -32,10 +32,10 @@ OUT_SRC = os.path.join(ROOT, f"spfm_sid6581-{TAG}-src.zip")
 # 固件产物 + 上位机工具 + 已编好的热加载 app
 BIN_FILES = [
     # 本版固件（含 CMD_UI_SW 0x39 的 SW 电平通道）
-    ("nuttx-build/nuttx-led.uf2",               "firmware/nuttx-v1.17.uf2"),
-    ("nuttx-build/tmp/nuttx-v116.config",       "firmware/nuttx-v1.17.config"),
+    ("nuttx-build/nuttx-led-v118.uf2",          "firmware/nuttx-v1.18.uf2"),
+    ("nuttx-build/tmp/nuttx-v116.config",       "firmware/nuttx-v1.18.config"),
     # 上一版（投屏中断 IN）
-    ("nuttx-build/nuttx-hidmirror-inuplink.uf2", "firmware/prev-v1.15.uf2"),
+    ("nuttx-build/nuttx-led.uf2",               "firmware/prev-v1.17.uf2"),
     # 救砖用的 CDC-only 固件
     ("nuttx-build/nuttx-recovery-cdc-only.uf2", "firmware/nuttx-recovery-cdc-only.uf2"),
 
@@ -43,8 +43,9 @@ BIN_FILES = [
     ("nuttx-build/simimgui/bin/OledSimulator.exe", "gui/OledSimulator.exe"),
 
     # 已经编好的热加载 app，可以直接 put 上去
-    ("nuttx-build/tmp/oled_ui-v117.elf",        "apps/oled_ui"),
-    ("nuttx-build/tmp/mirror-v115.elf",         "apps/mirror"),
+    ("nuttx-build/tmp/oled_ui.elf",             "apps/oled_ui"),
+    ("nuttx-build/tmp/mirror.elf",              "apps/mirror"),
+    ("nuttx-build/tmp/oledreset.elf",          "apps/oledreset"),
 
     # 无头验收工具（大多链的是 GUI 那份 mirror_hid.cpp）
     ("nuttx-build/tools/swprobe.exe",           "tools/swprobe.exe"),
@@ -186,7 +187,7 @@ def make_bin():
             if add_file(zf, os.path.join(ROOT, doc),
                         os.path.join("docs", os.path.basename(doc))):
                 n += 1
-        if add_file(zf, os.path.join(ROOT, "nuttx-build/tmp/relnotes-v117.md"),
+        if add_file(zf, os.path.join(ROOT, "nuttx-build/tmp/relnotes-v118.md"),
                     "RELEASE-NOTES.md"):
             n += 1
     print("bin:", OUT_BIN, os.path.getsize(OUT_BIN), "B,", n, "files")

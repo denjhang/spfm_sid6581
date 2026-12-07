@@ -1,0 +1,13 @@
+############################################################################
+# apps/examples/elf/tests/oledreset/Kconfig
+############################################################################
+
+config EXAMPLES_ELF_OLEDRESET
+	bool "bit-bang OLED panel recovery"
+	default y
+	depends on USBHIDDEV_COMPOSITE
+	---help---
+		Runs the SH1107 through a bit-banged I2C recovery: unwedge the bus,
+		re-send the 25 init bytes, clear GRAM and ask the UI to repaint.
+		Only needed when the panel wedges the bus; the panel watchdog does
+		this automatically.
