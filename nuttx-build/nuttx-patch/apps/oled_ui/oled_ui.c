@@ -2416,6 +2416,29 @@ int main(int argc, char **argv)
 
         lm_ui_tick(&s_ui);
 
+        /* **面板关掉时要让出 CPU，否则喂狗线程会被饿死。**
+         *
+         * 关屏之后 lm_ui_step 在 power == LM_PWR_OFF 处直接 return，这一轮
+         * 既不刷 I2C、也不阻塞；循环里只剩 enc_burst_us(500) 那段忙等，
+         * 于是 oled_ui（优先级 100）一直可运行，优先级 90 的 usbguard
+         * 永远排不上队 —— 10 秒硬件看门狗到点复位，听上去就是
+         * "长按关屏，5 秒后 USB 响两声、整机重启"。
+         *
+         * 这里补一觉就解决了：让 oled_ui 主动阻塞，usbguard 立刻能跑。
+         * 10 ms 已经过了一个系统 tick（CONFIG_USEC_PER_TICK=10000），
+         * 是最细的可靠粒度；编码器采样仍然每轮一次，间隔从 0.5 ms
+         * 变成 ~10.5 ms，对机械旋钮和长按判定都绰绰有余。
+         *
+         * 注意：不改 usbguard 的优先级。提到 90 以上会插队 USB 下行
+         * 路径，把 SID 声音搞坏（实测过）。饿死的根因在应用侧，就在这里。 */
+
+        if (s_ui.power == LM_PWR_OFF)
+          {
+            struct timespec ts = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+
+            nanosleep(&ts, NULL);
+          }
+
         if (s_dump && ++tick >= 50)
           {
             tick = 0;

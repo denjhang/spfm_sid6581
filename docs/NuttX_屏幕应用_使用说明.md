@@ -403,6 +403,15 @@ void OLED_init(void)                { for (i=0;i<25;i++) send_cmd(OLED_init_cmd[
 | 主循环里 `setvbuf(stdout,...)` | `setvbuf` 不在模块符号表里，ELF 直接加载失败 |
 | `kill` 掉 app 不收尾 | 面板定格在最后一帧，看起来和死机一模一样 |
 | 加静态数组不看 bss | 超上限时装载器静默拒收，只报 `command not found` |
+| **在 `sh1107_open()`/`recover()` 里调 `I2CIOC_RESET`** | 驱动把 SCL 当 SDA+1（本板是 GPIO21 = SID 的 IC#），救不了屏还毁 SID 声音 |
+| **"清 GRAM" 当成自动恢复** | 清完要靠正卡着的硬件 I2C 重画 → 永远黑屏 |
+| **把 `usbguard` 优先级提到 90 以上** | 压在 `fscmd`(110)/应用(100) 之上，插队 USB 下行 → SID 声音失真 |
+| **用 `dumpfb` 内容在变当作"屏幕正常"** | 它读的是共享内存帧缓冲，只证明应用在画，不证明面板收到了 |
+| **中途取消 `rpfm_fs put`** | littlefs 提交停在半路，之后所有 FS 操作挂死（数据不坏，但卷不可用） |
+| **用 `timeout 60` 包 HID 工具** | 挂住时留僵尸进程占 HID 句柄，后续命令全部 `no reply` |
+
+> 面板相关问题的完整结论与回退基线：
+> [`NuttX_面板卡死_结论与禁止项.md`](NuttX_面板卡死_结论与禁止项.md)
 
 ---
 
@@ -449,6 +458,15 @@ void OLED_init(void)                { for (i=0;i<25;i++) send_cmd(OLED_init_cmd[
 | bss | `text 63,060 / data 3,048 / bss 18,408`，仍在装载器上限内 |
 
 ### 9.3 v1.13：屏幕不再"随机死机"（2026-12-03）
+
+> **⚠️ 2026-12-07 更正。** 本节"面板三级自愈"的第三级（整片重初始化 +
+> 清屏 + 整屏重发）**在实践中是错的**：清掉 GRAM 之后要靠硬件 I2C 重画，
+> 而硬件 I2C 正卡着的时候画不上去，于是"清屏 → 画不上 → 判卡死 → 再清屏"
+> 转圈，屏永久黑。**恢复动作只允许"敲 SCL 解锁 + 发 0xAF"，绝不清 GRAM。**
+> 另外 `6c9ceff` 在 `sh1107_open()`/`sh1107_recover()` 里加的 `I2CIOC_RESET`
+> 必须删掉：`rp23xx_i2c_reset()` 把 SCL 当成 SDA+1（= GPIO21 = SID 的 IC#），
+> 既救不了屏，还会让 SID 声音失真。
+> 详见 [`NuttX_面板卡死_结论与禁止项.md`](NuttX_面板卡死_结论与禁止项.md)。
 
 固件 md5 `999c528551864056324e758ff42aada1`，
 app md5 `f331e02c266199d0f447a78953e51fb3`。
