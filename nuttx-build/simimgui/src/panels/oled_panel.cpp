@@ -42,6 +42,11 @@ int fitScale(float availW, float availH)
     return s;
 }
 
+/* 屏幕矩形（定义在文件后面，匿名命名空间之外 —— 它是 OledPanel 的公开
+ * 成员要用到的）。这里先声明，模板函数里要写它。 */
+static ImVec2 s_lastMin;
+static ImVec2 s_lastMax;
+
 // 画一块 128x128 点阵。get_pixel(x,y) 返回 0/1。
 // 如果传了 marks，就在对应格子上叠红点（h5 的 renderDiffMarks）。
 template <typename Fn>
@@ -57,6 +62,11 @@ void DrawPanel(int scale, Fn get_pixel,
 
     ImVec2 origin = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    /* 记下这块屏的实际屏幕矩形：ScreenInput 用它判"鼠标在不在屏上"。
+     * 屏幕是自己发 draw list 画的，没有对应的 ImGui item，只能自己记。 */
+    s_lastMin = origin;
+    s_lastMax = ImVec2(origin.x + px, origin.y + px);
 
     dl->AddRectFilled(origin, ImVec2(origin.x + px, origin.y + px), kOff);
 
@@ -192,6 +202,16 @@ void WaitBegin()
 }
 
 } // namespace
+
+/* 最后一次画出来的屏幕矩形 —— s_lastMin / s_lastMax 定义在文件前面
+ * （DrawPanel 那个模板要用）。 */
+bool OledPanel::ScreenRect(ImVec2 *mn, ImVec2 *mx)
+{
+    if (s_lastMax.x <= s_lastMin.x) return false;
+    if (mn) *mn = s_lastMin;
+    if (mx) *mx = s_lastMax;
+    return true;
+}
 
 /* 自检用：把面板当前那一帧导成 PNG。和 GUI 上的 Export PNG 按钮
  * 走同一个 ExportPngTo()，只是名字由调用方给。

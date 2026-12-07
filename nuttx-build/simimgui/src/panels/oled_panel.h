@@ -3,6 +3,8 @@
 #ifndef OLED_PANEL_H
 #define OLED_PANEL_H
 
+#include "imgui/imgui.h" 
+
 namespace OledPanel {
 void Render();
 
@@ -10,6 +12,11 @@ void Render();
  * path 为 NULL 时按 panel_NN.png 自增命名。
  * 自检用它留证据 —— 和 GUI 上那个 "Export PNG" 按钮同一条路。 */
 bool ExportNow(const char *path);
+
+/* 上一次画出来的屏幕矩形（屏幕坐标）。返回 false = 还没画过。
+ * ScreenInput 用它做"鼠标在不在屏上"的命中判定 —— 屏幕是 draw list
+ * 画的，没有 ImGui item 可以 IsItemHovered。 */
+bool ScreenRect(ImVec2 *mn, ImVec2 *mx);
 }
 
 #endif

@@ -142,7 +142,7 @@ set(APP_SOURCES
     src/panels/panel_model.c
     src/panels/debug_panels.cpp
     src/panels/input_panel.cpp
-    src/panels/encoder_panel.cpp
+    src/panels/screen_input.cpp
     src/panels/replay_panel.cpp
     src/panels/mirror_panel.cpp
     src/mirror/mirror_client.cpp

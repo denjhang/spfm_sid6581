@@ -328,9 +328,12 @@ void Render()
     }
     ImGui::EndDisabled();
 
+    /* 旋钮 / SW 的**鼠标**操作在屏幕区域上（ScreenInput）：
+     *   鼠标在屏上滚轮 = 旋钮，左键/右键 = SW。
+     * 这里只留键盘那一条，加上状态显示。 */
     ImGui::Spacing();
     ImGui::Separator();
-    ImGui::Text("Encoder");
+    ImGui::TextDisabled("鼠标：鼠标移到屏上 -> 滚轮转旋钮，左键/右键 = SW");
 
     ImGui::BeginDisabled(IsDemo() && !AppMode::IsMirror());
 
