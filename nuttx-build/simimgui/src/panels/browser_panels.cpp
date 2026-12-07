@@ -23,6 +23,8 @@
 #include "core/log_panel.h"
 #include "file_browser.h"
 #include "panels/panel_replay.h"
+#include "oled/host_player.h"
+#include "oled/host_sidstate.h"
 
 #include "imgui/imgui.h"
 
@@ -55,6 +57,23 @@ static bool EndsWithNoCase(const char *path, const char *ext)
 static void OnFileSelected(const char *path)
 {
     std::string err;
+
+    /* .sid / .psid / .rsid：直接开播，然后请求界面**按操作逻辑**走到
+     * 播放器页（退页 -> 转轮播 -> 按 OK，全套动画）。
+     *
+     * 单击就播，是桌面播放器的习惯，也和板上"转一格就切曲"一致。
+     * 先 stop() 再 open()，避免两条流同时往共享内存灌寄存器。 */
+    if (EndsWithNoCase(path, "sid")) {
+        host_player_stop();
+
+        if (host_player_open(path, 0) == 0) {
+            LogPanel::Add("play: %s", path);
+            host_sidstate_request_player();
+        } else {
+            LogPanel::Add("play failed: %s", path);
+        }
+        return;
+    }
 
     if (EndsWithNoCase(path, "bin")) {
         // 用 Add 而不是 Load：h5 的语义是"追加到列表然后切过去"，

@@ -94,6 +94,11 @@ void host_sidstate_set_time(int32_t tz_off_min)
     s_shm.info_seq++;
 }
 
+void host_sidstate_request_player(void)
+{
+    s_shm.ui_req = MSHM_UI_REQ_PLAYER;
+}
+
 int host_sidstate_nav_pop(uint8_t *op, int16_t *arg)
 {
     return mshm_nav_pop(&s_shm, op, arg);

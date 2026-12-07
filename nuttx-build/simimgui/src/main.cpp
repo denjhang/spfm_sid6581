@@ -28,6 +28,7 @@
 #include "file_browser.h"
 #include "panels/browser_panels.h"
 #include "panels/oled_panel.h"
+#include "panels/encoder_panel.h"
 #include "oled/host_player.h"
 #include "panels/panel_replay.h"
 #include "panels/debug_panels.h"
@@ -111,8 +112,13 @@ static void RenderOledWindow() {
 
     // 上半：舞台（将来是 128x128 屏幕）+ 状态区
     ImGui::BeginGroup();
-    ImGui::BeginChild("StageArea", ImVec2(ImGui::GetContentRegionAvail().x - statusAreaWidth, topSectionHeight), true);
+    float stageW = ImGui::GetContentRegionAvail().x - statusAreaWidth;
+    ImGui::BeginChild("StageArea", ImVec2(stageW, topSectionHeight), true);
     OledPanel::Render();
+    /* 旋钮贴着屏幕右边 —— 和真实设备一样（旋钮就在屏右侧几厘米）。
+     * 必须 SameLine：换行就跑到屏幕下面去了，视线要跳。 */
+    ImGui::SameLine();
+    EncoderPanel::Render(topSectionHeight - 20.f);
     ImGui::EndChild();
     ImGui::EndGroup();
 
@@ -390,8 +396,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         }
     }
 
-    /* --status：开局直接把轮播停在 Status（播放器）页。
-     * 自检要验钢琴/音量条时用，省得还要先转一格。 */
+    /* --status：开局直接进 Status（播放器）页。
+     * 自检要验钢琴/音量条时用，省得还要先转一格再按一下。 */
     int gotoStatus = (lpCmdLine && strstr(lpCmdLine, "--status")) ? 1 : 0;
 
     /* --ascii=<path>,<秒数>：到点把面板 128x128 打成 ASCII 落盘。
@@ -415,6 +421,57 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             snprintf(asciiPath, sizeof(asciiPath), "%s", buf);
             if (asciiAt <= 0) asciiAt = 8;
         }
+    }
+
+    /* --steps=<秒>,<格数>：到点转几下旋钮。
+     * 用来验"播放器页上的旋钮 = 切子曲"这条链：旋钮 -> shm->nav ->
+     * host_player_pump_nav -> sid_lsfp 重开子曲。模拟器里没有板上那个
+     * rpfm_sid，所以这一步必须自己接。 */
+    int  stepsAt = 0;
+    int  stepsN  = 0;
+    if (lpCmdLine) {
+        const char *p = strstr(lpCmdLine, "--steps=");
+        if (p) {
+            char buf[64];
+            int n = 0;
+            p += 8;
+            while (*p && *p != ' ' && n < (int)sizeof(buf) - 1) buf[n++] = *p++;
+            buf[n] = ' ';
+            char *comma = strchr(buf, ',');
+            if (comma) { *comma = ' '; stepsN = atoi(comma + 1); }
+            stepsAt = atoi(buf);
+            if (stepsAt <= 0) stepsAt = 12;
+            if (stepsN  <= 0) stepsN  = 1;
+        }
+    }
+
+    /* --holdsteps=<秒>,<格数>：按住 SW 的同时转旋钮 = 切文件。
+     * 和 --steps 分开是因为 op 不同（NAV_FILE vs NAV_SUBSONG），
+     * 必须能单独验。 */
+    int  holdAt = 0;
+    int  holdN  = 0;
+    if (lpCmdLine) {
+        const char *p = strstr(lpCmdLine, "--holdsteps=");
+        if (p) {
+            char buf[64];
+            int n = 0;
+            p += 12;
+            while (*p && *p != ' ' && n < (int)sizeof(buf) - 1) buf[n++] = *p++;
+            buf[n] = ' ';
+            char *comma = strchr(buf, ',');
+            if (comma) { *comma = ' '; holdN = atoi(comma + 1); }
+            holdAt = atoi(buf);
+            if (holdAt <= 0) holdAt = 12;
+            if (holdN  <= 0) holdN  = 1;
+        }
+    }
+
+    /* --reqplayer=<秒>：到点写一次 shm->ui_req = UI_REQ_PLAYER。
+     * 自检"开始播放 -> 按操作逻辑走到播放器页"这条链，不依赖鼠标。 */
+    int reqPlayerAt = 0;
+    if (lpCmdLine) {
+        const char *p = strstr(lpCmdLine, "--reqplayer=");
+        if (p) reqPlayerAt = atoi(p + 12);
     }
 
     /* --hid：启动就进投屏模式（等价于点顶部那个按钮）。
@@ -574,6 +631,38 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             gotoStatus = 0;
         }
 
+        /* --reqplayer：请求界面走到播放器页（走动画，不瞬移） */
+        if (reqPlayerAt > 0 && (int)(GetTickCount() - tStart) >= reqPlayerAt * 1000) {
+            reqPlayerAt = 0;
+            host_sidstate_request_player();
+            LogPanel::Add("ui_req: request player page");
+        }
+
+        /* --steps：到点转几下旋钮 */
+        if (stepsAt > 0 && (int)(GetTickCount() - tStart) >= stepsAt * 1000) {
+            stepsAt = 0;
+            for (int i = 0; i < stepsN; i++) {
+                host_enc_post_steps(1);
+                Sleep(120);
+            }
+            LogPanel::Add("steps: posted %d", stepsN);
+        }
+
+        /* --holdsteps：按住 SW 再转（切文件） */
+        if (holdAt > 0 && (int)(GetTickCount() - tStart) >= holdAt * 1000) {
+            holdAt = 0;
+            /* **必须压在 400 ms 以内**：LUMEN 的 3 键布局在松开时按按住
+             * 时长判档，>= LM_KEY3_BACK_MS(400) 就变成 BACK（会退页），
+             * >= 1200 直接回主页。所以"按住 SW 再转"只能用短按窗口。 */
+            host_enc_set_sw(1);
+            for (int i = 0; i < holdN; i++) {
+                host_enc_post_steps(1);
+                Sleep(60);
+            }
+            host_enc_set_sw(0);
+            LogPanel::Add("holdsteps: posted %d while SW held", holdN);
+        }
+
         /* --ascii：到点把面板打成 ASCII 落盘 */
         if (asciiPath[0] && asciiAt > 0 &&
             (int)(GetTickCount() - tStart) >= asciiAt * 1000) {
@@ -613,6 +702,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
                 for (int i = 0; i < 0x19 && n < (int)sizeof(b) - 8; i++)
                     n += snprintf(b + n, sizeof(b) - n, " %02x", shm->sid_reg[i]);
                 LogPanel::Add("%s", b);
+                LogPanel::Add("shm nav: in=%u drops=%u head=%u tail=%u",
+                              (unsigned)shm->nav_in, (unsigned)shm->nav_drops,
+                              (unsigned)shm->nav_head, (unsigned)shm->nav_tail);
                 LogPanel::Add("shm info: seq=%u t=%u tz=%d title='%s' dir='%s' sub=%u/%u",
                               (unsigned)shm->info_seq, (unsigned)shm->unix_time,
                               (int)shm->tz_off_min, (const char *)shm->title,

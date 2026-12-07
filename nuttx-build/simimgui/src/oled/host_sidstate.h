@@ -32,6 +32,10 @@ void host_sidstate_set_song(const char *title, const char *dirname,
 /* 时间：模拟器里 tz_off_min 由播放面板给，秒数取 PC 当前时间 */
 void host_sidstate_set_time(int32_t tz_off_min);
 
+/* 请求界面走到播放器页（等价于主板写 shm->ui_req）。
+ * oled_ui 会按操作逻辑走：退页 -> 转轮播 -> 按 OK，全套动画。 */
+void host_sidstate_request_player(void);
+
 /* 板上回传的旋钮意图（模拟器里用来验证"旋钮能控制上位机"） */
 int host_sidstate_nav_pop(uint8_t *op, int16_t *arg);
 

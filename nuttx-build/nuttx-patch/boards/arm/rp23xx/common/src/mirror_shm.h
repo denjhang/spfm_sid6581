@@ -66,6 +66,9 @@
 #define MSHM_NAV_SUBSONG  1             /* 参数 = ±1 */
 #define MSHM_NAV_FILE     2             /* 参数 = ±1 */
 
+/* 主机 -> 板端 ui_req 的取值 */
+#define MSHM_UI_REQ_PLAYER 1            /* 按操作逻辑走到播放器页 */
+
 /* 环里存的是**已经拼好的 payload**（6 字节 chunk 头 + 数据），
  * getreport 只做 memcpy，不认识协议。这样协议改动只影响 mirror.elf。 */
 struct mshm_chunk_s
@@ -179,6 +182,16 @@ struct mshm_s
   uint8_t           nav[MSHM_NAV_SLOTS * 3];
   volatile uint32_t nav_in;             /* 累计产生（调试） */
   volatile uint32_t nav_drops;          /* 环满丢弃 */
+
+  /* ---- 主机 -> 板端：界面请求 ----
+   *
+   * 主机"开始播放"时写 UI_REQ_PLAYER，oled_ui 主循环看到就**按操作逻辑**
+   * 走到播放器页：先退出所在页面（退页动画），再一格一格转轮播，最后按
+   * OK 进入 —— 不瞬移。这样用户看到的和"自己转过去按下去"完全一样。
+   *
+   * 只用一个字：写方（主机/中断）置值，读方（oled_ui）清零。
+   */
+  volatile uint32_t ui_req;
 };
 
 /* 内核态取地址（getreport 用）。未注册时返回 NULL。 */

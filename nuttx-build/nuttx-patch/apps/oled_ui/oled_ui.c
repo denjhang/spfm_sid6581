@@ -2543,6 +2543,72 @@ static void remote_keys_pump(void)
     }
 }
 
+/* ---- 主机请求界面导航（"开始播放就走到播放器页"）----
+ *
+ * 用户要求：**不是瞬移，而是按操作逻辑走一步** —— 先退页，再一格一格
+ * 转轮播，最后按 OK 进入。全套动画保留。
+ *
+ * 所以这里只做一件事：看 ui_req 有没有被置上，然后**每帧最多推进一步**，
+ * 而且必须等当前转场结束。事件仍然走 lm_ui_post()，和真旋钮/真按键
+ * 完全同一条路。
+ *
+ * 为什么每帧只一步：lm_ui_post 只是入队，真正生效在下一帧 lm_ui_tick；
+ * 连投多次会被转场期丢弃或叠在一起。一步一帧，看起来就是人在操作。
+ */
+#define HOME_SEL_PLAYER  1        /* s_items[] 里 Status（播放器页）的下标 */
+
+static void ui_req_pump(void)
+{
+  uint32_t req;
+
+  if (s_mirror_shm == NULL)
+    {
+      return;
+    }
+
+  req = s_mirror_shm->ui_req;
+  if (req == 0)
+    {
+      return;
+    }
+
+  /* **先判"已经到了没有"，再判要不要退页。**
+   *
+   * 顺序反了会死循环：按 OK 之后 depth 变 2，第一条 `depth > 1` 又成立，
+   * 于是立刻 lm_home() 把刚进去的播放器页弹掉 —— 屏幕上就是不停地
+   * 进去又出来（实测：20 s 后画面全空，因为一直卡在转场里）。 */
+  if (lm_top(&s_ui) == &s_status.base)
+    {
+      s_mirror_shm->ui_req = 0;
+      return;
+    }
+
+  /* 转场进行中就等它走完 */
+  if (s_ui.tr.active)
+    {
+      return;
+    }
+
+  /* ① 不在主页：先退页（走现有退场动画） */
+  if (s_ui.depth > 1)
+    {
+      lm_home(&s_ui);
+      return;
+    }
+
+  /* ② 在主页但没选到播放器：转一格 */
+  if (s_home.sel != HOME_SEL_PLAYER)
+    {
+      lm_ui_post(&s_ui,
+                 s_home.sel < HOME_SEL_PLAYER ? LM_KEY_NEXT : LM_KEY_PREV,
+                 LM_PRESS);
+      return;
+    }
+
+  /* ③ 已经选到播放器但还没进去：按 OK */
+  lm_ui_post(&s_ui, LM_KEY_OK, LM_PRESS);
+}
+
 #else
 
 static void mirror_reset(void) { }
@@ -2554,6 +2620,8 @@ static void mirror_publish(const uint8_t *fb, int rot)
 }
 
 static void remote_keys_pump(void) { }
+
+static void ui_req_pump(void) { }
 
 #endif /* HAVE_MIRROR_SHM */
 
@@ -2802,6 +2870,10 @@ int main(int argc, char **argv)
          * 放在 lm_ui_tick 之前：lm_ui_post 只入队，这一帧 tick 才生效，
          * 停在 tick 之后就晚一整帧。 */
         remote_keys_pump();
+
+        /* 主机要求"走到播放器页"（开播时由上位机置 ui_req）。
+         * 必须放在 lm_ui_tick 之前，和遥控按键同一个位置。 */
+        ui_req_pump();
 
         /* 抽干 conmon（非阻塞）。Console 页的历史就靠这一行一直积累。 */
         hist_pump();
