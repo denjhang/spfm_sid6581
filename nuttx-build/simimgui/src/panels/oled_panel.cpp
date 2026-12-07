@@ -109,7 +109,7 @@ void DrawPanel(int scale, Fn get_pixel,
 //
 // 两个数据源都支持：live 用 host_panel_page（已含旋转），
 // replay 用 PanelReplay::Pixel（已含反旋转），所以导出的都是"人看到的画面"。
-static void ExportPng()
+static void ExportPngTo(const char *name)
 {
     static int seq = 0;
 
@@ -143,7 +143,12 @@ static void ExportPng()
     }
 
     char path[512];
-    snprintf(path, sizeof(path), "panel_%02d.png", seq++);
+
+    if (name != NULL) {
+        snprintf(path, sizeof(path), "%s", name);
+    } else {
+        snprintf(path, sizeof(path), "panel_%02d.png", seq++);
+    }
 
     if (png_write_rgba(path, rgba, 128, 128) == 0) {
         LogPanel::Add("exported: %s", path);
@@ -151,6 +156,8 @@ static void ExportPng()
         LogPanel::Add("export failed: %s", path);
     }
 }
+
+static void ExportPng(void) { ExportPngTo(NULL); }
 
 // 屏幕上方那条"现在是哪一路在喂这块屏"的横幅。// 三个数据源画出来的都是 128x128 点阵，肉眼分不出是板子还是本机 —— 所以必须写清楚。
 static void SourceBanner(const char *tag, ImVec4 color, const char *detail)
@@ -185,6 +192,15 @@ void WaitBegin()
 }
 
 } // namespace
+
+/* 自检用：把面板当前那一帧导成 PNG。和 GUI 上的 Export PNG 按钮
+ * 走同一个 ExportPngTo()，只是名字由调用方给。
+ * **必须在匿名命名空间之外**，否则它不是 OledPanel 的成员。 */
+bool OledPanel::ExportNow(const char *path)
+{
+    ExportPngTo(path);
+    return true;
+}
 
 void OledPanel::Render()
 {

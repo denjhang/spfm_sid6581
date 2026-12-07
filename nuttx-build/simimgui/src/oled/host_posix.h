@@ -55,6 +55,7 @@ extern "C" {
 int host_open_wrap(const char *path, int flags, ...);
 int host_read_wrap(int fd, void *buf, unsigned int n);
 int host_close_wrap(int fd);
+int host_ioctl(int fd, unsigned long req, ...);
 #ifdef __cplusplus
 }
 #endif
@@ -62,6 +63,7 @@ int host_close_wrap(int fd);
 #define open  host_open_wrap
 #define read  host_read_wrap
 #define close host_close_wrap
+#define ioctl host_ioctl
 
 #endif /* HOST_POSIX_WRAP_IO */
 

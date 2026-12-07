@@ -27,15 +27,44 @@
 #define MIRROR_SHM_H
 
 #include <stdint.h>
-#include <sys/ioctl.h>
+
+/* **这个头两份编译器都要能吃**：板子上是 NuttX 的 arm-none-eabi-gcc，
+ * PC 模拟器是 MinGW 的 gcc。所以 NuttX 专有的东西（sys/ioctl.h、FAR、
+ * _IOC）都加守卫，缺了就补一个等价定义。
+ *
+ * 模拟器要这个头的原因是：**结构体只能有一份定义**。复制一份到
+ * simimgui/ 下就变成两份实现，字段一改就分叉 —— 那正是这个项目反复
+ * 踩的坑（oled_ui.c 是直接编板上原文件，结构体也必须同理）。 */
+#if defined(__NuttX__)
+#  include <nuttx/config.h>
+#  include <sys/ioctl.h>
+#endif
+
+#ifndef FAR
+#  define FAR
+#endif
 
 #define MSHM_MAGIC      0x4D53484Du     /* "MSHM" */
-#define MSHM_VERSION    1
+#define MSHM_VERSION    2               /* 2 = 加了播放信息 / SID 影子 / nav */
 
 #define MSHM_FRAME_BYTES  2048          /* 128 x 16 页 */
 #define MSHM_PAYLOAD_MAX  44            /* 上行报告 20..63 */
 #define MSHM_RING_SLOTS   256           /* 环形深度：256 个 chunk ≈ 4.7 帧 */
 #define MSHM_KEY_SLOTS    32            /* 按键环：16 深度就够，取整好算 */
+#define MSHM_NAV_SLOTS    16            /* 板 → 主机：旋钮/按键意图 */
+#define MSHM_SID_REGS     32            /* $D400..$D41F 影子寄存器 */
+#define MSHM_TITLE_MAX    40
+#define MSHM_DIR_MAX      40
+
+/* ---- 板 → 主机：播放器页上的旋钮/按键意图 ----
+ *
+ * 板上没有 SD 卡，曲库在 PC 上。所以"旋钮切子曲 / 按住 SW 再转切文件"
+ * 最终必须变成一条回给上位机的命令。走这条环而不是 EP0：中断 IN 每
+ * 1 ms 就有一份报告，rpfm_sid 已经在读它的报文头（取队列水位），顺手
+ * 多读这两个 index 是零额外开销。
+ */
+#define MSHM_NAV_SUBSONG  1             /* 参数 = ±1 */
+#define MSHM_NAV_FILE     2             /* 参数 = ±1 */
 
 /* 环里存的是**已经拼好的 payload**（6 字节 chunk 头 + 数据），
  * getreport 只做 memcpy，不认识协议。这样协议改动只影响 mirror.elf。 */
@@ -110,6 +139,46 @@ struct mshm_s
    */
   volatile uint32_t sw_level;
   volatile uint32_t sw_seq;             /* 每变一次 +1，便于看出抖动 */
+
+  /* ---- 主机 → 板端：播放信息（播放器下发，oled_ui 读）----
+   *
+   * **全部走共享内存，不走 EP0。** EP0 有已知缺陷（累计 4.5k~26k 次控制
+   * 传输后丢完成中断），播放器每帧发一次 SET_REPORT 会直接把它推过阈值。
+   * 这几项是低频的（开播一次 + 每 10 s 校时），但同样不该占 EP0 配额。
+   *
+   * 写入方是 rpfm_rxreport()（EP0 中断上下文），所以只做 memcpy，
+   * 最后 info_seq++ 表示"这一批字段是完整的"。
+   */
+  volatile uint32_t info_seq;           /* 每更新一次 +1 */
+  volatile uint32_t unix_time;          /* UTC 秒；0 = 还没收到过 */
+  volatile int32_t  tz_off_min;         /* 时区偏移（分钟），东八区 = 480 */
+  char              title[MSHM_TITLE_MAX];   /* 曲名，UTF-8，NUL 结尾 */
+  char              dirname[MSHM_DIR_MAX];   /* 目录名，UTF-8，NUL 结尾 */
+  /* 序号：主机知道自己在播第几首/第几子曲，板上只负责显示。1 基。 */
+  volatile uint16_t subsong_cur, subsong_n;
+  volatile uint16_t file_cur,    file_n;
+
+  /* ---- 板端 SID 影子寄存器（rpfm_rxreport 顺手写，oled_ui 读）----
+   *
+   * 每一次 $D400-$D41F 的写都经过 rxreport，所以维护这份影子是免费的
+   * （一次 store）。oled_ui 用它画 88 键钢琴和 $D418 音量条，**不需要
+   * 在板上重跑一遍 SID**。
+   *
+   * 编址按单芯片 0x00..0x1F（本板片选恒 0，见 docs/ 的"片选是常量"）。
+   */
+  volatile uint8_t  sid_reg[MSHM_SID_REGS];
+  volatile uint32_t sid_reg_seq;        /* 每写一次 +1，便于判"这帧有没有变" */
+
+  /* ---- 板 → 主机：旋钮/按键意图（oled_ui 写，rpfm_sid 读）----
+   *
+   * 一个字节编一条：op 在低 4 位，参数在下一个字节。为了简单，这里是
+   * [op, arg_lo, arg_hi] 三字节一条，nv_head/nv_tail 以"条"为单位。
+   */
+  volatile uint32_t nav_head;           /* 生产者：oled_ui */
+  volatile uint32_t nav_tail;           /* 消费者：rpfm_sid */
+  uint8_t           nav[MSHM_NAV_SLOTS * 3];
+  volatile uint32_t nav_in;             /* 累计产生（调试） */
+  volatile uint32_t nav_drops;          /* 环满丢弃 */
 };
 
 /* 内核态取地址（getreport 用）。未注册时返回 NULL。 */
@@ -120,8 +189,91 @@ int mirror_shm_initialize(void);
 
 /* ioctl 命令：取结构体指针。
  * NuttX 的 _IOC 是两参数形式（type, nr），不是 Linux 的三参数 _IOR ——
- * 见 include/nuttx/tee.h 的用法。 */
-#define MIRRORIOC_GETBUF   _IOC(0x4D << 8, 1)
+ * 见 include/nuttx/tee.h 的用法。
+ *
+ * PC 模拟器不需要 ioctl（host_sidstate.c 直接给结构体指针），所以只在
+ * NuttX 下定义；否则这个宏在 MinGW 上根本编不过（没有 _IOC）。 */
+#if defined(__NuttX__)
+#  define MIRRORIOC_GETBUF   _IOC(0x4D << 8, 1)
+#else
+#  define MIRRORIOC_GETBUF   0x4D01
+#endif
+
+/* ioctl 第三个参数的宽度。
+ *
+ * **板上是 32 位指针 + 32 位 unsigned long，PC 上是 64 位指针。**
+ * 写成 (unsigned long)(uintptr_t)&p 在 PC 上会把地址截断成 32 位，
+ * 内核侧解引用立刻 SIGSEGV（GDB 实测：r8 = 0xaf4c5668，高 32 位没了）。
+ * 所以统一走这个宏，谁的目标平台就按谁的宽度给。
+ */
+#if defined(__NuttX__)
+#  define MSHM_IOCTL_ARG(p)  ((unsigned long)(uintptr_t)(p))
+#else
+#  define MSHM_IOCTL_ARG(p)  ((uint64_t)(uintptr_t)(p))
+#endif
+
+/* ===== 板 → 主机：nav 环的读写 =====
+ *
+ * 生产者是 oled_ui（任务上下文），消费者是 rpfm_sid（主机侧读报文头后
+ * 直接看 nav_head/nav_tail）。两边都不是中断，所以不需要无锁技巧，
+ * 只要**先写数据再动 head**。 */
+static inline int mshm_nav_push(FAR struct mshm_s *shm, uint8_t op, int16_t arg)
+{
+  uint32_t head;
+  uint32_t next;
+
+  if (shm == NULL)
+    {
+      return -1;
+    }
+
+  head = shm->nav_head;
+  next = head + 1;
+
+  if (next - shm->nav_tail > MSHM_NAV_SLOTS)
+    {
+      shm->nav_drops++;
+      return -1;
+    }
+
+  shm->nav[(head % MSHM_NAV_SLOTS) * 3 + 0] = op;
+  shm->nav[(head % MSHM_NAV_SLOTS) * 3 + 1] = (uint8_t)((uint16_t)arg & 0xff);
+  shm->nav[(head % MSHM_NAV_SLOTS) * 3 + 2] = (uint8_t)(((uint16_t)arg >> 8) & 0xff);
+  shm->nav_head = next;
+  shm->nav_in++;
+  return 0;
+}
+
+/* 消费者取一条。返回 1 = 取到，0 = 环空。 */
+static inline int mshm_nav_pop(FAR struct mshm_s *shm, uint8_t *op, int16_t *arg)
+{
+  uint32_t tail;
+
+  if (shm == NULL)
+    {
+      return 0;
+    }
+
+  tail = shm->nav_tail;
+  if (tail == shm->nav_head)
+    {
+      return 0;
+    }
+
+  if (op)
+    {
+      *op = shm->nav[(tail % MSHM_NAV_SLOTS) * 3 + 0];
+    }
+
+  if (arg)
+    {
+      *arg = (int16_t)(shm->nav[(tail % MSHM_NAV_SLOTS) * 3 + 1] |
+                       (shm->nav[(tail % MSHM_NAV_SLOTS) * 3 + 2] << 8));
+    }
+
+  shm->nav_tail = tail + 1;
+  return 1;
+}
 
 /* ===== 遥控按键编码（主机 SET_REPORT 下发，oled_ui 主循环消费）=====
  *

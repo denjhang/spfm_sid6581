@@ -31,6 +31,10 @@ set(COMMON_INCLUDES
     ${CMAKE_SOURCE_DIR}
     # 板端共享头：mirror_hid_proto.h 放在板级源码目录，PC 直接引用不复制
     ${CMAKE_SOURCE_DIR}/../nuttx-patch/boards/arm/rp23xx/common/src
+    # 模拟器自己的 sys/ 垫片（MinGW 没有 <sys/ioctl.h>）
+    ${CMAKE_SOURCE_DIR}/src/oled
+    ${CMAKE_SOURCE_DIR}/../..
+    ${CMAKE_SOURCE_DIR}/../../src
 )
 
 # -------------------------------------------------------
@@ -74,10 +78,14 @@ set(OLED_SOURCES
     src/oled/host_demo.c
     src/oled/host_conmon.c
     src/oled/host_posix.c
+    src/oled/host_sidstate.c
+    src/oled/host_player.c
 )
 
 add_library(oled_ui_lib STATIC ${OLED_SOURCES})
 target_include_directories(oled_ui_lib PRIVATE
+    # 板端共享头（mirror_shm.h）：host_sidstate.c 要 include 同一份
+    ${CMAKE_SOURCE_DIR}/../nuttx-patch/boards/arm/rp23xx/common/src
     ${OLED_UI_DIR}
     ${OLED_UI_DIR}/vendor
     ${OLED_UI_DIR}/vendor/core
@@ -85,6 +93,8 @@ target_include_directories(oled_ui_lib PRIVATE
     ${OLED_UI_DIR}/vendor/fonts
     ${OLED_UI_DIR}/vendor/u8g2
     ${CMAKE_SOURCE_DIR}/src/oled
+    # sid_lsfp.h / sid_rsid.h（host_player.c 的播放后端）
+    ${CMAKE_SOURCE_DIR}/../../src
 )
 # -Dmain=oled_ui_main：把 oled_ui.c 的 main 改名，由 host_oled_ui.c 调
 # -DLM_USER_CONFIG：启用 lm_user_config.h（128x128）
@@ -140,6 +150,30 @@ set(APP_SOURCES
     src/core/png_write.c
 )
 
+# ---- libsidplayfp：模拟器里真跑 6502 + VIC + CIA -------------------------
+#
+# 和 rp2350/scripts/build_host.sh 用的是同一批预编译库与同一个适配器
+# （src/sid_lsfp.cpp），**不重新实现 SID**。模拟器里屏幕上的钢琴就是
+# 这个后端驱动出来的。
+set(REPO_ROOT ${CMAKE_SOURCE_DIR}/../..)
+set(LS_DIR ${REPO_ROOT}/third_party/local)
+set(LS_SRC ${REPO_ROOT}/third_party/upstream/libsidplayfp-3.1.2/src)
+
+add_library(sid_lsfp_lib STATIC
+    ${REPO_ROOT}/src/sid_lsfp.cpp
+    ${REPO_ROOT}/src/sid_rsid.c
+)
+target_include_directories(sid_lsfp_lib PRIVATE
+    ${LS_DIR}/include
+    ${LS_SRC}
+    ${LS_SRC}/sidtune
+    ${LS_SRC}/c64
+    ${LS_SRC}/builders/residfp-builder
+    ${REPO_ROOT}/src
+)
+target_compile_definitions(sid_lsfp_lib PRIVATE HAVE_CXX17)
+target_compile_options(sid_lsfp_lib PRIVATE -O2 -w)
+
 add_executable(OledSimulator WIN32 ${APP_SOURCES})
 target_include_directories(OledSimulator PRIVATE ${COMMON_INCLUDES})
 target_compile_options(OledSimulator PRIVATE -Wall -Wextra -O2)
@@ -148,6 +182,9 @@ target_link_options(OledSimulator PRIVATE -static)
 target_link_libraries(OledSimulator PRIVATE
     imgui_lib
     oled_ui_lib
+    sid_lsfp_lib
+    ${LS_DIR}/lib/libsidplayfp.a
+    ${LS_DIR}/lib/libresidfp.a
     d3d11
     dxgi
     d3dcompiler

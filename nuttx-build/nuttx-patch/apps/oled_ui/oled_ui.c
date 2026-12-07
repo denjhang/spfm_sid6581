@@ -48,6 +48,13 @@
 #  endif
 #endif
 
+/* 没接共享内存时（PC 模拟器裸模式、或老固件）也要有这几个常量：
+ * 曲名缓冲是编译期定大小的。**数值必须和 mirror_shm.h 一致**，
+ * 它只是一份布局约定，不是两份实现。 */
+#ifndef MSHM_TITLE_MAX
+#  define MSHM_TITLE_MAX 40
+#endif
+
 /****************************************************************************
  * 设置项
  *
@@ -80,6 +87,12 @@ static const int32_t g_defaults[S_COUNT] =
  * 走同一条 lm_setting_set 通道；读取点只有两处（port_flush、pump_encoder），
  * 都是每帧读一次整数，开销可以忽略。 */
 static lm_ui_t s_ui;
+
+/* 共享内存指针。**必须在最前面声明**：状态页（约 500 行）要读 SID 影子和
+ * 播放信息，而 mirror_publish 那一节在 2000 行之后。 */
+#ifdef HAVE_MIRROR_SHM
+static struct mshm_s *s_mirror_shm;
+#endif
 
 static int g_start_rot;   /* --rot=NN，命令行起手角度 */
 
@@ -114,6 +127,83 @@ static void app_setting_changed(void *ctx, int id, int32_t old_v, int32_t new_v)
 /****************************************************************************
  * 状态栏
  ****************************************************************************/
+
+/* ---- 时间：从共享内存拿，没有就退回 LUMEN 自己的 clock_base 递推 ----
+ *
+ * 板上没有 RTC 芯片，固件也没开 CONFIG_RTC_DATETIME，所以 `nsh> date`
+ * 一直是 1970。时间是**上位机给的**：播放器开播时下发一次，之后每 10 s
+ * 校一次（CMD_UI_INFO 0x3A -> rpfm_rxreport -> shm->unix_time）。
+ *
+ * 精确到秒足够：lm_now() 拿到秒之后仍然用 ui->ms 补足秒内的时间，所以
+ * 画面上秒不会跳。这里**不要在中断里累加时间**，读一次就用。
+ */
+static bool port_rtc_get(void *ctx, lm_datetime_t *dt)
+{
+#ifdef HAVE_MIRROR_SHM
+  uint32_t sec;
+  int32_t  off;
+  int64_t  t;
+  int      days;
+  int      wday;
+  static const uint8_t mdays[12] =
+    { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+
+  (void)ctx;
+
+  if (s_mirror_shm == NULL)
+    {
+      return false;
+    }
+
+  sec = s_mirror_shm->unix_time;
+  if (sec == 0)
+    {
+      return false;               /* 还没收到过，让 LUMEN 用 clock_base */
+    }
+
+  off = s_mirror_shm->tz_off_min;
+  t   = (int64_t)sec + (int64_t)off * 60;
+
+  if (t < 0)
+    {
+      return false;
+    }
+
+  days   = (int)(t / 86400);
+  t     %= 86400;
+
+  dt->hour = (uint8_t)(t / 3600);
+  dt->min  = (uint8_t)(t / 60 % 60);
+  dt->sec  = (uint8_t)(t % 60);
+  dt->ms   = 0;
+
+  /* 1970-01-01 是星期四。LUMEN 的 wday 0 = Monday。 */
+  wday = (days + 3) % 7;          /* 0 = Monday */
+  dt->wday = (uint8_t)wday;
+
+  /* civil_from_days（Howard Hinnant 的算法，无分支常数表） */
+  {
+    int z   = days + 719468;
+    int era = (z >= 0 ? z : z - 146096) / 146097;
+    int doe = z - era * 146097;
+    int yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int y   = yoe + era * 400;
+    int doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int mp  = (5 * doy + 2) / 153;
+
+    dt->day   = (uint8_t)(doy - (153 * mp + 2) / 5 + 1);
+    dt->month = (uint8_t)(mp < 10 ? mp + 3 : mp - 9);
+    dt->year  = (uint16_t)(y + (dt->month <= 2 ? 1 : 0));
+  }
+
+  (void)mdays;
+  return true;
+#else
+  (void)ctx;
+  (void)dt;
+  return false;
+#endif
+}
 
 static void status_bar(lm_ui_t *ui, lm_gfx_t *g, float y)
 {
@@ -491,116 +581,389 @@ static const lm_page_ops_t term_ops =
 static lm_page_t term_page = { &term_ops, "Console", NULL, 0 };
 
 /****************************************************************************
- * 状态页：跑马灯 + 旋转图标 + 滚动数字 + 弹簧进度条
+ * 状态页（播放器页）
+ *
+ * 布局（128x128，y 从 0 往下）：
+ *
+ *    0..7    status_bar（时间来自 PC）
+ *    8       dotted line
+ *   10..18   曲名跑马灯
+ *   20..51   三个通道的 88 键钢琴（每块 10 行 + 1 行间隔）
+ *   56..64   $D418 音量条（和钢琴等宽 104px）
+ *   68..77   进度条（保持原样，曲长不明）
+ *   82..90   目录名
+ *   94..104  子曲序号
+ *
+ * 数据全部来自 /dev/mirrorshm（见 mirror_shm.h）：
+ *   unix_time / tz_off_min  时间
+ *   title / dirname         曲名与目录
+ *   sid_reg[32]             $D400..$D41F 影子寄存器 -> 钢琴 + 音量条
+ *   subsong_cur/n, file_cur/n
+ *
+ * **没有共享内存时（PC 模拟器或老固件）整页退化**：时间退回 clock_base、
+ * 钢琴画成全部未按下、曲名显示固定串。绝不因为缺数据而崩。
  ****************************************************************************/
+
+/* ---- 88 键钢琴 ----
+ *
+ * 52 白键 × 2 px = 104 px，两侧各留 12 px。黑键 1 px 宽、6 行高，
+ * 画在白键交界处。
+ *
+ * 键位判定用**寄存器阈值表**，不在这里算 log2：
+ *   f = reg * clock / 16777216, MIDI = 69 + 12*log2(f/440), 键 = MIDI - 21
+ * 换算成"该键的最低寄存器值"（半音下方的中点），运行时只做比较。
+ * 表按 PAL 985248 Hz 生成；本板 PHI2 是 1.000 MHz，整体偏低 39 音分，
+ * 但键位按**曲子里写的寄存器值**算，所以同一首曲子在两种板子上落点一致。
+ */
+#define PK_WHITE_W   2
+#define PK_TOTAL_W   (52 * PK_WHITE_W)      /* 104 */
+#define PK_X0        ((LM_W - PK_TOTAL_W) / 2)   /* 12 */
+#define PK_H         10
+#define PK_BLACK_H   6
+
+/* 表里最后几项原始值是 65365 / 69252，**超过 16 位**——因为 C8 的音高
+ * 换算成寄存器值已经溢出。频率寄存器本身只有 16 位，所以上面两个键在
+ * 硬件上根本发不出来，夹到 65535 即可（arm-none-eabi-gcc 会为 69252
+ * 报 -Woverflow，那是真问题，不是噪声）。 */
+static const uint16_t s_key_lo[88] =
+{
+     455,  482,  511,  541,  573,  607,  643,  682,
+     722,  765,  811,  859,  910,  964, 1021, 1082,
+    1146, 1215, 1287, 1363, 1444, 1530, 1621, 1718,
+    1820, 1928, 2043, 2164, 2293, 2429, 2574, 2727,
+    2889, 3061, 3243, 3435, 3640, 3856, 4085, 4328,
+    4586, 4858, 5147, 5453, 5778, 6121, 6485, 6871,
+    7279, 7712, 8171, 8656, 9171, 9717, 10294, 10906,
+   11555, 12242, 12970, 13741, 14558, 15424, 16341, 17313,
+   18342, 19433, 20589, 21813, 23110, 24484, 25940, 27483,
+   29117, 30848, 32683, 34626, 36685, 38866, 41177, 43626,
+   46220, 48968, 51880, 54965, 58234, 61696, 65365, 65535,
+};
+
+/* 一个键是不是黑键：MIDI 音级 1、3、6、8、10 是黑键。
+ * 键 0 = A0（MIDI 21），21%12 = 9 -> A，音级 = (9 + k) % 12。 */
+static bool pk_is_black(int k)
+{
+  static const uint8_t black[12] = { 0, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 0 };
+
+  return black[(9 + k) % 12] != 0;
+}
+
+/* 第 k 个键左边那条白键的序号（黑键落在两个白键之间）。 */
+static int pk_white_index(int k)
+{
+  int n = 0;
+  int i;
+
+  for (i = 0; i < k; i++)
+    {
+      if (!pk_is_black(i))
+        {
+          n++;
+        }
+    }
+
+  return n;
+}
+
+/* 寄存器值 -> 键号（0..87），超出范围返回 -1。 */
+static int pk_key_from_reg(uint16_t reg)
+{
+  int k;
+
+  if (reg < s_key_lo[0])
+    {
+      return -1;
+    }
+
+  for (k = 87; k >= 0; k--)
+    {
+      if (reg >= s_key_lo[k])
+        {
+          return k;
+        }
+    }
+
+  return -1;
+}
+
+/* 画一行钢琴。
+ *
+ * key   = 该声部频率寄存器对应的键（-1 = 频率为 0）
+ * gated = gate 位当前是否为 1
+ *
+ * **gate 为 0 但频率非 0 时也要画**（用抖动填充表示"最近响过"）。
+ * 实测：正在播的曲子里三个声部的 gate 大部分时间是 0（音符释放后
+ * 频率寄存器还留着），如果只认 gate，屏幕上永远只有零星几个键亮。
+ */
+static void pk_draw_voice(lm_gfx_t *g, int y, int key, int gated)
+{
+  int k;
+  int w;
+
+  for (k = 0; k < 88; k++)
+    {
+      bool black = pk_is_black(k);
+      bool on    = (k == key);
+      int  x;
+      int  h;
+
+      if (black)
+        {
+          x = PK_X0 + pk_white_index(k) * PK_WHITE_W - 1;
+          w = 1;
+          h = PK_BLACK_H;
+        }
+      else
+        {
+          x = PK_X0 + pk_white_index(k) * PK_WHITE_W;
+          w = PK_WHITE_W;
+          h = PK_H;
+        }
+
+      if (on && gated)
+        {
+          lm_box(g, (float)x, (float)y, (float)w, (float)h);
+        }
+      else if (on)
+        {
+          /* 频率还留着、gate 已落：画成半亮（隔行点），表示"刚响过"。 */
+          int r;
+
+          for (r = 0; r < h; r += 2)
+            {
+              lm_hline(g, (float)x, (float)(y + r), (float)w);
+            }
+        }
+      else if (!black)
+        {
+          /* 未按的白键：左边一条竖线（键缝）+ 顶边已有整条横线，
+           * 这样 52 个 2px 宽的白键看上去是一排键盘，而不是一个空框。 */
+          lm_vline(g, (float)x, (float)y, (float)h);
+        }
+      else
+        {
+          /* 黑键：只画顶边一小段，落在两个白键之间，看得出"凸起"。 */
+          lm_hline(g, (float)x, (float)y, (float)w);
+        }
+    }
+}
+
+/* 从一个声部的寄存器算出键号；频率为 0 返回 -1。 */
+static int pk_voice_key(const volatile uint8_t *r, int freq_hi)
+{
+  uint16_t f = (uint16_t)((r[freq_hi] << 8) | r[freq_hi - 1]);
+
+  if (f == 0)
+    {
+      return -1;
+    }
+
+  return pk_key_from_reg(f);
+}
+
+/****************************************************************************/
 
 typedef struct
 {
   lm_page_t    base;
-  lm_marquee_t marquee;
-  lm_roll_t    roll;
-  lm_spring_t  bar;
-  float        t;
+  uint32_t     info_seen;      /* 上次看到的 info_seq，变了就重建跑马灯 */
+  int          lock_file;      /* 按住 SW 再旋转 = 切文件 */
   float        phase;
-  int          last;
 } status_t;
 
 static status_t s_status;
+static lm_marquee_t s_st_marquee;
+
+/* 曲名跑马灯的文字：优先用共享内存的 title，没有就用固定串。
+ *
+ * 用 static 缓冲是因为 lm_marquee_set() 只存指针（lm_widgets.h 的
+ * lm_marquee_t.text 是 const char *），传栈上的 buffer 会立刻变野指针。 */
+static char s_st_title[MSHM_TITLE_MAX + 8];
+static uint32_t s_st_title_seq = 0xFFFFFFFFu;   /* 上次真正设置过的 info_seq */
+
+static void st_refresh_title(status_t *s)
+{
+  const char *t;
+
+#ifdef HAVE_MIRROR_SHM
+  uint32_t seq = 0;
+
+  if (s_mirror_shm != NULL)
+    {
+      seq = s_mirror_shm->info_seq;
+    }
+
+  /* **只在 info_seq 变了才重设。** lm_marquee_set() 只存指针并把 t 归零，
+   * 每帧调一次就等于永远不滚动（t 每帧被清零）。 */
+  if (seq != s_st_title_seq)
+    {
+      s_st_title_seq = seq;
+      s->info_seen   = seq;
+
+      if (s_mirror_shm != NULL && s_mirror_shm->title[0] != '\0')
+        {
+          snprintf(s_st_title, sizeof(s_st_title), "%s  -  ",
+                   (const char *)s_mirror_shm->title);
+          t = s_st_title;
+        }
+      else
+        {
+          t = "SPFM SID 6581 - RP2350A - ";
+        }
+
+      lm_marquee_set(&s_st_marquee, t);
+    }
+#else
+  (void)s;
+  (void)t;
+#endif
+}
 
 static void st_enter(lm_page_t *p)
 {
   status_t *s = (status_t *)p;
 
-  s->t = 0;
-  s->phase = 0;
-  s->last = -1;
+  s->info_seen = 0xFFFFFFFFu;
+  s->lock_file = 0;
+  s->phase     = 0;
 
-  lm_marquee_init(&s->marquee, LM_FONT_UI,
-                  "SPFM SID 6581 - RP2350A - NuttX - LUMEN UI - ", LM_W - 2);
+  /* 强制下一次 refresh 重设文字 */
+  s_st_title_seq = 0xFFFFFFFFu;
 
-  /* 滚动数字的时长必须长于"打字间距"，否则个位数永远滚不完。
-   *
-   * odometer 的每个字符是"从上一个字形滚到下一个字形"，行程一个字符高。
-   * 原来数值按 17/s 递增，个位数每 59 ms 就要换一次，而滚动时长是 400 ms
-   * —— 每次只滚到 15% 就被下一次 roll_set 覆盖，屏幕上那半个旧字形和半个
-   * 新字形一直冻在中间，看起来就是"个位数被卡成两半"。十位数 4 秒才换一次，
-   * 400 ms 能完整跑完，所以它看着正常。
-   *
-   * 现在：数值 2.5/s（每 400 ms 一格），动画 0.32 s —— 每次留 80 ms 静止，
-   * 个位数字形的移动速度（1 格 / 0.32 s）比十位数（1 格 / 0.32 s）相同、
-   * 而相对它的切换频率更高，视觉上是"稍快一点"。 */
-  lm_roll_init(&s->roll, LM_FONT_MID, "0", 0.32f, 0.05f);
-  lm_spring_init(&s->bar, LM_MOTION_SMOOTH, 0, 1);
+  lm_marquee_init(&s_st_marquee, LM_FONT_UI,
+                  "SPFM SID 6581 - RP2350A - ", LM_W - 2);
 }
 
 static void st_update(lm_page_t *p, float dt)
 {
   status_t *s = (status_t *)p;
 
-  /* 2.5/s：每 400 ms 换一格，配合 0.32 s 的滚动时长，每格留 80 ms 静止。
-   * 原来 17/s（59 ms 一格）远快于滚动时长，个位数永远只滚到一小截。 */
-  int v = (int)(s->t * 2.5f) % 101;
-
-  s->t += dt;
   s->phase += dt;
 
-  lm_marquee_update(&s->marquee, dt);
-
-  if (v != s->last)
-    {
-      char b[8];
-      s->last = v;
-      snprintf(b, sizeof(b), "%d", v);
-      lm_roll_set(&s->roll, b, 1);
-      lm_spring_set(&s->bar, (float)v / 100.f);
-    }
-
-  lm_roll_update(&s->roll, dt);
-  lm_spring_update(&s->bar, dt);
+  st_refresh_title(s);
+  lm_marquee_update(&s_st_marquee, dt);
 }
 
 static void st_render(lm_page_t *p, lm_gfx_t *g)
 {
   status_t *s = (status_t *)p;
-  float rw;
-  float y;
+  int v1 = -1;
+  int v2 = -1;
+  int v3 = -1;
+  int g1 = 0;
+  int g2 = 0;
+  int g3 = 0;
+  int vol = 0;
+  int have = 0;
+  int i;
 
   status_bar(p->ui, g, 0);
   lm_dotted_hline(g, 0, 8, LM_W, 2);
 
-  lm_marquee_draw(&s->marquee, g, 2, 11);
+  lm_marquee_draw(&s_st_marquee, g, 2, 10);
 
-  lm_icon_music(g, 22, 44, 14, s->phase * 2.f);
-  lm_icon_monitor(g, 64, 44, 14, s->phase * 2.f);
-  lm_icon_settings(g, 106, 44, 14, s->phase * 2.f);
+#ifdef HAVE_MIRROR_SHM
+  if (s_mirror_shm != NULL)
+    {
+      const volatile uint8_t *r = s_mirror_shm->sid_reg;
 
-  lm_font(g, LM_FONT_UI);
-  lm_text(g, 4, 64, "LOAD");
+      v1 = pk_voice_key(r, 0x01);            /* voice 1: freq 00/01, ctrl 04 */
+      v2 = pk_voice_key(r, 0x08);            /* voice 2: freq 07/08, ctrl 0B */
+      v3 = pk_voice_key(r, 0x0F);            /* voice 3: freq 0E/0F, ctrl 12 */
+      g1 = (r[0x04] & 0x01) != 0;
+      g2 = (r[0x0B] & 0x01) != 0;
+      g3 = (r[0x12] & 0x01) != 0;
+      vol  = r[0x18] & 0x0f;                 /* $D418 低 4 位 = 主音量 */
+      have = 1;
+    }
+#endif
 
-  /* 百分比右对齐：先把 "%" 的宽度量出来，再让数字挤在它左边。
+  /* 三个通道的钢琴：20..51 */
+  pk_draw_voice(g, 20, v1, g1);
+  pk_draw_voice(g, 31, v2, g2);
+  pk_draw_voice(g, 42, v3, g3);
+
+  /* $D418 音量条：56..64，和钢琴等宽。
    *
-   * 原来写的是 roll 画在 LM_W-4-rw、"%"" 画在 LM_W-3-rw —— 后者比前者的
-   * 右边缘还往左跑了一个数字宽度，于是 "%" 直接压在数字上（屏上看到
-   * "37%" 的 7 和 % 叠在一起）。两个元素各自右对齐到同一条边，中间留一个
-   * 字符间隙。 */
-  {
-    float pw = (float)lm_char_w(g, '%');
+   * 注意它大部分时间是满的（多数曲子第一帧就写 0x0F），这是正常的 ——
+   * 它确实是音量，不是活跃度。WS2812 红灯看的是写入密度，两者不是一回事。 */
+  lm_frame(g, (float)PK_X0, 56, (float)PK_TOTAL_W, 9);
 
-    lm_text(g, LM_W - 3 - pw, 64, "%");
-    rw = (float)lm_roll_width(&s->roll, g);
-    lm_roll_draw(&s->roll, g, LM_W - 3 - pw - 2 - rw, 62);
+  if (have && vol > 0)
+    {
+      lm_box(g, (float)PK_X0 + 1, 57,
+             (float)(PK_TOTAL_W - 2) * (float)vol / 15.f, 7);
+    }
+
+  /* 进度条：保持原样。曲长不明、默认无限循环，做百分比是假的，
+   * 这里只保留"有个东西在慢慢走"的观感 —— 用 phase 低频率来回。 */
+  {
+    float t = 0.5f + 0.5f * lm_sinf(s->phase * 0.35f);
+
+    lm_frame(g, 4, 68, LM_W - 8, 9);
+    lm_box(g, 5, 69, (LM_W - 10) * t, 7);
   }
 
-  lm_frame(g, 4, 82, LM_W - 8, 9);
-  lm_box(g, 5, 83, (LM_W - 10) * lm_clamp01(s->bar.value), 7);
-
+  /* 目录名：82..90 */
   lm_font(g, LM_FONT_TINY);
-  y = 98;
-  lm_text(g, 4, y, "balancing/follow chain");
-  lm_draw_spinner(g, 12, y + 16, 5, s->phase, 1.5f);
-  lm_text(g, 24, y + 13, "spinner");
-  lm_draw_toggle(g, LM_W - 22, y + 11, 1.f, 0.f);
-  lm_text_right(g, LM_W - 26, y + 13, "switch");
+
+  {
+    const char *dir = "sid/games";
+
+#ifdef HAVE_MIRROR_SHM
+    if (s_mirror_shm != NULL && s_mirror_shm->dirname[0] != '\0')
+      {
+        dir = (const char *)s_mirror_shm->dirname;
+      }
+#endif
+
+    lm_text(g, 4, 82, dir);
+  }
+
+  /* 子曲 / 文件序号：94..104 */
+  {
+    char b[32];
+    int  cur = 0;
+    int  tot = 0;
+
+#ifdef HAVE_MIRROR_SHM
+    if (s_mirror_shm != NULL)
+      {
+        cur = (int)s_mirror_shm->subsong_cur;
+        tot = (int)s_mirror_shm->subsong_n;
+      }
+#endif
+
+    if (tot > 0)
+      {
+        snprintf(b, sizeof(b), "subsong %d/%d", cur, tot);
+      }
+    else
+      {
+        snprintf(b, sizeof(b), "subsong -/-");
+      }
+
+    lm_text(g, 4, 94, b);
+
+#ifdef HAVE_MIRROR_SHM
+    if (s_mirror_shm != NULL && s_mirror_shm->file_n > 0)
+      {
+        snprintf(b, sizeof(b), "file %u/%u",
+                 (unsigned)s_mirror_shm->file_cur,
+                 (unsigned)s_mirror_shm->file_n);
+        lm_text_right(g, LM_W - 4, 94, b);
+      }
+#endif
+  }
+
+  /* 按住 SW 时的提示：切文件模式 */
+  if (s->lock_file)
+    {
+      lm_text(g, 4, 106, "[file mode]");
+    }
+
+  (void)i;
 }
 
 static const lm_page_ops_t status_ops =
@@ -1761,15 +2124,26 @@ static void walk_tick(void)
  * 外部一读串口缓冲腾空，它又活过来两下，然后再次写满。症状是
  * "操作一次 NSH 就好两下，转两圈又死"，和编码器本身毫无关系。
  * 诊断这种行为请用 encprobe（它自己写 /ENCLOG），不要往控制台打。 */
+/* pump_encoder() 要读 SW 电平判断"按住再转"，它的定义在下面。 */
+static uint8_t port_keys(void *ctx);
+
 static void pump_encoder(void)
 {
   int step;
   int rev;
+  bool on_player;
 
   /* 180 度时整个界面是倒过来的，顺时针转会觉得条目在往反方向走，
    * 所以把方向翻一下。90 / 270 时逻辑"右"落在物理的"下"，用户视线
    * 是侧着的，两个方向都说得通，保持逻辑映射不动。 */
   rev = ui_rot() == 180;
+
+  /* 播放器页接管旋钮：转一格 = 切子曲；按住 SW 再转 = 切文件。
+   *
+   * **板上没有 SD 卡，曲库在上位机**，所以这里只产生"意图"，
+   * 经 shm->nav 环回给 rpfm_sid（它每 20 帧读一次报文头，顺手就取走了）。
+   * 板上不自己换曲 —— 它没有曲库。 */
+  on_player = (lm_top(&s_ui) == &s_status.base);
 
   while ((step = enc_step_pop()) != 0)
     {
@@ -1778,7 +2152,35 @@ static void pump_encoder(void)
           step = -step;
         }
 
+      if (on_player)
+        {
+          bool hold = (port_keys(NULL) & LM_KEYBIT(LM_KEY_ENTER)) != 0;
+
+          /* 主循环每帧都会调 pump_encoder，而 port_keys() 返回的是当前
+           * 电平，所以这里读到的"是否按住"和 LUMEN 自己判三档用的是
+           * 同一个来源。 */
+          s_status.lock_file = hold ? 1 : 0;
+
+#ifdef HAVE_MIRROR_SHM
+          if (s_mirror_shm != NULL)
+            {
+              (void)mshm_nav_push(s_mirror_shm,
+                                  hold ? MSHM_NAV_FILE : MSHM_NAV_SUBSONG,
+                                  (int16_t)(step > 0 ? 1 : -1));
+            }
+#endif
+          continue;
+        }
+
       lm_ui_post(&s_ui, step > 0 ? LM_KEY_NEXT : LM_KEY_PREV, LM_PRESS);
+    }
+
+  /* 松手后把提示关掉：page 只在 pump_encoder 里更新这个标志，
+   * 所以这里补一刀，免得松开后还留着 "[file mode]"。 */
+  if (on_player && s_status.lock_file &&
+      (port_keys(NULL) & LM_KEYBIT(LM_KEY_ENTER)) == 0)
+    {
+      s_status.lock_file = 0;
     }
 }
 
@@ -1792,12 +2194,6 @@ static void pump_encoder(void)
  *   - 抖一下（按下几毫秒就松）也走和真按键完全一样的 12 ms 去抖。
  * 以前遥控只推离散事件，板上没有"正在按住"这个状态，进度条恒为 0 ——
  * 那就是"长按看不见动画条"的根因。 */
-
-/* 共享内存指针定义在文件后面的 mirror_publish 小节里，但 port_keys()
- * 要用它读遥控 SW 电平，所以先声明一次。 */
-#ifdef HAVE_MIRROR_SHM
-static struct mshm_s *s_mirror_shm;
-#endif
 
 static uint8_t port_keys(void *ctx)
 {
@@ -2092,7 +2488,7 @@ static void mirror_publish(const uint8_t *fb, int rot)
         }
 
       if (ioctl(s_mirror_fd, MIRRORIOC_GETBUF,
-                (unsigned long)(uintptr_t)&s_mirror_shm) < 0 ||
+                MSHM_IOCTL_ARG(&s_mirror_shm)) < 0 ||
           s_mirror_shm == NULL)
         {
           close(s_mirror_fd);
@@ -2350,6 +2746,7 @@ int main(int argc, char **argv)
   memset(&port, 0, sizeof(port));
   port.millis       = port_millis;
   port.read_keys    = port_keys;
+  port.rtc_get      = port_rtc_get;
   port.flush        = port_flush;
   port.set_contrast = port_contrast;
   port.set_power    = port_power;

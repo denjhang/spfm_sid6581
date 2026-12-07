@@ -28,6 +28,7 @@
 #include "file_browser.h"
 #include "panels/browser_panels.h"
 #include "panels/oled_panel.h"
+#include "oled/host_player.h"
 #include "panels/panel_replay.h"
 #include "panels/debug_panels.h"
 #include "panels/input_panel.h"
@@ -36,6 +37,9 @@
 #include "mirror/mirror_client.h"
 #include "mirror/mirror_hid.h"
 #include "oled/host_enc.h"
+#include "oled/host_panel.h"
+#include "oled/host_sidstate.h"
+#include "mirror_shm.h"
 #include "oled/host_demo.h"
 #include "oled/host_oled_ui.h"
 
@@ -363,6 +367,56 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         }
     }
 
+    /* --play=<path>：启动就打开一首 .sid 播放（libsidplayfp 驱动）。
+     * 自检/给用户看都靠它 —— 不带这个参数时 Status 页画的是"没数据"的
+     * 退化形态（钢琴全未按、曲名是固定串）。 */
+    if (lpCmdLine) {
+        const char *p = strstr(lpCmdLine, "--play=");
+        if (p) {
+            char path[512];
+            int n = 0;
+            p += 7;
+            if (*p == '"') p++;
+            while (*p && *p != '"' && *p != ' ' && n < (int)sizeof(path) - 1)
+                path[n++] = *p++;
+            path[n] = ' ';
+            if (n > 0) {
+                if (host_player_open(path, 0) == 0) {
+                    LogPanel::Add("play: %s", path);
+                } else {
+                    LogPanel::Add("play failed: %s", path);
+                }
+            }
+        }
+    }
+
+    /* --status：开局直接把轮播停在 Status（播放器）页。
+     * 自检要验钢琴/音量条时用，省得还要先转一格。 */
+    int gotoStatus = (lpCmdLine && strstr(lpCmdLine, "--status")) ? 1 : 0;
+
+    /* --ascii=<path>,<秒数>：到点把面板 128x128 打成 ASCII 落盘。
+     * 我（agent）看不了 PNG，只能靠 ASCII 判"钢琴画在第几行、
+     * 哪些键是实心的" —— 和 oled_ui.c 的 --dump 是同一个思路。 */
+    char asciiPath[256] = { 0 };
+    int  asciiAt = 0;
+    if (lpCmdLine) {
+        const char *p = strstr(lpCmdLine, "--ascii=");
+        if (p) {
+            char buf[320];
+            int n = 0;
+            p += 8;
+            while (*p && *p != ' ' && n < (int)sizeof(buf) - 1) buf[n++] = *p++;
+            buf[n] = ' ';
+            char *comma = strchr(buf, ',');
+            if (comma) {
+                *comma = ' ';
+                asciiAt = atoi(comma + 1);
+            }
+            snprintf(asciiPath, sizeof(asciiPath), "%s", buf);
+            if (asciiAt <= 0) asciiAt = 8;
+        }
+    }
+
     /* --hid：启动就进投屏模式（等价于点顶部那个按钮）。
      * 这是给自检/调试用的，正常使用直接点按钮。
      * 连不上就留在模拟模式并写一行日志，不弹窗、不影响本机模拟。 */
@@ -505,13 +559,88 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             LogPanel::Add("screenshot: %u", Screenshot::Count());
         }
 
-        /* --shot=...：到点各拍一张，进程继续跑（给用户看真窗口用）。 */
+        /* --status：开机动画走完 -> 转一格选中 Status -> 短按 SW 进入。
+         *
+         * 主菜单是"轮播 + OK 进入"，光转不按只是把光标挪到 Status 上，
+         * 页面不会换 —— 所以这里必须补一次短按（电平 1 -> 0，release 判 OK）。 */
+        if (gotoStatus == 1 && (int)(GetTickCount() - tStart) > 3500) {
+            host_enc_post_steps(1);
+            gotoStatus = 2;
+        } else if (gotoStatus == 2 && (int)(GetTickCount() - tStart) > 4200) {
+            host_enc_set_sw(1);
+            gotoStatus = 3;
+        } else if (gotoStatus == 3 && (int)(GetTickCount() - tStart) > 4400) {
+            host_enc_set_sw(0);
+            gotoStatus = 0;
+        }
+
+        /* --ascii：到点把面板打成 ASCII 落盘 */
+        if (asciiPath[0] && asciiAt > 0 &&
+            (int)(GetTickCount() - tStart) >= asciiAt * 1000) {
+            uint8_t pages[16][128];
+            FILE *f;
+            int y, x;
+
+            asciiAt = 0;
+            for (int pg = 0; pg < 16; pg++) host_panel_page(pg, pages[pg]);
+
+            f = fopen(asciiPath, "w");
+            if (f) {
+                for (y = 0; y < 128; y++) {
+                    int lit = 0;
+                    for (x = 0; x < 128; x++)
+                        lit += (pages[y >> 3][x] >> (y & 7)) & 1;
+                    fprintf(f, "%3d %3d ", y, lit);
+                    for (x = 0; x < 128; x++)
+                        fputc(((pages[y >> 3][x] >> (y & 7)) & 1) ? '#' : '.', f);
+                    fputc(10, f);
+                }
+                fclose(f);
+                LogPanel::Add("ascii dumped: %s", asciiPath);
+            }
+        }
+
+        /* 每 2 s 把共享内存里的 SID 影子打一行日志 —— 判"钢琴没动"
+         * 是数据没来，还是读的点不对。 */
+        {
+            static DWORD lastShmLog = 0;
+            if (GetTickCount() - lastShmLog > 2000) {
+                struct mshm_s *shm = host_sidstate_get();
+                char b[200];
+                int n = 0;
+                lastShmLog = GetTickCount();
+                n += snprintf(b + n, sizeof(b) - n, "shm regs:");
+                for (int i = 0; i < 0x19 && n < (int)sizeof(b) - 8; i++)
+                    n += snprintf(b + n, sizeof(b) - n, " %02x", shm->sid_reg[i]);
+                LogPanel::Add("%s", b);
+                LogPanel::Add("shm info: seq=%u t=%u tz=%d title='%s' dir='%s' sub=%u/%u",
+                              (unsigned)shm->info_seq, (unsigned)shm->unix_time,
+                              (int)shm->tz_off_min, (const char *)shm->title,
+                              (const char *)shm->dirname,
+                              (unsigned)shm->subsong_cur, (unsigned)shm->subsong_n);
+            }
+        }
+
+        /* 板端回传的旋钮意图：模拟器里等价于"旋钮控制了上位机"。
+         * 板上是 rpfm_sid 读中断 IN 报文头，这里是同一个环。 */
+        host_player_pump_nav();
+
+        /* --shot=...：到点各拍一张，进程继续跑（给用户看真窗口用）。
+         *
+         * **两路都要拍**：
+         *   gui_live_N.png  整个窗口（能看出 LeftPane / 面板 / 日志）
+         *   oled_N.png      128x128 点阵 1:1（能逐像素判版面）
+         * 只看窗口图判断不了"钢琴键画在哪一行"，只看点阵又不知道是哪一路数据源。 */
         for (int i = 0; i < shotN; i++) {
             if (shotAtMs[i] > 0 && (int)(GetTickCount() - tStart) >= shotAtMs[i]) {
                 char nm[32];
                 snprintf(nm, sizeof(nm), "gui_live_%d.png", i);
                 Screenshot::Request(nm);
                 shotAtMs[i] = -1;
+
+                char on[32];
+                snprintf(on, sizeof(on), "oled_%d.png", i);
+                OledPanel::ExportNow(on);
             }
         }
 

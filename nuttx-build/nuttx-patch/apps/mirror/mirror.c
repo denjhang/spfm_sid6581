@@ -179,7 +179,7 @@ int main(int argc, char **argv)
       return 1;
     }
 
-  if (ioctl(fd, MIRRORIOC_GETBUF, (unsigned long)(uintptr_t)&shm) < 0 || shm == NULL)
+  if (ioctl(fd, MIRRORIOC_GETBUF, MSHM_IOCTL_ARG(&shm)) < 0 || shm == NULL)
     {
       mlog("FAIL ioctl errno=%d ptr=%p\n", errno, (void *)shm);
       printf("mirror: ioctl failed: %d\n", errno);

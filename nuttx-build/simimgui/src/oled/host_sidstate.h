@@ -1,0 +1,42 @@
+/* host_sidstate.h - 模拟器的板端共享内存替身（见 host_sidstate.c）
+ *
+ * 这个头只给**模拟器自己**的 C/C++ 文件用；板上的 oled_ui.c 不认识它，
+ * 它走的是 open("/dev/mirrorshm") + ioctl 那条真接口。
+ */
+#ifndef HOST_SIDSTATE_H
+#define HOST_SIDSTATE_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct mshm_s;
+
+void host_sidstate_init(void);
+struct mshm_s *host_sidstate_get(void);
+
+/* ioctl(MIRRORIOC_GETBUF) 的实现：*out = &shm */
+int host_sidstate_getbuf(void *out);
+
+/* libsidplayfp 每写一条 $D400..$D41F 就调一次 */
+void host_sidstate_write(uint8_t reg, uint8_t val);
+void host_sidstate_clear_regs(void);
+
+/* 切曲 / 切子曲时调一次 */
+void host_sidstate_set_song(const char *title, const char *dirname,
+                            int subsong_cur, int subsong_n,
+                            int file_cur, int file_n);
+
+/* 时间：模拟器里 tz_off_min 由播放面板给，秒数取 PC 当前时间 */
+void host_sidstate_set_time(int32_t tz_off_min);
+
+/* 板上回传的旋钮意图（模拟器里用来验证"旋钮能控制上位机"） */
+int host_sidstate_nav_pop(uint8_t *op, int16_t *arg);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HOST_SIDSTATE_H */

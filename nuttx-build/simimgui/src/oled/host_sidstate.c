@@ -1,0 +1,100 @@
+/* host_sidstate.c - 模拟器里的"板端共享内存"和 SID/播放信息数据源
+ *
+ * ## 它顶替的是谁
+ *
+ * 板上 oled_ui.c 通过三件事拿到播放数据（见 mirror_shm.h）：
+ *
+ *   open("/dev/mirrorshm") + ioctl(MIRRORIOC_GETBUF) -> struct mshm_s *
+ *
+ * PC 上没有这个设备。做法和 /dev/conmon 一样：**不改 oled_ui.c 一个字**，
+ * 在 host_posix 的 open 包装里认出这个路径，返回一个魔法 fd；ioctl 认出
+ * MIRRORIOC_GETBUF，把这里的结构体指针写出去。
+ *
+ * ## 谁往里写
+ *
+ * 模拟器的 PlayPanel（打开 .sid -> libsidplayfp -> 每帧寄存器写）：
+ *
+ *   host_sidstate_write(reg, val)     每一条 $D400..$D41F 写
+ *   host_sidstate_set_song(...)       曲名 / 目录 / 子曲 / 文件序号
+ *   host_sidstate_set_time(unix, tz)  时间（模拟器里就用 PC 的当前时间）
+ *
+ * ## 为什么结构体定义不能复制一份
+ *
+ * 它 include 的就是板上的 mirror_shm.h。复制一份到这里就变成两份实现，
+ * 字段一改就分叉 —— 这正是这个项目反复踩的坑（oled_ui.c 是直接编板上
+ * 原文件，结构体也必须同理）。
+ */
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "mirror_shm.h"
+#include "host_sidstate.h"
+
+static struct mshm_s s_shm;
+
+void host_sidstate_init(void)
+{
+    memset(&s_shm, 0, sizeof(s_shm));
+    s_shm.magic   = MSHM_MAGIC;
+    s_shm.version = MSHM_VERSION;
+}
+
+struct mshm_s *host_sidstate_get(void)
+{
+    return &s_shm;
+}
+
+int host_sidstate_getbuf(void *out)
+{
+    if (!out) return -1;
+    *(struct mshm_s **)out = &s_shm;
+    return 0;
+}
+
+void host_sidstate_write(uint8_t reg, uint8_t val)
+{
+    if (reg >= MSHM_SID_REGS) return;
+
+    /* 0x00..0x18 是 SID 自己的寄存器，0x19..0x1F 是读寄存器/镜像，
+     * 钢琴和音量条只看 0x00..0x18，全部照存不碍事。 */
+    s_shm.sid_reg[reg] = val;
+    s_shm.sid_reg_seq++;
+}
+
+void host_sidstate_clear_regs(void)
+{
+    memset((void *)s_shm.sid_reg, 0, sizeof(s_shm.sid_reg));
+    s_shm.sid_reg_seq++;
+}
+
+void host_sidstate_set_song(const char *title, const char *dirname,
+                            int subsong_cur, int subsong_n,
+                            int file_cur, int file_n)
+{
+    if (title) {
+        snprintf((char *)s_shm.title, sizeof(s_shm.title), "%s", title);
+    }
+    if (dirname) {
+        snprintf((char *)s_shm.dirname, sizeof(s_shm.dirname), "%s", dirname);
+    }
+
+    s_shm.subsong_cur = (uint16_t)(subsong_cur > 0 ? subsong_cur : 0);
+    s_shm.subsong_n   = (uint16_t)(subsong_n   > 0 ? subsong_n   : 0);
+    s_shm.file_cur    = (uint16_t)(file_cur    > 0 ? file_cur    : 0);
+    s_shm.file_n      = (uint16_t)(file_n      > 0 ? file_n      : 0);
+
+    s_shm.info_seq++;
+}
+
+void host_sidstate_set_time(int32_t tz_off_min)
+{
+    s_shm.unix_time  = (uint32_t)time(NULL);
+    s_shm.tz_off_min = tz_off_min;
+    s_shm.info_seq++;
+}
+
+int host_sidstate_nav_pop(uint8_t *op, int16_t *arg)
+{
+    return mshm_nav_pop(&s_shm, op, arg);
+}
