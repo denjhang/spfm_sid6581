@@ -29,6 +29,11 @@
 extern "C" int  oled_ui_get_piano_style(void);
 extern "C" void oled_ui_set_piano_style(int style);
 
+/* 音频后端（实现在 host_player.c）。切换会重开输出，所以要重启播放
+ * 才生效 —— 这里只写一个标记位，提示用户。 */
+extern "C" void host_player_set_backend(int backend);
+extern "C" int  host_player_get_backend(void);
+
 namespace {
 
 const ImU32 kOn   = IM_COL32(0xD0, 0xEE, 0xFF, 0xFF);
@@ -373,6 +378,22 @@ void OledPanel::Render()
         ImGui::SameLine();
         if (ImGui::RadioButton("实心+缝", cur == 2))
             oled_ui_set_piano_style(2);
+    }
+
+    /* 音频后端单选：用户 2026-12-08 明确要这两个可选。
+     * 切换要重开设备，所以提示"下一曲生效"。 */
+    {
+        int b = host_player_get_backend();
+
+        ImGui::TextUnformatted("audio:");
+        ImGui::SameLine();
+        if (ImGui::RadioButton("waveOut", b == 0))
+            host_player_set_backend(0);
+        ImGui::SameLine();
+        if (ImGui::RadioButton("DirectSound", b == 1))
+            host_player_set_backend(1);
+        ImGui::SameLine();
+        ImGui::TextDisabled("(下一曲生效)");
     }
 
     const int scale = fitScale(ImGui::GetContentRegionAvail().x,
