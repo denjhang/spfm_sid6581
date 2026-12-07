@@ -28,6 +28,7 @@
 
 #include "host_player.h"
 #include "host_sidstate.h"
+#include "host_audio.h"
 
 #include "sid_lsfp.h"
 #include "sid_rsid.h"
@@ -148,6 +149,21 @@ static void play_loop(void)
 
         frame_ms = sid_lsfp_stream_frame_ms(st);
 
+        /* 声音：按曲子的 PAL/NTSC 时钟开 reSIDfp + waveOut。
+         * 打不开（没有声卡）不影响屏幕，静音继续跑。 */
+        {
+            sid_song_info_t hdr;
+            double clock_hz = 985248.0;
+
+            if (sid_song_probe(s_path, &hdr) == 0 && hdr.clock_hz > 0) {
+                clock_hz = hdr.clock_hz;
+            }
+
+            if (host_audio_open(clock_hz, 0) != 0) {
+                fprintf(stderr, "host_audio: no output device, silent\n");
+            }
+        }
+
         last = GetTickCount();
 
         while (s_run) {
@@ -175,7 +191,12 @@ static void play_loop(void)
 
             for (size_t i = 0; i < n; i++) {
                 host_sidstate_write(ev[i].reg, ev[i].val);
+                host_audio_write(ev[i].reg, ev[i].val);
             }
+
+            /* 渲染这一帧的音频（PAL 一帧 = 19.96 ms = 880 个 44.1 kHz 样本）。
+             * 丢进队列会自己按实时节流，所以这里不需要再看表。 */
+            host_audio_render((size_t)(frame_ms * 44.1 + 0.5));
 
             /* 每 2 s 校一次时间（板上是 10 s，模拟器里勤一点便于观察） */
             {
@@ -195,6 +216,7 @@ static void play_loop(void)
         }
 
         sid_lsfp_stream_close(st);
+        host_audio_close();
 
         if (!s_run) break;
 

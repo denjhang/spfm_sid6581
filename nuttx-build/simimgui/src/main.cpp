@@ -30,6 +30,10 @@
 #include "panels/oled_panel.h"
 #include "panels/screen_input.h"
 #include "oled/host_player.h"
+
+/* Piano style switch lives in the board-side oled_ui.c (same file both places). */
+extern "C" int  oled_ui_get_piano_style(void);
+extern "C" void oled_ui_set_piano_style(int style);
 #include "panels/panel_replay.h"
 #include "panels/debug_panels.h"
 #include "panels/input_panel.h"
@@ -410,6 +414,16 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     /* --status：开局直接进 Status（播放器）页。
      * 自检要验钢琴/音量条时用，省得还要先转一格再按一下。 */
     int gotoStatus = (lpCmdLine && strstr(lpCmdLine, "--status")) ? 1 : 0;
+
+    /* --piano=<0|1|2>: piano style. 0 hollow/fill-on-press 1 inverted 2 solid+seam.
+     * Same switch as the radio buttons in the panel; kept for self-check. */
+    if (lpCmdLine) {
+        const char *p = strstr(lpCmdLine, "--piano=");
+        if (p) {
+            oled_ui_set_piano_style(atoi(p + 8));
+            LogPanel::Add("piano style = %d", oled_ui_get_piano_style());
+        }
+    }
 
     /* --ascii=<path>,<秒数>：到点把面板 128x128 打成 ASCII 落盘。
      * 我（agent）看不了 PNG，只能靠 ASCII 判"钢琴画在第几行、

@@ -588,8 +588,8 @@ static lm_page_t term_page = { &term_ops, "Console", NULL, 0 };
  *    0..7    status_bar（时间来自 PC）
  *    8       dotted line
  *   10..18   曲名跑马灯
- *   20..51   三个通道的 88 键钢琴（每块 10 行 + 1 行间隔）
- *   56..64   $D418 音量条（和钢琴等宽 104px）
+ *   20..51   三个通道的 72 键钢琴（每块 10 行 + 1 行间隔，126px 宽）
+ *   56..64   $D418 音量条（和钢琴等宽 126px）
  *   68..77   进度条（保持原样，曲长不明）
  *   82..90   目录名
  *   94..104  子曲序号
@@ -604,10 +604,26 @@ static lm_page_t term_page = { &term_ops, "Console", NULL, 0 };
  * 钢琴画成全部未按下、曲名显示固定串。绝不因为缺数据而崩。
  ****************************************************************************/
 
-/* ---- 88 键钢琴 ----
+/* ---- 72 键钢琴（6 个八度） ----
  *
- * 52 白键 × 2 px = 104 px，两侧各留 12 px。黑键 1 px 宽、6 行高，
- * 画在白键交界处。
+ * 宽度账（128 px 屏）：
+ *   一个白键 3 px 是**能画空心矩形的最小宽度**（左列 + 1 px 内芯 + 右列）。
+ *   一个八度 = 7 白键 × 3 px = 21 px。
+ *   128 / 21 = 6.09 -> 取 6 个八度 = 42 白键 = 126 px，两侧各余 1 px。
+ *   8 个八度要 128/56 = 2.28 px 每键，连两条边都摆不下，只能变成 1 px 线
+ *   （就是之前"像竖起来的 E"的那个版本）。
+ *
+ * 音域窗口：C1..B6（MIDI 24..95，72 键）。
+ *   实测 697 首 sidvgm、789 万次频率写入：这个窗口覆盖 94.65%，
+ *   最优点 MIDI 25..96 是 94.68%（只多 0.03%），用整八度更整齐。
+ *   低端只丢 A0..B0（32..65 Hz，多是 LFO），高端丢 C7 以上 3.9%。
+ *
+ * 视觉（方案 A：空心矩形 + 按下实心）：
+ *   未按白键   lm_frame   3x10（左右两列 + 上下边，内芯 1 px 空）
+ *   按下白键   lm_box     实心填充
+ *   未按黑键   lm_box + alpha 0.5（Bayer 抖动 = 麻点矩形），2x6
+ *   按下黑键   lm_box     实心
+ *   绘制顺序：白键底 -> 按下的白键 -> 黑键（最后画，否则被白键填充咬掉）
  *
  * 键位判定用**寄存器阈值表**，不在这里算 log2：
  *   f = reg * clock / 16777216, MIDI = 69 + 12*log2(f/440), 键 = MIDI - 21
@@ -615,11 +631,18 @@ static lm_page_t term_page = { &term_ops, "Console", NULL, 0 };
  * 表按 PAL 985248 Hz 生成；本板 PHI2 是 1.000 MHz，整体偏低 39 音分，
  * 但键位按**曲子里写的寄存器值**算，所以同一首曲子在两种板子上落点一致。
  */
-#define PK_WHITE_W   2
-#define PK_TOTAL_W   (52 * PK_WHITE_W)      /* 104 */
-#define PK_X0        ((LM_W - PK_TOTAL_W) / 2)   /* 12 */
-#define PK_H         10
-#define PK_BLACK_H   6
+#define PK_OCTAVES    6
+#define PK_WHITE_N    (PK_OCTAVES * 7)          /* 42 */
+#define PK_WHITE_W    3
+#define PK_TOTAL_W    (PK_WHITE_N * PK_WHITE_W) /* 126 */
+#define PK_X0         ((LM_W - PK_TOTAL_W) / 2) /* 1 */
+#define PK_H          10
+#define PK_BLACK_W    2
+#define PK_BLACK_H    6
+
+/* s_key_lo 从 A0 起算；C1 是下标 3。窗口 = [PK_FIRST..PK_FIRST+PK_KEYS). */
+#define PK_FIRST      3
+#define PK_KEYS       (PK_OCTAVES * 12)         /* 72 */
 
 /* 表里最后几项原始值是 65365 / 69252，**超过 16 位**——因为 C8 的音高
  * 换算成寄存器值已经溢出。频率寄存器本身只有 16 位，所以上面两个键在
@@ -641,15 +664,17 @@ static const uint16_t s_key_lo[88] =
 };
 
 /* 一个键是不是黑键：MIDI 音级 1、3、6、8、10 是黑键。
- * 键 0 = A0（MIDI 21），21%12 = 9 -> A，音级 = (9 + k) % 12。 */
+ * 窗口从 C1（MIDI 24）起算，24 % 12 == 0，所以窗口内第 k 个键的
+ * 音级就是 k % 12，不用再偏移。 */
 static bool pk_is_black(int k)
 {
   static const uint8_t black[12] = { 0, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 0 };
 
-  return black[(9 + k) % 12] != 0;
+  return black[k % 12] != 0;
 }
 
-/* 第 k 个键左边那条白键的序号（黑键落在两个白键之间）。 */
+/* 第 k 个键左边那条白键的序号（黑键落在两个白键之间）。
+ * 也用来算白键的像素起点：白键 i 占 [PK_X0 + i*3, +3)。 */
 static int pk_white_index(int k)
 {
   int n = 0;
@@ -666,85 +691,156 @@ static int pk_white_index(int k)
   return n;
 }
 
-/* 寄存器值 -> 键号（0..87），超出范围返回 -1。 */
+/* 寄存器值 -> 窗口内键号（0..PK_KEYS-1），超出窗口返回 -1。
+ *
+ * 窗口是 s_key_lo[PK_FIRST .. PK_FIRST+PK_KEYS)。低端 A0..B0 和
+ * 高端 C7 以上都不画 —— 不夹到边键，否则两个不相干的音符会画到
+ * 同一个键上，看不出问题。 */
 static int pk_key_from_reg(uint16_t reg)
 {
   int k;
 
-  if (reg < s_key_lo[0])
+  if (reg < s_key_lo[PK_FIRST])
     {
       return -1;
     }
 
-  for (k = 87; k >= 0; k--)
+  for (k = PK_FIRST + PK_KEYS - 1; k >= PK_FIRST; k--)
     {
       if (reg >= s_key_lo[k])
         {
-          return k;
+          return k - PK_FIRST;
         }
     }
 
   return -1;
 }
 
-/* 画一行钢琴。
+/* 画一行钢琴（可切换样式，2026-12-07）。
  *
- * key   = 该声部频率寄存器对应的键（-1 = 频率为 0）
- * gated = gate 位当前是否为 1
+ * 三种样式都保留，运行期用 g_pk_style 切换（模拟器里给单选框，
+ * 板上默认 0）。**几何完全一样**，只有明暗编码不同：
  *
- * **gate 为 0 但频率非 0 时也要画**（用抖动填充表示"最近响过"）。
- * 实测：正在播的曲子里三个声部的 gate 大部分时间是 0（音符释放后
- * 频率寄存器还留着），如果只认 gate，屏幕上永远只有零星几个键亮。
+ *   0 空心+按下填充（默认）
+ *     白键 3x10 空心矩形，按下全填充；黑键 2x6 挖空，按下填充。
+ *   1 反色
+ *     白键 3x10 实心，按下挖空成边框；黑键 2x6 挖空，按下填充。
+ *   2 实心键+缝
+ *     白键 2x10 实心 + 1 px 缝，按下把缝也填满（3 px 整块）；
+ *     黑键 2x6 挖空，按下填充。
+ *
+ * 比例三种都一样：黑 2 px / 白 3 px = 67%、黑 6 px / 白 10 px = 60%
+ * （NanoDrive 75% / 60%，128 px 上这是最接近的整数比。）
  */
+int g_pk_style = 0;
+
+void oled_ui_set_piano_style(int style)
+{
+  if (style >= 0 && style <= 2)
+    {
+      g_pk_style = style;
+    }
+}
+
+int oled_ui_get_piano_style(void)
+{
+  return g_pk_style;
+}
+
 static void pk_draw_voice(lm_gfx_t *g, int y, int key, int gated)
 {
   int k;
-  int w;
 
-  for (k = 0; k < 88; k++)
+  (void)gated;
+
+  /* 1) 白键 */
+  for (k = 0; k < PK_KEYS; k++)
     {
-      bool black = pk_is_black(k);
-      bool on    = (k == key);
-      int  x;
-      int  h;
+      int x;
 
-      if (black)
+      if (pk_is_black(k))
         {
-          x = PK_X0 + pk_white_index(k) * PK_WHITE_W - 1;
-          w = 1;
-          h = PK_BLACK_H;
-        }
-      else
-        {
-          x = PK_X0 + pk_white_index(k) * PK_WHITE_W;
-          w = PK_WHITE_W;
-          h = PK_H;
+          continue;
         }
 
-      if (on && gated)
-        {
-          lm_box(g, (float)x, (float)y, (float)w, (float)h);
-        }
-      else if (on)
-        {
-          /* 频率还留着、gate 已落：画成半亮（隔行点），表示"刚响过"。 */
-          int r;
+      x = PK_X0 + pk_white_index(k) * PK_WHITE_W;
 
-          for (r = 0; r < h; r += 2)
+      if (g_pk_style == 0)
+        {
+          /* 空心；按下全填充 */
+          if (k == key)
             {
-              lm_hline(g, (float)x, (float)(y + r), (float)w);
+              lm_box(g, (float)x, (float)y,
+                     (float)PK_WHITE_W, (float)PK_H);
+            }
+          else
+            {
+              lm_frame(g, (float)x, (float)y,
+                       (float)PK_WHITE_W, (float)PK_H);
             }
         }
-      else if (!black)
+      else if (g_pk_style == 1)
         {
-          /* 未按的白键：左边一条竖线（键缝）+ 顶边已有整条横线，
-           * 这样 52 个 2px 宽的白键看上去是一排键盘，而不是一个空框。 */
-          lm_vline(g, (float)x, (float)y, (float)h);
+          /* 实心；按下挖空成边框（反色） */
+          if (k == key)
+            {
+              lm_gfx_mode(g, LM_CLEAR);
+              lm_box(g, (float)x, (float)y,
+                     (float)PK_WHITE_W, (float)PK_H);
+              lm_gfx_mode(g, LM_SET);
+              lm_frame(g, (float)x, (float)y,
+                       (float)PK_WHITE_W, (float)PK_H);
+            }
+          else
+            {
+              lm_box(g, (float)x, (float)y,
+                     (float)PK_WHITE_W, (float)PK_H);
+            }
         }
       else
         {
-          /* 黑键：只画顶边一小段，落在两个白键之间，看得出"凸起"。 */
-          lm_hline(g, (float)x, (float)y, (float)w);
+          /* 2 px 实心 + 1 px 缝；按下把缝也填满 */
+          if (k == key)
+            {
+              lm_box(g, (float)x, (float)y,
+                     (float)PK_WHITE_W, (float)PK_H);
+            }
+          else
+            {
+              lm_box(g, (float)x, (float)y,
+                     (float)(PK_WHITE_W - 1), (float)PK_H);
+            }
+        }
+    }
+
+  /* 2) 黑键：2 px x 6 px，骑在两条白键的交界上。
+   *    三种样式都是"未按 = 挖空（暗），按下 = 填充（亮）"。 */
+  for (k = 0; k < PK_KEYS; k++)
+    {
+      int x;
+
+      if (!pk_is_black(k))
+        {
+          continue;
+        }
+
+      /* `pk_white_index(k)` 数的是"k 之前有几个白键"，对黑键来说比它
+       * 左侧白键的序号大 1，所以左邻白键序号 = pk_white_index(k) - 1。
+       * 黑键占 [左邻*3 + 2, +2)，正好压住交界的两列。 */
+      x = PK_X0 + (pk_white_index(k) - 1) * PK_WHITE_W + (PK_WHITE_W - 1);
+
+      if (x + PK_BLACK_W > PK_X0 + PK_TOTAL_W)
+        {
+          x = PK_X0 + PK_TOTAL_W - PK_BLACK_W;
+        }
+
+      lm_gfx_mode(g, LM_CLEAR);
+      lm_box(g, (float)x, (float)y, (float)PK_BLACK_W, (float)PK_BLACK_H);
+      lm_gfx_mode(g, LM_SET);
+
+      if (k == key)
+        {
+          lm_box(g, (float)x, (float)y, (float)PK_BLACK_W, (float)PK_BLACK_H);
         }
     }
 }

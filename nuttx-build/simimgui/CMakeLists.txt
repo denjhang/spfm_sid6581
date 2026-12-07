@@ -80,6 +80,7 @@ set(OLED_SOURCES
     src/oled/host_posix.c
     src/oled/host_sidstate.c
     src/oled/host_player.c
+    src/oled/host_audio.c
 )
 
 add_library(oled_ui_lib STATIC ${OLED_SOURCES})

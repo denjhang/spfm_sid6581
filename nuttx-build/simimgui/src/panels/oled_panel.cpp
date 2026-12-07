@@ -24,6 +24,11 @@
 
 #include <cstdio>
 
+/* 钢琴绘制样式（定义在板端同一份 oled_ui.c 里，这里只是改它的变量）。
+ * 三种几何完全一样，只有明暗编码不同 —— 给用户自己挑，不要替他定。 */
+extern "C" int  oled_ui_get_piano_style(void);
+extern "C" void oled_ui_set_piano_style(int style);
+
 namespace {
 
 const ImU32 kOn   = IM_COL32(0xD0, 0xEE, 0xFF, 0xFF);
@@ -352,6 +357,23 @@ void OledPanel::Render()
 
     SourceBanner("本机模拟 / oled_ui.c", ImVec4(0.55f, 0.8f, 1.0f, 1.0f),
                  "板上那份 C 在本进程里跑，字节没出过这台电脑");
+
+    /* 钢琴样式单选：三种几何一样、明暗编码不同。切换热生效
+     * （oled_ui 线程下一帧就按新样式画），不用重启。 */
+    {
+        int cur = oled_ui_get_piano_style();
+
+        ImGui::TextUnformatted("piano:");
+        ImGui::SameLine();
+        if (ImGui::RadioButton("空心/按下填充", cur == 0))
+            oled_ui_set_piano_style(0);
+        ImGui::SameLine();
+        if (ImGui::RadioButton("反色", cur == 1))
+            oled_ui_set_piano_style(1);
+        ImGui::SameLine();
+        if (ImGui::RadioButton("实心+缝", cur == 2))
+            oled_ui_set_piano_style(2);
+    }
 
     const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                ImGui::GetContentRegionAvail().y);
