@@ -112,14 +112,54 @@ static void RenderOledWindow() {
 
     // 上半：舞台（将来是 128x128 屏幕）+ 状态区
     ImGui::BeginGroup();
+
     float stageW = ImGui::GetContentRegionAvail().x - statusAreaWidth;
+
+    /* 舞台切成**两个并排的容器**：左边屏幕，右边旋钮。
+     *
+     * 之前是把 EncoderPanel 塞进同一个 StageArea 里 SameLine 在 OledPanel
+     * 后面 —— 但 OledPanel 自己会占满整个可用宽度（它按 128 的整数倍
+     * 缩放并居中），于是旋钮被挤到窗口外，只剩一个被裁掉的 "^ Prev"。
+     *
+     * 现在显式分栏：屏幕容器宽度固定 = 128*2 + 边距，剩下的给旋钮。
+     * 两者都在同一个高度里，视觉上就是"屏幕右边紧贴着旋钮"。 */
+    const float encW   = 104.f;
+    const float screenW = stageW - encW - 8.f;
+
     ImGui::BeginChild("StageArea", ImVec2(stageW, topSectionHeight), true);
-    OledPanel::Render();
-    /* 旋钮贴着屏幕右边 —— 和真实设备一样（旋钮就在屏右侧几厘米）。
-     * 必须 SameLine：换行就跑到屏幕下面去了，视线要跳。 */
-    ImGui::SameLine();
-    EncoderPanel::Render(topSectionHeight - 20.f);
+
+    ImGui::BeginChild("ScreenBox", ImVec2(screenW, 0), false);
+    {
+        ImVec2 p0 = ImGui::GetCursorScreenPos();
+        OledPanel::Render();
+        /* 布局自检：屏幕和旋钮必须**并排**（同一个 y、屏幕在左）。
+         * 之前旋钮被挤出可视区就是因为没分栏，这里留个数可查。 */
+        static int s_logged = 0;
+        if (!s_logged) {
+            s_logged = 1;
+            LogPanel::Add("layout: stageW=%.0f screenW=%.0f encW=%.0f "
+                          "screen@(%.0f,%.0f)",
+                          stageW, screenW, encW, p0.x, p0.y);
+        }
+    }
     ImGui::EndChild();
+
+    ImGui::SameLine(0.f, 4.f);
+
+    ImGui::BeginChild("EncoderBox", ImVec2(encW, 0), false);
+    {
+        ImVec2 p1 = ImGui::GetCursorScreenPos();
+        static int s_logged2 = 0;
+        if (!s_logged2) {
+            s_logged2 = 1;
+            LogPanel::Add("layout: encoder@(%.0f,%.0f) w=%.0f",
+                          p1.x, p1.y, encW);
+        }
+        EncoderPanel::Render(topSectionHeight - 20.f);
+    }
+    ImGui::EndChild();
+
+    ImGui::EndChild();   // StageArea
     ImGui::EndGroup();
 
     ImGui::SameLine();
