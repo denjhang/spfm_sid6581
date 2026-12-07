@@ -360,3 +360,64 @@ uint8_t           nav[32];        /* [0] = op   [1..2] = 参数(小端) */
 - **不在板上做 SID 仿真**：钢琴读的是寄存器影子值，不是重新跑一遍 SID。
 - **不每帧发 SET_REPORT**：EP0 的楔死缺陷还在，所有状态走共享内存。
 - **不碰屏幕初始化逻辑**：`sh1107_open()` / `sh1107_recover()` 保持 v1.18 原样。
+
+---
+
+## 10. 实现进度（2026-12-07 晚，模拟器已跑通）
+
+### 10.1 已完成
+
+| 项 | 位置 |
+|---|---|
+| 共享内存加字段（版本 1 → 2，**只在尾部追加**） | `mirror_shm.h` |
+| `sid_reg[32]` / `sid_reg_seq` / `unix_time` / `tz_off_min` / `title` / `dirname` / `subsong_cur,n` / `file_cur,n` / `info_seq` / `nav` 环 | 同上 |
+| `MSHM_IOCTL_ARG()`：ioctl 第三参宽度（板上 32 位 / PC 64 位） | 同上 |
+| `port_rtc_get()` 读共享内存时间 | `oled_ui.c` |
+| Status 页重画（曲名跑马灯 / 3×88 键钢琴 / `$D418` 音量条 / 目录名 / 子曲序号） | `oled_ui.c` |
+| `pump_encoder()` 页内接管：切子曲 / 按住 SW 切文件 → `mshm_nav_push()` | `oled_ui.c` |
+| 模拟器共享内存替身 | `simimgui/src/oled/host_sidstate.c` |
+| 模拟器 ioctl 垫片 | `simimgui/src/oled/host_posix.c` + `src/oled/sys/ioctl.h` |
+| libsidplayfp 播放线程 | `simimgui/src/oled/host_player.c` |
+| 命令行 `--play=` `--status` `--steps=` `--holdsteps=` `--ascii=` | `simimgui/src/main.cpp` |
+
+### 10.2 模拟器实测结果
+
+启动：
+```
+OledSimulator.exe --play=E:\...\sid\games\A_Pig_Quest.sid --status --ascii=st.txt,14
+```
+
+`--ascii` 落盘的 128×128 点阵（agent 看不了 PNG，只能这么判版面）：
+
+```
+ y=10..18   曲名跑马灯 "A Pig Quest [1/16] - "
+ y=20..29   钢琴 voice 1（20 行是整条键床边线，21..29 是 52 条白键缝）
+ y=31..40   钢琴 voice 2
+ y=42..51   钢琴 voice 3
+ y=56..64   $D418 音量条（实测 0x0F -> 满格）
+ y=68..76   进度条
+ y=84..88   目录名 "games"
+ y=95..99   subsong 1/16
+```
+
+寄存器实测（`shm regs` 日志，正在出声）：`b2 02 00 86 40 b4 ff dc 20 00 86 40 b4 ff 3a 1d 00 86 40 b4 ff 00 00 00 0f`
+→ 三个声部频率都非 0，`$D418 = 0x0F`。
+
+**旋钮切子曲已验证**：`--steps=10,3` 之后 `title='A Pig Quest [2/16]' sub=2/16`。
+
+### 10.3 三个坑（都实际踩到）
+
+1. **`lm_marquee_set()` 只存指针并清零 `t`** —— 每帧调一次等于永不滚动。
+   必须靠 `info_seq` 变化触发。
+2. **ioctl 第三参宽度**：写法 `(unsigned long)(uintptr_t)&p` 在 PC 上把
+   64 位地址截成 32 位，GDB 实测 `r8=0xaf4c5668`（高 32 位没了）⇒ 立刻 SIGSEGV。
+   统一走 `MSHM_IOCTL_ARG()`。
+3. **3 键布局的 SW 长按是 BACK/主页**：模拟"按住 SW 再转"必须把整个按住
+   窗口压在 `LM_KEY3_BACK_MS`(400 ms) 以内，否则松手就退页。
+
+### 10.4 还没做
+
+- 板端：`rpfm_rxreport()` 里写 `sid_reg[]` 和 `CMD_UI_INFO 0x3A`
+- 板端：`rpfm_sid` 开播时下发时间/曲名 + 读 `nav` 环
+- 模拟器：`play_panel.cpp` 的图形播放控制（现在靠命令行参数）
+- 上板验收
