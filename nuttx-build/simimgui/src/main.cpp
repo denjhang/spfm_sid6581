@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <string>
 #include <d3d11.h>
+#include <mmsystem.h>
 
 #include "core/gui_renderer.h"
 #include "core/log_panel.h"
@@ -89,7 +90,12 @@ static void RenderOledWindow() {
         InputPanel::Render();
     }
     ImGui::Spacing();
-    if (ImGui::CollapsingHeader("(3) Replay  .bin 回放")) {
+    if (ImGui::CollapsingHeader("(3) 显示 / 音频  选项",
+                                ImGuiTreeNodeFlags_DefaultOpen)) {
+        OledPanel::RenderOptions();
+    }
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("(4) Replay  .bin 回放")) {
         if (PanelReplay::IsLoaded()) {
             ReplayPanel::Render();
         } else {
@@ -524,6 +530,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     }
 
     // Main loop（照抄参考工程第 194-346 行，去掉 12 个窗口调用）
+    /* **Sleep 的精度决定帧节拍。** Windows 默认定时器分辨率是 15.6 ms，
+     * Sleep(17) 实际睡 17~31 ms，帧节拍一帧就多出十几毫秒，
+     * 累计下来整首曲子明显偏慢（用户 2026-12-08 听出来的）。
+     * 提到 1 ms 后 Sleep(17) 才是真的 17 ms。 */
+    timeBeginPeriod(1);
+
     bool done = false;
     DWORD tStart = GetTickCount();
     while (!done) {
@@ -778,6 +790,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     host_oled_ui_stop();
     ImGui::DestroyContext();
     CleanupDeviceD3D();
+    timeEndPeriod(1);
     DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
 

@@ -242,7 +242,7 @@ static void play_loop(void)
         char err[256] = { 0 };
         sid_lsfp_stream_t *st;
         double frame_ms;
-        unsigned last;
+        double next_frame;      /* 下一帧的绝对时刻（累加，不漂移） */
         DWORD    t0;
         int      adv_file = 0;      /* 5 分钟到点：换曲 */
         int want_subsong = -1;      /* 内层置它表示"换子曲后重开" */
@@ -277,7 +277,7 @@ static void play_loop(void)
             }
         }
 
-        last = GetTickCount();
+        next_frame = (double)GetTickCount();
         t0 = GetTickCount();
         adv_file = 0;
         host_sidstate_set_progress(0, PLAY_SECONDS);
@@ -341,11 +341,28 @@ static void play_loop(void)
                 }
             }
 
-            target = (double)(GetTickCount() - last) + frame_ms;
+            /* 帧节拍：next_frame 每帧累加 frame_ms，**不跟着实际时间走**，
+             * 所以不会有漂移。早先这里是
+             *     target = (GetTickCount() - last) + frame_ms;  // last 从不更新
+             * 恒等于"再睡一个完整 frame_ms"，于是每帧 = 跑 6502 的耗时
+             * + 20 ms，累计下来整体慢 10~20%，听起来就是曲子被拖慢。
+             * 硬件播放没这问题：rpfm_sid 按 tick 定时，不靠 Sleep。 */
+            next_frame += frame_ms;
+
+
+
             now = GetTickCount();
-            if ((double)(now - last) < target) {
-                DWORD wait = (DWORD)(target - (double)(now - last));
-                if (wait > 0) Sleep(wait);
+            if ((double)now < next_frame) {
+                DWORD wait = (DWORD)(next_frame - (double)now);
+
+                /* 落后太多（比如调试器停了一下）就重新对齐，别追帧 */
+                if (wait > 200) {
+                    next_frame = (double)now;
+                } else if (wait > 0) {
+                    Sleep(wait);
+                }
+            } else if ((double)now - next_frame > 200.0) {
+                next_frame = (double)now;   /* 已经落后 200 ms，放弃追 */
             }
         }
 

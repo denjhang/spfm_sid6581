@@ -232,6 +232,32 @@ bool OledPanel::ExportNow(const char *path)
     return true;
 }
 
+/* 选项：钢琴样式 + 音频后端。
+ *
+ * **画在左栏**，不能塞在屏幕上方 —— 用户 2026-12-08：
+ * "这个单选框应该全部统一放到左侧的侧边栏里面，不要去影响模拟器画面"。
+ * 放在屏幕上方会把 128x128 的可视区域挤小。 */
+void OledPanel::RenderOptions()
+{
+    int cur = oled_ui_get_piano_style();
+
+    ImGui::TextUnformatted("钢琴样式");
+    if (ImGui::RadioButton("空心/按下填充", cur == 0)) oled_ui_set_piano_style(0);
+    if (ImGui::RadioButton("反色", cur == 1)) oled_ui_set_piano_style(1);
+    if (ImGui::RadioButton("实心+缝", cur == 2)) oled_ui_set_piano_style(2);
+
+    ImGui::Spacing();
+
+    {
+        int b = host_player_get_backend();
+
+        ImGui::TextUnformatted("音频后端");
+        if (ImGui::RadioButton("waveOut", b == 0)) host_player_set_backend(0);
+        if (ImGui::RadioButton("DirectSound", b == 1)) host_player_set_backend(1);
+        ImGui::TextDisabled("切换后下一曲生效");
+    }
+}
+
 void OledPanel::Render()
 {
     /* 数据源由**模式**决定，不看连接状态。
@@ -362,39 +388,6 @@ void OledPanel::Render()
 
     SourceBanner("本机模拟 / oled_ui.c", ImVec4(0.55f, 0.8f, 1.0f, 1.0f),
                  "板上那份 C 在本进程里跑，字节没出过这台电脑");
-
-    /* 钢琴样式单选：三种几何一样、明暗编码不同。切换热生效
-     * （oled_ui 线程下一帧就按新样式画），不用重启。 */
-    {
-        int cur = oled_ui_get_piano_style();
-
-        ImGui::TextUnformatted("piano:");
-        ImGui::SameLine();
-        if (ImGui::RadioButton("空心/按下填充", cur == 0))
-            oled_ui_set_piano_style(0);
-        ImGui::SameLine();
-        if (ImGui::RadioButton("反色", cur == 1))
-            oled_ui_set_piano_style(1);
-        ImGui::SameLine();
-        if (ImGui::RadioButton("实心+缝", cur == 2))
-            oled_ui_set_piano_style(2);
-    }
-
-    /* 音频后端单选：用户 2026-12-08 明确要这两个可选。
-     * 切换要重开设备，所以提示"下一曲生效"。 */
-    {
-        int b = host_player_get_backend();
-
-        ImGui::TextUnformatted("audio:");
-        ImGui::SameLine();
-        if (ImGui::RadioButton("waveOut", b == 0))
-            host_player_set_backend(0);
-        ImGui::SameLine();
-        if (ImGui::RadioButton("DirectSound", b == 1))
-            host_player_set_backend(1);
-        ImGui::SameLine();
-        ImGui::TextDisabled("(下一曲生效)");
-    }
 
     const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                ImGui::GetContentRegionAvail().y);
