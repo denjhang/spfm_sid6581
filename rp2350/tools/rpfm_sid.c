@@ -47,6 +47,8 @@
 #include <io.h>
 #include <process.h>
 #include <windows.h>
+#include <hidsdi.h>
+#include <setupapi.h>
 #else
 #include <termios.h>
 #include <unistd.h>
@@ -432,18 +434,113 @@ static int sched_sleep_us(int64_t us)
  * cost a control transfer per 15 events; this is 1 in 20. */
 #define POLL_EVERY 20
 
+/* 队列水位改成从**中断 IN 报文头**读，不再发 EP0 GET_REPORT。
+ *
+ * 板端 rpfm_frame_head() 已经把 used 放进每份上行报告的 buf[2..3]，
+ * 而中断 IN 本来每 1 ms 就有一份（rpfm_stream 永远返回 64 字节），
+ * 所以这个数值**不用额外要**。
+ *
+ * 原来这里每 20 帧发一次 HidD_GetInputReport —— 而 EP0 正是会楔死的那条
+ * 路（4.5k~26k 次控制传输后丢完成中断）。省掉它等于把播放器自己在 EP0
+ * 上的流量砍掉一大块。
+ *
+ * 变形：`overlapped` 读句柄是短命打开的，读一次就关；读失败就当水位 0
+ * 继续放行（宁可少一次背压，也不要因为一次读失败把曲子卡死）。 */
+static HANDLE link_open_overlapped(void)
+{
+    GUID g;
+    HidD_GetHidGuid(&g);
+    HDEVINFO di = SetupDiGetClassDevsA(&g, NULL, NULL,
+                                       DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (di == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+
+    SP_DEVICE_INTERFACE_DATA it;
+    it.cbSize = sizeof it;
+
+    for (DWORD i = 0; SetupDiEnumDeviceInterfaces(di, NULL, &g, i, &it); i++) {
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailA(di, &it, NULL, 0, &need, NULL);
+        PSP_DEVICE_INTERFACE_DETAIL_DATA_A d =
+            (PSP_DEVICE_INTERFACE_DETAIL_DATA_A)malloc(need);
+        if (!d) continue;
+        d->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_A);
+
+        if (!SetupDiGetDeviceInterfaceDetailA(di, &it, d, need, NULL, NULL)) {
+            free(d);
+            continue;
+        }
+
+        HANDLE h = CreateFileA(d->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                               OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+        free(d);
+        if (h == INVALID_HANDLE_VALUE) continue;
+
+        HIDD_ATTRIBUTES a;
+        a.Size = sizeof a;
+        if (HidD_GetAttributes(h, &a) && a.VendorID == 0x2E8A &&
+            a.ProductID == 0x1090) {
+            SetupDiDestroyDeviceInfoList(di);
+            return h;
+        }
+        CloseHandle(h);
+    }
+
+    SetupDiDestroyDeviceInfoList(di);
+    return INVALID_HANDLE_VALUE;
+}
+
+/* 从一份中断 IN 报告里把 used 拿出来；失败返回 0。 */
+static uint16_t intr_queue_level(void)
+{
+    HANDLE h = link_open_overlapped();
+    if (h == INVALID_HANDLE_VALUE) return 0;
+
+    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    if (ev == NULL) { CloseHandle(h); return 0; }
+
+    uint8_t rbuf[65];
+    OVERLAPPED ov;
+    DWORD got = 0;
+    uint16_t used = 0;
+
+    memset(rbuf, 0, sizeof rbuf);
+    memset(&ov, 0, sizeof ov);
+    ov.hEvent = ev;
+    ResetEvent(ev);
+
+    /* 必须读 65 字节（含 report id），否则驱动返回 1784。 */
+    if (!ReadFile(h, rbuf, 65, &got, &ov)) {
+        if (GetLastError() == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(ev, 200) == WAIT_OBJECT_0 &&
+                GetOverlappedResult(h, &ov, &got, FALSE) && got > 0) {
+                used = (uint16_t)(rbuf[3] | (rbuf[4] << 8));
+            } else {
+                CancelIo(h);
+                WaitForSingleObject(ev, 500);
+            }
+        }
+    } else if (got > 0) {
+        used = (uint16_t)(rbuf[3] | (rbuf[4] << 8));
+    }
+
+    CloseHandle(ev);
+    CloseHandle(h);
+    return used;
+}
+
 static int wait_for_queue_room(void)
 {
     if (++s_frames_since_poll < POLL_EVERY) return 0;
     s_frames_since_poll = 0;
 
-    uint16_t used = rpfm_link_queue_level();
+    uint16_t used = intr_queue_level();
     if (used < Q_HIGH) return 0;
 
     while (used > Q_LOW) {
         int k = sched_sleep_us(2000);
         if (k) return k;
-        used = rpfm_link_queue_level();
+        used = intr_queue_level();
     }
     return 0;
 }

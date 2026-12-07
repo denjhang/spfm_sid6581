@@ -562,12 +562,27 @@ static ssize_t rpfm_getreport(FAR uint8_t *buf, size_t maxlen)
    *
    * 有回执的这一拍不发 chunk：主机那边少一个 chunk，那一帧凑不齐会被
    * 整帧丢弃，下一帧重新开始。投屏本来就有这个容错，传文件优先。
+   *
+   * **2026-12-07：投屏 chunk 彻底从这条路上摘掉。**
+   *
+   * 这里原来也弹 chunk，结果 **EP0 在偷中断 IN 的 chunk**：播放器每次
+   * 问队列水位（`rpfm_link_queue_level` → GET_REPORT → 这里）都会从环里
+   * 弹掉一个 chunk，塞进自己的回包然后丢掉 —— 主机的投屏读取器于是每帧
+   * 缺块，永远拼不出完整画面。
+   *
+   * 实测证据：单独开投屏 frames=35 / 8 s 正常；一旦同时播放音乐，
+   * chunks=15013、frames=0、half=293（每帧都缺块）。
+   *
+   * v1.15 起上行已经全走中断 IN，EP0 只剩命令、回执和状态查询。
+   * 两条路共用一个 ring_tail 的模型本身就是错的，所以这里不再碰 chunk 环。
    */
 
+#if 0
   if (!fs_pending)
     {
       (void)rpfm_frame_pop_chunk(buf);
     }
+#endif
 
   return RPFM_FRAME_SIZE;
 }
