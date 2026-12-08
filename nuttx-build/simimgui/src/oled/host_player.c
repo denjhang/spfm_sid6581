@@ -29,6 +29,7 @@
 #include "host_player.h"
 #include "host_sidstate.h"
 #include "host_audio.h"
+#include "sim_clock.h"
 
 #include "sid_lsfp.h"
 #include "sid_rsid.h"
@@ -242,10 +243,9 @@ static void play_loop(void)
         char err[256] = { 0 };
         sid_lsfp_stream_t *st;
         double frame_ms;
-        double next_frame;      /* 下一帧的绝对时刻（累加，不漂移） */
-        DWORD    t0;
-        int      adv_file = 0;      /* 5 分钟到点：换曲 */
-        int want_subsong = -1;      /* 内层置它表示"换子曲后重开" */
+        int64_t t0;
+        int    adv_file = 0;        /* 5 分钟到点：换曲 */
+        int    want_subsong = -1;
 
         st = sid_lsfp_stream_open(s_path, subsong, err, sizeof(err));
         if (!st) {
@@ -258,116 +258,138 @@ static void play_loop(void)
         s_subsong = subsong;
         publish_song_info(s_path, subsong);
         s_playing = 1;
-
         frame_ms = sid_lsfp_stream_frame_ms(st);
 
-
-        /* 声音：按曲子的 PAL/NTSC 时钟开 reSIDfp + waveOut。
-         * 打不开（没有声卡）不影响屏幕，静音继续跑。 */
+        /* 声音：按曲子的 PAL/NTSC 时钟开 reSIDfp + 后端。 */
         {
             sid_song_info_t hdr;
             double clock_hz = 985248.0;
 
-            if (sid_song_probe(s_path, &hdr) == 0 && hdr.clock_hz > 0) {
+            if (sid_song_probe(s_path, &hdr) == 0 && hdr.clock_hz > 0)
                 clock_hz = hdr.clock_hz;
-            }
 
-            if (host_audio_open(clock_hz, 0, s_backend, s_hwnd) != 0) {
-                fprintf(stderr, "host_audio: no output device, silent\n");
-            }
+            if (host_audio_open(clock_hz, 0, s_backend, s_hwnd) != 0)
+                fprintf(stderr, "host_audio: backend %d failed, silent\n",
+                        s_backend);
         }
 
-        next_frame = (double)GetTickCount();
-        t0 = GetTickCount();
-        adv_file = 0;
+        t0 = sim_now_us();
         host_sidstate_set_progress(0, PLAY_SECONDS);
 
-        while (s_run) {
-            const sid_event_t *ev = NULL;
-            size_t n = 0;
-            double target;
-            DWORD now;
+        /* ==================================================================
+         * 定速：**绝对 deadline，照抄 RPFM 的 replay_buffer()。**
+         *
+         *   第一帧的 due = t0 + 0
+         *   第 k 帧的 due = t0 + k * frame_us
+         *
+         * 关键点在"绝对"两个字：每帧算的是"从开播到现在应该过去多久"，
+         * 不是"再睡这一帧的时长"。所以某一帧晚醒了 5 ms，下一帧自动不再
+         * 等待（追赶），整首曲子的总时长永远等于 t0 + N*frame_us。
+         *
+         * 等待用 sim_wait_until_us()：粗睡到剩 1 ms + 高精度 waitable timer
+         * 收尾，不吃 15.6 ms 的默认粒度。
+         *
+         * **和音频队列无关。** 声音是音频线程按设备时钟独立渲染的，
+         * 它只是消费我们提前投递的事件；只要队列不空，声音就精确等于
+         * 声卡样本率。
+         * ============================================================== */
+        {
+            int64_t frame_us = (int64_t)(frame_ms * 1000.0 + 0.5);
+            int64_t frame_no = 0;
+            int64_t prev_due = t0;
 
-            /* 换子曲：跳出内层，删掉流重开 */
-            if (s_pending_subsong >= 0) {
-                want_subsong = s_pending_subsong;
-                s_pending_subsong = -1;
-                break;
-            }
+            while (s_run) {
+                const sid_event_t *ev = NULL;
+                size_t n = 0;
+                int64_t due;
 
-            /* 换文件：模拟器这边只有一首，先只记日志 */
-            if (s_pending_file != 0) {
-                s_pending_file = 0;
-            }
-
-            if (sid_lsfp_stream_next(st, &ev, &n) != 0) {
-                /* 曲终（.sid 其实不会终，只有 RSID 会）。从头再来。 */
-                break;
-            }
-
-            /* 屏幕和声音分开两条路：
-             *   屏幕 —— 立刻生效（跟手）
-             *   声音 —— 带上 t_ms 塞进事件队列，音频线程按样本计数消费
-             *
-             * **这里绝不渲染、绝不 Sleep 等队列。** 上一版就是在这里
-             * 调 render() 灌队列，队列满了 Sleep(2)，把帧节拍拖成 30~40 ms，
-             * 于是声音一顿一顿的。 */
-            for (size_t i = 0; i < n; i++) {
-                host_sidstate_write(ev[i].reg, ev[i].val);
-                host_audio_write(ev[i].t_ms, ev[i].reg, ev[i].val);
-            }
-
-            /* 每 2 s 校一次时间（板上是 10 s，模拟器里勤一点便于观察） */
-            {
-                static unsigned last_time = 0;
-                if (GetTickCount() - last_time > 2000) {
-                    last_time = GetTickCount();
-                    host_sidstate_set_time(8 * 60);
-                }
-            }
-
-            /* 5 分钟到点：换下一首（不是换子曲，是换曲） */
-            {
-                DWORD elapsed_ms = GetTickCount() - t0;
-                int   el = (int)(elapsed_ms / 1000);
-
-                if (el > PLAY_SECONDS) el = PLAY_SECONDS;
-                if ((el & 1) == 0)    /* 每 2 s 刷一次 shm 就够 */
-                    host_sidstate_set_progress(el, PLAY_SECONDS);
-
-                if (el >= PLAY_SECONDS) {
-                    adv_file = 1;
+                /* 换子曲 */
+                if (s_pending_subsong >= 0) {
+                    want_subsong = s_pending_subsong;
+                    s_pending_subsong = -1;
                     break;
                 }
-            }
+                if (s_pending_file != 0)
+                    s_pending_file = 0;
 
-            /* 帧节拍：next_frame 每帧累加 frame_ms，**不跟着实际时间走**，
-             * 所以不会有漂移。早先这里是
-             *     target = (GetTickCount() - last) + frame_ms;  // last 从不更新
-             * 恒等于"再睡一个完整 frame_ms"，于是每帧 = 跑 6502 的耗时
-             * + 20 ms，累计下来整体慢 10~20%，听起来就是曲子被拖慢。
-             * 硬件播放没这问题：rpfm_sid 按 tick 定时，不靠 Sleep。 */
-            next_frame += frame_ms;
+                due = t0 + frame_no * frame_us;
 
+                /* 迟到了就立刻追（不补睡），这正是 RPFM 的行为 */
+                if (due > sim_now_us())
+                    sim_wait_until_us(due);
 
+                if (sid_lsfp_stream_next(st, &ev, &n) != 0)
+                    break;                      /* 曲终（只有 RSID 会） */
 
-            now = GetTickCount();
-            if ((double)now < next_frame) {
-                DWORD wait = (DWORD)(next_frame - (double)now);
-
-                /* 落后太多（比如调试器停了一下）就重新对齐，别追帧 */
-                if (wait > 200) {
-                    next_frame = (double)now;
-                } else if (wait > 0) {
-                    Sleep(wait);
+                /* ev.t_ms 是**从这条流的第一帧算起的绝对时间**
+                 * （sid_lsfp.h:63），直接交给 host_audio；
+                 * host_audio_open 时已经把 t=0 映射到"现在 + 50 ms"。 */
+                for (size_t i = 0; i < n; i++) {
+                    host_sidstate_write(ev[i].reg, ev[i].val);
+                    host_audio_write(ev[i].t_ms, ev[i].reg, ev[i].val);
                 }
-            } else if ((double)now - next_frame > 200.0) {
-                next_frame = (double)now;   /* 已经落后 200 ms，放弃追 */
+
+                frame_no++;
+                prev_due = due;
+
+                /* 速度自检：每 10 s 比一次"墙钟走过的秒数"和"模拟帧数换算的
+                 * 秒数"。ratio 必须 ≈1.0000，偏离就是定速有问题。 */
+                {
+                    static int64_t chk_t0 = 0;
+                    static int64_t chk_fr = 0;
+                    static long long chk_aud = 0;
+                    int64_t now_us = sim_now_us();
+
+                    if (!chk_t0) {
+                        chk_t0 = now_us;
+                        chk_fr = frame_no;
+                        chk_aud = host_audio_rendered();
+                    }
+                    if (now_us - chk_t0 >= 10000000) {
+                        double wall  = (now_us - chk_t0) / 1000000.0;
+                        double sim   = (double)(frame_no - chk_fr) * frame_ms / 1000.0;
+                        long long audn = host_audio_rendered();
+                        double aud_sec = (double)(audn - chk_aud) / 44100.0;
+
+                        fprintf(stderr,
+                                "SPEED wall=%.3f sim=%.3f ratio=%.5f audio=%.3f frames=%lld"
+                                " underruns=%u dropped=%u\n",
+                                wall, sim, sim / wall, aud_sec,
+                                (long long)(frame_no - chk_fr),
+                                host_audio_underruns(), host_audio_dropped());
+                        chk_t0 = now_us;
+                        chk_fr = frame_no;
+                        chk_aud = audn;
+                    }
+                }
+
+                /* 校时 + 进度 + 5 分钟换曲（低频） */
+                {
+                    static int64_t last_time = 0;
+                    int64_t now_us = sim_now_us();
+                    int     el     = (int)((now_us - t0) / 1000000);
+
+                    if (now_us - last_time > 2000000) {
+                        last_time = now_us;
+                        host_sidstate_set_time(8 * 60);
+                    }
+
+                    if (el > PLAY_SECONDS) el = PLAY_SECONDS;
+                    if ((el & 1) == 0)
+                        host_sidstate_set_progress(el, PLAY_SECONDS);
+
+                    if (el >= PLAY_SECONDS) {
+                        adv_file = 1;
+                        break;
+                    }
+                }
             }
+
+            (void)prev_due;
         }
 
         sid_lsfp_stream_close(st);
-        host_audio_reset();     /* 下一轮的子曲从 t=0 重排，但时间轴不跳 */
+        host_audio_reset();
 
         if (!s_run) break;
 
@@ -377,15 +399,13 @@ static void play_loop(void)
             continue;
         }
 
-        /* **只在曲终时回 0，换子曲时用新值。** 早先这里无条件
-         * `if (s_pending_subsong < 0) subsong = 0`，于是刚切完的子曲
-         * 又被拧回第 1 首 —— 屏幕上永远显示 [1/16]。 */
         subsong = (want_subsong >= 0) ? want_subsong : 0;
     }
 
     s_playing = 0;
     host_audio_close();
 }
+
 
 static unsigned __stdcall player_thread(void *arg)
 {
@@ -428,6 +448,8 @@ int host_player_open(const char *path, int subsong)
     s_pending_subsong = subsong;
     s_pending_file = 0;
     s_run = 1;
+
+    sim_clock_init();
 
     s_thread = (HANDLE)_beginthreadex(NULL, 0, player_thread, NULL,
                                      0, NULL);

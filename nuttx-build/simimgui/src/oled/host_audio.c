@@ -64,6 +64,10 @@ static long long          s_smp_base;   /* 当前流 t_ms=0 对应的样本位�
 static volatile int       s_running;
 static int                s_backend = -1;
 
+/* 诊断：音频线程因为队列空（断粮）而补静音的次数。正常应为 0。 */
+static volatile unsigned s_underruns;
+static volatile long long s_rendered;     /* 累计渲染样本数 */
+
 static void evq_push(long long smp, uint8_t reg, uint8_t val)
 {
   unsigned next = (s_evq_head + 1) % EVQ_SIZE;
@@ -91,6 +95,21 @@ static UINT32 fill_buffer(UINT32 bufSize, void *data)
     return bufSize;
   }
 
+  /* 断粮检测：**本块要渲染的区间里一条事件都没有**才算。
+   *
+   * 不能只看"队列是否为空" —— 很多曲子一个 10 ms 块内确实没有寄存器写
+   * （音符在 sustain，6502 下一帧才动），那是正常的，不是断粮。
+   * 判据：队列头的事件样本位置已经在本块结束之后 = 本块完全没数据可放。 */
+  {
+    long long block_end = s_smp_pos + (long long)frames;
+
+    EnterCriticalSection(&s_evq_lock);
+    if (s_evq_tail != s_evq_head && s_evq[s_evq_tail].smp > block_end
+        && s_smp_pos > (long long)(AUD_RATE * 0.2))
+      s_underruns++;     /* 下一批事件还在未来，本块只能补静音 */
+    LeaveCriticalSection(&s_evq_lock);
+  }
+
   while (done < frames) {
     size_t chunk = frames - done;
 
@@ -113,6 +132,7 @@ static UINT32 fill_buffer(UINT32 bufSize, void *data)
   }
 
   s_smp_pos += (long long)frames;
+  s_rendered += (long long)frames;
   return (UINT32)(frames * sizeof(short));
 }
 
@@ -418,9 +438,10 @@ int host_audio_open(double clock_hz, int model8580, int backend, void *hwnd)
   s_evq_head = s_evq_tail = 0;
   s_evq_dropped = 0;
   s_smp_pos  = 0;
-  /* 新流 t=0 映射到 50 ms 之后：开头的 init burst 不会因为已过期
-   * 被一次性全放出来（那会是一声爆响）。 */
-  s_smp_base = (long long)(AUD_RATE * 0.05);
+  /* 新流 t=0 直接对齐"现在"。开头 init burst 的时间戳本来就是 0 附近，
+   * 不会迟到；把 s_smp_base 往后推 50 ms 反而会在开头制造 50 ms 静音
+   * 并把后面所有事件一起推后，正是"听起来慢半拍"的来源之一。 */
+  s_smp_base = 0;
   LeaveCriticalSection(&s_evq_lock);
 
   s_render = sid_lsfp_render_new(clock_hz, model8580, AUD_RATE);
@@ -470,8 +491,8 @@ void host_audio_reset(void)
 
   EnterCriticalSection(&s_evq_lock);
   s_evq_head = s_evq_tail = 0;
-  /* 新流的时间轴接在现在之后 50 ms */
-  s_smp_base = s_smp_pos + (long long)(AUD_RATE * 0.05);
+  /* 换曲：时间轴接在当前进度上，不跳 */
+  s_smp_base = s_smp_pos;
   LeaveCriticalSection(&s_evq_lock);
 }
 
@@ -487,6 +508,36 @@ void host_audio_write(double t_ms, uint8_t reg, uint8_t val)
   evq_push(smp, reg, val);
   LeaveCriticalSection(&s_evq_lock);
 }
+
+/* 队列里还有多少毫秒的音频没播（最后一个事件的样本位置 - 已渲染位置）。
+ * 没有任何事件时返回 0 —— 说明播放线程该往前赶了。
+ *
+ * 这是**播放线程的节拍源**：只要队列里始终留着 200 ms 左右，
+ * 音频设备就永远不会断粮，曲子速度就等于设备的样本率，和 Sleep 的
+ * 精度完全无关。 */
+int host_audio_queued_ms(void)
+{
+  long long last;
+  long long ahead;
+
+  if (!s_running || !s_evq_inited) return 0;
+
+  EnterCriticalSection(&s_evq_lock);
+  if (s_evq_tail == s_evq_head) {
+    LeaveCriticalSection(&s_evq_lock);
+    return 0;
+  }
+  /* 队列是环形，最后一个入队项在 head-1 */
+  last = s_evq[(s_evq_head + EVQ_SIZE - 1) % EVQ_SIZE].smp;
+  LeaveCriticalSection(&s_evq_lock);
+
+  ahead = last - s_smp_pos;
+  if (ahead <= 0) return 0;
+  return (int)(ahead * 1000 / AUD_RATE);
+}
+
+unsigned host_audio_underruns(void) { return s_underruns; }
+long long host_audio_rendered(void) { return s_rendered; }
 
 int host_audio_is_open(void)      { return s_running; }
 int host_audio_backend(void)      { return s_running ? s_backend : -1; }
