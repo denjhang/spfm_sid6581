@@ -1,7 +1,7 @@
-/* host_audio.h - 模拟器的声音输出（只抄 libvgm 的两个后端）
+/* host_audio.h - 模拟器声音输出：只把 host_sidengine 生成的 PCM 送给声卡
  *
- * 抄的是 libvgm 的 AudDrv_WinMM.c / AudDrv_DSound.cpp 里真正干活的部分，
- * 不带它的 AudioStream.c 框架和 OS 包装层。见 host_audio.c 开头。
+ * 这里没有 SID 逻辑，也没有节拍。速度由声卡时钟决定：驱动线程每发现一块
+ * 缓冲播完，就向 host_sidengine 要一块新的。见 host_audio.c 开头。
  */
 #ifndef HOST_AUDIO_H
 #define HOST_AUDIO_H
@@ -17,24 +17,16 @@ extern "C" {
 #define HOST_AUDIO_BACKEND_DSOUND  1   /* DirectSound */
 
 /* 打开输出。hwnd 只有 DirectSound 用（SetCooperativeLevel）。
- * 返回 0 = 成功，-1 = 打不开（静音，屏幕照常跑）。 */
-int host_audio_open(double clock_hz, int model8580, int backend, void *hwnd);
+ * 引擎必须已经由 host_engine_open() 打开。返回 0 = 成功。 */
+int host_audio_open(int backend, void *hwnd);
 
 void host_audio_close(void);
 
-/* 换曲：清渲染器和事件队列，新流的时间轴接在现在之后 50 ms。 */
-void host_audio_reset(void);
-
-/* 投递一次寄存器写。t_ms 是这条写在当前流里的时间。
- * 音频线程按样本计数消费，**播放线程永不阻塞**。 */
-void host_audio_write(double t_ms, uint8_t reg, uint8_t val);
-
 int host_audio_is_open(void);
 int host_audio_backend(void);
-unsigned host_audio_dropped(void);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif
+#endif /* HOST_AUDIO_H */

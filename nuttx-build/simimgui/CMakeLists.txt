@@ -5,6 +5,29 @@ set(CMAKE_CXX_STANDARD 11)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 99)
 
+# -------------------------------------------------------
+# 必须用 MSYS2 的 **mingw64** 编译器，不能用 ucrt64
+# -------------------------------------------------------
+# third_party/local/lib 里那两个 .a 是用 mingw64 的 g++ 编的。换成 ucrt64
+# 的 g++ 也能连上，但会把两套 libstdc++ 混进一个进程 —— 症状是启动后
+# 立刻崩溃，栈长这样：
+#
+#   SIGSEGV in std::basic_ostream<char>::flush()
+#     <- std::basic_istream<char>::seekg()
+#     <- SidTuneBase::loadFile()
+#     <- SidTune::SidTune()
+#     <- host_engine_open()
+#
+# 看着像 libsidplayfp 自己崩了，其实是运行库不匹配。这里直接拦住。
+if(NOT MINGW OR NOT CMAKE_CXX_COMPILER MATCHES "mingw64")
+    message(FATAL_ERROR
+        "simimgui 必须用 /d/msys64/mingw64 的 gcc/g++ 配置（预编译的 "
+        "libsidplayfp.a / libresidfp.a 是 mingw64 ABI）。\n"
+        "  rm -rf build && cmake -G Ninja "
+        "-DCMAKE_C_COMPILER=/d/msys64/mingw64/bin/gcc.exe "
+        "-DCMAKE_CXX_COMPILER=/d/msys64/mingw64/bin/g++.exe ..")
+endif()
+
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/bin)
 
 # -------------------------------------------------------
@@ -81,7 +104,6 @@ set(OLED_SOURCES
     src/oled/host_sidstate.c
     src/oled/host_player.c
     src/oled/host_audio.c
-    src/oled/sim_clock.c
 )
 
 add_library(oled_ui_lib STATIC ${OLED_SOURCES})
@@ -95,7 +117,7 @@ target_include_directories(oled_ui_lib PRIVATE
     ${OLED_UI_DIR}/vendor/fonts
     ${OLED_UI_DIR}/vendor/u8g2
     ${CMAKE_SOURCE_DIR}/src/oled
-    # sid_lsfp.h / sid_rsid.h（host_player.c 的播放后端）
+    # sid_rsid.h（host_player.c 只用它读曲名/子曲数）
     ${CMAKE_SOURCE_DIR}/../../src
 )
 # -Dmain=oled_ui_main：把 oled_ui.c 的 main 改名，由 host_oled_ui.c 调
@@ -153,18 +175,22 @@ set(APP_SOURCES
     src/core/png_write.c
 )
 
-# ---- libsidplayfp：模拟器里真跑 6502 + VIC + CIA -------------------------
+# ---- libsidplayfp：模拟器的音频和寄存器，全部来自原版 -------------------
 #
-# 和 rp2350/scripts/build_host.sh 用的是同一批预编译库与同一个适配器
-# （src/sid_lsfp.cpp），**不重新实现 SID**。模拟器里屏幕上的钢琴就是
-# 这个后端驱动出来的。
+#   host_sidengine.cpp   原版 libsidplayfp 的 play/mix（= test/demo.cpp 的写法）
+#                        寄存器取原版公开 API getSidStatus()
+#   sid_rsid.c           只借它读 PSID/RSID 文件头（曲名、子曲数），不跑 6502
+#
+# **不链接 src/sid_lsfp.cpp**：那是硬件那条路（把寄存器流录出来发给
+# RP2350）。模拟器和硬件是两条独立的链，不互相依赖。硬件工具照旧各自
+# 链接 src/sid_lsfp.cpp，见 rp2350/scripts/build_host.sh。
 set(REPO_ROOT ${CMAKE_SOURCE_DIR}/../..)
 set(LS_DIR ${REPO_ROOT}/third_party/local)
 set(LS_SRC ${REPO_ROOT}/third_party/upstream/libsidplayfp-3.1.2/src)
 
 add_library(sid_lsfp_lib STATIC
-    ${REPO_ROOT}/src/sid_lsfp.cpp
     ${REPO_ROOT}/src/sid_rsid.c
+    src/oled/host_sidengine.cpp
 )
 target_include_directories(sid_lsfp_lib PRIVATE
     ${LS_DIR}/include
@@ -173,6 +199,8 @@ target_include_directories(sid_lsfp_lib PRIVATE
     ${LS_SRC}/c64
     ${LS_SRC}/builders/residfp-builder
     ${REPO_ROOT}/src
+    ${CMAKE_SOURCE_DIR}/src/oled
+    ${CMAKE_SOURCE_DIR}/../nuttx-patch/boards/arm/rp23xx/common/src
 )
 target_compile_definitions(sid_lsfp_lib PRIVATE HAVE_CXX17)
 target_compile_options(sid_lsfp_lib PRIVATE -O2 -w)

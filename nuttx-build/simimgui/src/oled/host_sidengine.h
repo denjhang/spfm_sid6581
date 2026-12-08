@@ -1,0 +1,49 @@
+/* host_sidengine.h - 模拟器的声音和琴键，全部来自原版 libsidplayfp
+ *
+ * 只用公开 API：
+ *
+ *   sidplayfp::config()  ->  SidConfig{frequency, INTERPOLATE, ReSIDfpBuilder}
+ *   sidplayfp::load()    ->  SidTune
+ *   sidplayfp::initMixer(true)
+ *   sidplayfp::play(5000) / mix()      -> 声音
+ *   sidplayfp::getSidStatus(0, regs)   -> 屏幕上钢琴 / 音量条要的寄存器
+ *
+ * 没有录制、没有事件队列、没有第二个 reSIDfp、没有时间戳换算。
+ * 硬件那条路（src/sid_lsfp.cpp 的寄存器流）和这里完全无关。
+ */
+#ifndef HOST_SIDENGINE_H
+#define HOST_SIDENGINE_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 打开一首 .sid。subsong 0 基；rate 采样率；model8580 非 0 用 8580。
+ * 返回 0 成功，-1 失败（err 里是 libsidplayfp 自己的错误串）。 */
+int host_engine_open(const char *path, int subsong, int rate, int model8580,
+                     char *err, size_t errlen);
+
+void host_engine_close(void);
+
+/* 需要多少帧就生成多少帧（设备线程调用）。返回实际写入的帧数，
+ * 曲子结束或出错时可能小于请求值。 */
+size_t host_engine_fill(short *buf, size_t frames);
+
+/* 已经播放的秒数，直接取 engine.time()，不是自己数样本。 */
+double host_engine_elapsed(void);
+
+/* 一首曲子跑到头了（getSidStatus 拿不到 / play 报错）。 */
+int host_engine_ended(void);
+
+/* 当前曲子的 PAL/NTSC 和一帧时长，界面上显示用。 */
+int    host_engine_pal(void);
+double host_engine_frame_ms(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HOST_SIDENGINE_H */

@@ -1,7 +1,7 @@
-/* host_player.h - 模拟器的播放器（libsidplayfp 驱动）
+/* host_player.h - 模拟器的播放控制（开曲 / 换曲 / 进度）
  *
- * 它把一首 .sid 每帧的寄存器写灌进 host_sidstate，于是 oled_ui 的
- * Status 页能画出真的钢琴键和音量条。板上是 rpfm_rxreport 做同一件事。
+ * 声音和寄存器都来自原版 libsidplayfp（host_sidengine.cpp），这里只做
+ * 控制。板上是 rpfm_rxreport 做同一件事，两条路互不相干。
  */
 #ifndef HOST_PLAYER_H
 #define HOST_PLAYER_H
@@ -28,9 +28,6 @@ int  host_player_get_backend(void);
 /* 主窗口句柄（DirectSound 的 SetCooperativeLevel 要用）。
  * main.cpp 建完窗口就调一次。 */
 void host_player_set_hwnd(void *hwnd);
-
-/* 音频因队列满丢掉的写次数（正常 0）。 */
-unsigned host_player_audio_dropped(void);
 
 /* 把板端 nav 环里的旋钮意图取出来执行（主循环每帧调一次） */
 void host_player_pump_nav(void);
