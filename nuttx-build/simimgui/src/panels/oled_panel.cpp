@@ -42,13 +42,15 @@ const ImU32 kGrid = IM_COL32(0x1E, 0x2A, 0x36, 0xFF);
 
 int fitScale(float availW, float availH)
 {
+    /* 屏幕上下已经不放任何文字了，留白只要够描边和格线，2 px 就够。
+     * 上限从 8 提到 10：1920 宽的主窗右侧能到 9~10 倍。 */
     float side = availW < availH ? availW : availH;
-    side -= 8.0f;
+    side -= 2.0f;
     if (side < 32.0f) side = 32.0f;
 
     int s = (int)(side / 128.0f);
     if (s < 1) s = 1;
-    if (s > 8) s = 8;
+    if (s > 10) s = 10;
     return s;
 }
 
@@ -241,6 +243,37 @@ void OledPanel::RenderOptions()
 {
     int cur = oled_ui_get_piano_style();
 
+    /* 屏幕上下不再摆文字了 —— 用户要求"模拟器上下两个部分不要有文字"，
+     * 画面要占满。所以数据源/状态这部分搬到左栏，跟其它选项放一起。 */
+    {
+        const char *src;
+        ImVec4      col;
+
+        if (AppMode::IsMirror()) {
+            src = "投屏 / 板子实时";
+            col = ImVec4(0.4f, 1.0f, 0.5f, 1.0f);
+        } else if (PanelReplay::IsLoaded()) {
+            src = "回放 / .bin";
+            col = ImVec4(1.0f, 0.85f, 0.4f, 1.0f);
+        } else {
+            src = "本机模拟 / oled_ui.c";
+            col = ImVec4(0.55f, 0.8f, 1.0f, 1.0f);
+        }
+
+        ImGui::TextUnformatted("画面来源");
+        ImGui::PushStyleColor(ImGuiCol_Text, col);
+        ImGui::TextUnformatted(src);
+        ImGui::PopStyleColor();
+
+        if (AppMode::IsMirror())
+            ImGui::TextDisabled("MIRROR/HID  %s", MirrorHid::StatusLine());
+        else if (PanelReplay::IsLoaded())
+            ImGui::TextDisabled("REPLAY  %s", PanelReplay::StatusLine());
+
+        if (ImGui::SmallButton("Export PNG")) ExportPng();
+        ImGui::Separator();
+    }
+
     ImGui::TextUnformatted("钢琴样式");
     if (ImGui::RadioButton("空心/按下填充", cur == 0)) oled_ui_set_piano_style(0);
     if (ImGui::RadioButton("反色", cur == 1)) oled_ui_set_piano_style(1);
@@ -271,17 +304,11 @@ void OledPanel::Render()
         static unsigned char fb2048[2048];
         if (MirrorHid::Snapshot(fb2048)) {
             WaitReset();                   /* 收到画面 = 这一轮"等待"结束 */
-            SourceBanner("投屏模式 / 板子实时", ImVec4(0.4f, 1.0f, 0.5f, 1.0f),
-                         "来自 2E8A:1090 的 GET_REPORT 上行");
             const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                        ImGui::GetContentRegionAvail().y);
             DrawPanel(scale, [&](int x, int y) {
                 return (fb2048[(y >> 3) * 128 + x] >> (y & 7)) & 1;
             });
-            ImGui::Spacing();
-            ImGui::TextDisabled("MIRROR/HID  %s", MirrorHid::StatusLine());
-            ImGui::SameLine();
-            if (ImGui::SmallButton("Export PNG")) ExportPng();
             return;
         }
 
@@ -342,22 +369,14 @@ void OledPanel::Render()
     /* 串口那条（兜底传输）也只在投屏模式下显示：模拟模式里屏幕必须
      * 老老实实是本机那份 oled_ui 的画，否则"我在模拟模式"这句话就不成立。 */
     if (AppMode::IsMirror() && MirrorClient::IsOpen() && MirrorClient::HaveFrame()) {
-        SourceBanner("板子实时 / 串口", ImVec4(0.4f, 1.0f, 0.5f, 1.0f),
-                     "来自 CDC 的 MSH1 整帧包");
         const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                    ImGui::GetContentRegionAvail().y);
         DrawPanel(scale, [](int x, int y) { return MirrorClient::Pixel(x, y); });
-        ImGui::Spacing();
-        ImGui::TextDisabled("MIRROR  %s", MirrorClient::StatusLine());
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Export PNG")) ExportPng();
         return;
     }
 
     // 回放模式
     if (PanelReplay::IsLoaded()) {
-        SourceBanner("本地回放 / .bin", ImVec4(1.0f, 0.85f, 0.4f, 1.0f),
-                     ".bin 事务流由本机模型重放，不碰板子");
         const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                    ImGui::GetContentRegionAvail().y);
 
@@ -370,10 +389,6 @@ void OledPanel::Render()
 
         DrawPanel(scale, [](int x, int y) { return PanelReplay::Pixel(x, y); },
                   marks, markCount);
-        ImGui::Spacing();
-        ImGui::TextDisabled("REPLAY  %s", PanelReplay::StatusLine());
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Export PNG")) ExportPng();
         return;
     }
 
@@ -385,9 +400,6 @@ void OledPanel::Render()
         ImGui::TextDisabled("waiting for first flush...");
         return;
     }
-
-    SourceBanner("本机模拟 / oled_ui.c", ImVec4(0.55f, 0.8f, 1.0f, 1.0f),
-                 "板上那份 C 在本进程里跑，字节没出过这台电脑");
 
     const int scale = fitScale(ImGui::GetContentRegionAvail().x,
                                ImGui::GetContentRegionAvail().y);
@@ -404,9 +416,4 @@ void OledPanel::Render()
         DrawPanel(scale, [](int, int) { return 0; });
     }
 
-    ImGui::Spacing();
-    ImGui::TextDisabled("LIVE  128x128  scale %dx  rot %d  power %s  contrast 0x%02X",
-                        scale, rot, displayOn ? "on" : "off", contrast);
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Export PNG")) ExportPng();
 }
