@@ -187,6 +187,51 @@ set(APP_SOURCES
 # 链接 src/sid_lsfp.cpp，见 rp2350/scripts/build_host.sh。
 set(REPO_ROOT ${CMAKE_SOURCE_DIR}/../..)
 set(LS_DIR ${REPO_ROOT}/third_party/local)
+
+# ---- HVSC 子曲名/时长数据库：**编进 exe**，不在运行时读磁盘 -------------
+#
+# 用户明确要求"这种数据库应该直接编进模拟器里面去，不论如何，这个东西
+# 要内置"。所以构建时用 objcopy 把两个文本文件变成目标文件，符号名是
+# _binary_<文件名>_start/_end，host_meta.cpp 直接按指针读。
+#
+# 文件在 refs/hvsc/C64Music/DOCUMENTS/（HVSC 完整的一份）。refs/ 不在
+# 仓库里也不影响：下面的 if 会跳过，数据库为空，页面只是不显示子曲名。
+set(HVSC_DOC ${REPO_ROOT}/refs/hvsc/C64Music/DOCUMENTS)
+set(META_OBJS "")
+set(META_STAGE ${CMAKE_BINARY_DIR}/meta)
+
+if(EXISTS ${HVSC_DOC}/STIL.txt AND EXISTS ${HVSC_DOC}/Songlengths.md5)
+    file(MAKE_DIRECTORY ${META_STAGE})
+    # objcopy 的符号名由**输入文件名**决定，所以先拷成简短名字
+    configure_file(${HVSC_DOC}/STIL.txt        ${META_STAGE}/stil.txt COPYONLY)
+    configure_file(${HVSC_DOC}/Songlengths.md5 ${META_STAGE}/songlen.md5 COPYONLY)
+
+    set(META_OBJS ${META_STAGE}/stil_txt.o ${META_STAGE}/songlen_md5.o)
+
+    # **必须 cd 进那个目录再传裸文件名。** objcopy 的符号名是从"输入路径
+    # 字符串"派生的：传绝对路径会得到
+    #   _binary_E__working_zcode_projects_..._stil_txt_start
+    # 传 "stil.txt" 才是 _binary_stil_txt_start。
+    add_custom_command(
+        OUTPUT ${META_STAGE}/stil_txt.o
+        COMMAND ${CMAKE_OBJCOPY}
+                -I binary -O pe-x86-64 -B i386:x86-64
+                stil.txt stil_txt.o
+        WORKING_DIRECTORY ${META_STAGE}
+        DEPENDS ${META_STAGE}/stil.txt
+        COMMENT "embedding STIL.txt")
+
+    add_custom_command(
+        OUTPUT ${META_STAGE}/songlen_md5.o
+        COMMAND ${CMAKE_OBJCOPY}
+                -I binary -O pe-x86-64 -B i386:x86-64
+                songlen.md5 songlen_md5.o
+        WORKING_DIRECTORY ${META_STAGE}
+        DEPENDS ${META_STAGE}/songlen.md5
+        COMMENT "embedding Songlengths.md5")
+else()
+    message(WARNING "refs/hvsc/DOCUMENTS 不在：子曲名/时长数据库将为空")
+endif()
 set(LS_SRC ${REPO_ROOT}/third_party/upstream/libsidplayfp-3.1.2/src)
 
 add_library(sid_lsfp_lib STATIC
@@ -206,7 +251,7 @@ target_include_directories(sid_lsfp_lib PRIVATE
 target_compile_definitions(sid_lsfp_lib PRIVATE HAVE_CXX17)
 target_compile_options(sid_lsfp_lib PRIVATE -O2 -w)
 
-add_executable(OledSimulator WIN32 ${APP_SOURCES})
+add_executable(OledSimulator WIN32 ${APP_SOURCES} ${META_OBJS})
 target_include_directories(OledSimulator PRIVATE ${COMMON_INCLUDES})
 target_compile_options(OledSimulator PRIVATE -Wall -Wextra -O2)
 target_link_options(OledSimulator PRIVATE -static)
