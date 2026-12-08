@@ -117,13 +117,37 @@ static void RenderOledWindow() {
     // ---- Right pane ----
     ImGui::BeginChild("RightPane", ImVec2(0, 0), false);
 
-    float topSectionHeight = 150 + 200;   // 同参考工程 pianoHeight + levelMeterHeight
-    float statusAreaWidth  = 560;
+    float topSectionHeight = 0.f;
+    float rightAvail      = ImGui::GetContentRegionAvail().y;
+    float statusAreaWidth = 560;
 
-    // 上半：舞台（将来是 128x128 屏幕）+ 状态区
+    /* 上半：舞台（128x128 屏幕）+ 状态区。
+     *
+     * **高度必须按"屏幕能放到几倍"反算**，不能写死。原来硬编码 350，
+     * 于是 128 点阵只能放到 2x = 256，下面空出一大片 —— 用户截图里那段
+     * 空白就是这个常量造成的。
+     *
+     * 现在：先按宽度和可用高度各算一次倍数，取小的（点对点是整数倍），
+     * 再把舞台高度设成 128*倍数 + 余量。这样容器和画面刚好贴合，
+     * 320x240 的小窗到 4K 都不会留白。 */
     ImGui::BeginGroup();
 
-    float stageW = ImGui::GetContentRegionAvail().x - statusAreaWidth;
+    float stageMaxW = ImGui::GetContentRegionAvail().x - statusAreaWidth;
+    float stageW;
+    {
+        int sW = (int)((stageMaxW - 16.f) / 128.f);
+        int sH = (int)((rightAvail * 0.62f - 16.f) / 128.f);
+        int sc = sW < sH ? sW : sH;
+
+        if (sc < 1)  sc = 1;
+        if (sc > 10) sc = 10;
+
+        /* 舞台宽高都按 128*倍数 + 16 px 内边距算，容器和画面刚好贴合，
+         * 不多留一条空带。 */
+        topSectionHeight = 128.f * (float)sc + 16.f;
+        stageW           = 128.f * (float)sc + 16.f;
+        if (stageW > stageMaxW) stageW = stageMaxW;
+    }
 
     /* 舞台 = 一整块屏幕区域。
      *

@@ -1389,7 +1389,10 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
 
     if (ftot > 0)
       {
-        snprintf(b, sizeof(b), "file %d/%d", fcur, ftot);
+        /* 按住 SW 时后面加个 [F]，表示"现在转轮是切文件"。
+         * 原来这提示单独占 y=103 一行，正好和下面的子曲列表撞上。 */
+        snprintf(b, sizeof(b), "file %d/%d%s", fcur, ftot,
+                 s->lock_file ? " [F]" : "");
         lm_text_right(g, LM_W - 2, 93, b);
       }
   }
@@ -1407,7 +1410,7 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
 #ifdef HAVE_MIRROR_SHM
   if (s_mirror_shm != NULL && tot > 0)
     {
-      const int list_y  = 101;
+      const int list_y  = 102;
       const int row_h   = 6;
       const int rows    = 4;
       int       n       = (int)s_mirror_shm->sub_n;
