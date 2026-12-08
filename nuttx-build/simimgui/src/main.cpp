@@ -153,6 +153,9 @@ static void RenderOledWindow() {
     float topSectionHeight = 128.f * (float)sc + 16.f;
     float stageW           = stageMaxW;
 
+    /* 上半整体成组，才能和右边状态区同一行（SameLine）；下面那排再另起 */
+    ImGui::BeginGroup();
+
     /* 舞台 = 一整块屏幕区域。
      *
      * **旋钮和 SW 没有独立图标了**（用户要求）：鼠标落在屏幕上时
