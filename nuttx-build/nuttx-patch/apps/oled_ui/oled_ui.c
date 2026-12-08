@@ -955,28 +955,32 @@ static void st_update(lm_page_t *p, float dt)
  */
 
 #define PK_LINE_H     6       /* 一行占 6 px（4x6 字体高度） */
-#define PK_WAVE_X     6       /* 波形简图起点，16 px 宽 */
-#define PK_WAVE_W     16
-#define PK_BAR_H      5       /* 进度条外框高度 */
-#define PK_VOL_LBL_X  23      /* "V:" 两个字符 = 8 px */
-#define PK_VOL_X      31
-#define PK_VOL_W      43
-#define PK_FILT_LBL_X 75
-#define PK_FILT_X     83
-#define PK_FILT_W      43
-#define PK_FILT_R     125     /* 右端列，用来算 125-83+1 = 43 */
 
-
-/* 噪声波形用的固定图案。用常数表而不是 rand()：否则每次重画都不一样，
- * 屏幕上会抖成一片噪声，反而看不出这是噪声波形。 */
-static const uint8_t pk_noise_bits[16] =
-{
-  1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0
-};
-
-/* 第 col 列（0..w-1）的波形幅度：0 = 最低，1 = 最高，-1 = 一个波形都没使能。
+/* 横向格位（128 px 全用上，不越界）：
  *
- * duty 是方波占空比的百分数（0..100）。多个 bit 同时置位时取最小值 ——
+ *   1..4    通道号            5..10  环形调制图标（开了才画）
+ *   12..27  波形简图 16 px     29..36 "V:"      37..75  音量条
+ *   77..84  "F:"              85..125 滤波位置条
+ */
+#define PK_RING_X     5       /* 循环箭头 5..10，来源通道号 11..12 */
+#define PK_WAVE_X     14
+#define PK_WAVE_W     16      /* 14..29 */
+#define PK_BAR_H      5       /* 条的外框高度 */
+#define PK_VOL_LBL_X  31      /* "V:" 31..38 */
+#define PK_VOL_X      39
+#define PK_VOL_W      39      /* 39..77 */
+#define PK_FILT_LBL_X 79      /* "F:" 79..86 */
+#define PK_FILT_X     87
+#define PK_FILT_W     41      /* 87..127，正好贴右边 */
+
+/* 波形简图：逐列取幅度，相邻两列高度不同就补竖线，跳变沿是实心的。
+ *
+ * 噪声不画简图 —— 白噪声没有可画的周期，画出来只是一排随机点，看不出
+ * 是"噪声"还是"坏了"。按用户要求直接给一个大写 N。 */
+
+/* 第 col 列（0..w-1）的幅度：0 = 最低，1 = 最高，-1 = 没有波形使能。
+ *
+ * duty 是方波占空比的百分数（0..100）。多个波形位同时置位时取最小值 ——
  * 6581 的组合波形在数字域上就是各波形按位与，这里照这个画。 */
 static float pk_wave_col(uint8_t ctrl, int duty, int col, int w)
 {
@@ -1008,23 +1012,31 @@ static float pk_wave_col(uint8_t ctrl, int duty, int col, int w)
       any = 1;
     }
 
-  if (ctrl & 0x80)                      /* noise */
-    {
-      float n = (float)pk_noise_bits[col % 16];
-
-      v = (any && v < n) ? v : n;
-      any = 1;
-    }
-
   return any ? v : -1.0f;
 }
 
-/* 画 10x6 的波形简图。逐列取幅度，相邻两列高度不同就补一条竖线，
- * 这样方波的跳变边沿是实心的，不会断成两截散点。 */
+/* 大写 N：5x6 的像素，占满行高。噪声用这个，不画简图。 */
+static void pk_big_n(lm_gfx_t *g, int x, int y)
+{
+  lm_vline(g, (float)x, (float)y, (float)PK_LINE_H);
+  lm_vline(g, (float)(x + 4), (float)y, (float)PK_LINE_H);
+
+  lm_pixel(g, (float)(x + 1), (float)(y + 1));
+  lm_pixel(g, (float)(x + 2), (float)(y + 2));
+  lm_pixel(g, (float)(x + 3), (float)(y + 3));
+  lm_pixel(g, (float)(x + 3), (float)(y + 4));
+}
+
 static void pk_wave_icon(lm_gfx_t *g, int x, int y, uint8_t ctrl, int duty)
 {
   int prev = -1;
   int c;
+
+  if (ctrl & 0x80)                      /* 噪声：一个 N，不画波形 */
+    {
+      pk_big_n(g, x + 1, y);
+      return;
+    }
 
   for (c = 0; c < PK_WAVE_W; c++)
     {
@@ -1052,7 +1064,62 @@ static void pk_wave_icon(lm_gfx_t *g, int x, int y, uint8_t ctrl, int duty)
     }
 }
 
-/* 空心外框 + 实心填充的进度条，frac = 0..100。 */
+/* 环形调制：圆圈 + 箭头 + 来源通道号。
+ *
+ * $D404/$D40B/$D412 的 bit2 表示"这一路的三角波被上一路振荡器调制"，
+ * 所以来源就是 ch-1（ch1 的该位硬件上无效）。画成一个循环箭头配数字，
+ * 一眼看出"从哪一路转进来"。 */
+static void pk_ring_icon(lm_gfx_t *g, int x, int y, int src_ch)
+{
+  char num[2];
+  int  r;
+
+  /* 6x6 的圈，右下角开一个缺口，缺口旁放一个箭头尖 —— 顺时针方向。
+   * 6 px 太小，用 lm_ring 的浮点半径会把圈画成方块，所以逐点写死。 */
+  static const char *ring[6] =
+  {
+    ".#####",
+    "#....#",
+    "#....#",
+    "#....#",
+    "#....#",
+    ".####."
+  };
+  static const char *tip[6] =
+  {
+    "....#.",
+    "......",
+    "......",
+    "......",
+    "......",
+    "......"
+  };
+
+  for (r = 0; r < 6; r++)
+    {
+      int c;
+
+      for (c = 0; c < 6; c++)
+        {
+          if (ring[r][c] == '#')
+            {
+              lm_pixel(g, (float)(x + c), (float)(y + r));
+            }
+
+          if (tip[r][c] == '#')
+            {
+              lm_pixel(g, (float)(x + c), (float)(y + r));
+            }
+        }
+    }
+
+  lm_font(g, LM_FONT_TINY);
+  num[0] = (char)('0' + (src_ch % 10));
+  num[1] = ' ';
+  lm_text(g, (float)(x + 7), (float)y, num);
+}
+
+/* 空心外框 + 实心填充（音量：电平大小） */
 static void pk_bar(lm_gfx_t *g, int x, int y, int w, int frac)
 {
   int fill;
@@ -1066,6 +1133,25 @@ static void pk_bar(lm_gfx_t *g, int x, int y, int w, int frac)
   if (fill > 0)
     lm_box(g, (float)(x + 1), (float)(y + 1),
            (float)fill, (float)(PK_BAR_H - 2));
+}
+
+/* 空心轨道 + 一块 3 px 的游标（滤波截止频率：位置，不是电平）
+ *
+ * 截止频率是"在频谱上的位置"，用填充条会把"轻微调整"画成整条在闪。
+ * 游标左右移动才是对的语义：只有那一小块在动。
+ */
+static void pk_slider(lm_gfx_t *g, int x, int y, int w, int pos100)
+{
+  int cx;
+
+  lm_frame(g, (float)x, (float)y, (float)(w - 1), (float)(PK_BAR_H - 1));
+
+  if (pos100 < 0)   return;       /* 未路由：只留空轨道 */
+  if (pos100 > 100) pos100 = 100;
+
+  /* 游标 3 px，左右各留 1 px 让它不会盖住边框 */
+  cx = x + 1 + ((w - 4) * pos100 + 50) / 100;
+  lm_box(g, (float)cx, (float)(y + 1), 3.f, (float)(PK_BAR_H - 2));
 }
 
 static void pk_channel_line(lm_gfx_t *g, int y, int ch,
@@ -1091,13 +1177,19 @@ static void pk_channel_line(lm_gfx_t *g, int y, int ch,
   num[1] = ' ';
   lm_text(g, 1, y, num);                          /* 通道号 */
 
+  /* 环形调制只对 ch2/ch3 有效：ch1 没有"上一路" */
+  if (ch > 1 && (ctrl & 0x04))
+    {
+      pk_ring_icon(g, PK_RING_X, y, ch - 1);
+    }
+
   pk_wave_icon(g, PK_WAVE_X, y, ctrl, duty);      /* 波形 + 占空比 */
 
   lm_text(g, PK_VOL_LBL_X, y, "V:");
   pk_bar(g, PK_VOL_X, y, PK_VOL_W, vol * 100 / 15);
 
   lm_text(g, PK_FILT_LBL_X, y, "F:");
-  pk_bar(g, PK_FILT_X, y, PK_FILT_W, routed ? cut : -1);
+  pk_slider(g, PK_FILT_X, y, PK_FILT_W, routed ? cut : -1);
 }
 
 static void st_render(lm_page_t *p, lm_gfx_t *g)
