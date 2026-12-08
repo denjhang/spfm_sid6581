@@ -961,23 +961,31 @@ static void st_update(lm_page_t *p, float dt)
  */
 
 #define PK_LINE_H     6       /* 一行占 6 px（4x6 字体高度） */
+#define PK_BAR_Y      1       /* 条往下压 1 px，底边和 4x6 字底对齐 */
 
-/* 横向格位（128 px 全用上，不越界）：
+/* 横向格位。每个元素之间留 1..2 px 空隙，不糊在一起：
  *
- *   1..4    通道号            5..10  环形调制图标（开了才画）
- *   12..27  波形简图 16 px     29..36 "V:"      37..75  音量条
- *   77..84  "F:"              85..125 滤波位置条
+ *   1..4    通道号
+ *   6..21   波形简图 16 px
+ *   24..31  "V:"
+ *   33..50  音量条 18 px（已砍半）
+ *   53..64  "LP:" / "BP:" / "HP:"
+ *   66..83  滤波游标 18 px
+ *   86..101 ADSR 包络折线
+ *   104..115 "R:3"（环形调制，只 ch2/ch3）
  */
 #define PK_WAVE_X     6
-#define PK_WAVE_W     16      /* 波形 6..21 */
-#define PK_BAR_H      5       /* 条的外框高度 */
-#define PK_VOL_LBL_X  23      /* "V:" 23..30 */
-#define PK_VOL_X      31
-#define PK_VOL_W      38      /* 音量条 31..68 */
-#define PK_FILT_LBL_X 68      /* "LP:" 68..79 */
-#define PK_FILT_X     80
-#define PK_FILT_W     18      /* 滤波游标 80..97（宽度砍到一半） */
-#define PK_RING_X     114     /* 循环箭头 + "O3"，贴最右侧 */
+#define PK_WAVE_W     16
+#define PK_BAR_H      5       /* 条的外框高度（5 行，贴到行底） */
+#define PK_VOL_LBL_X  24
+#define PK_VOL_X      33
+#define PK_VOL_W      18
+#define PK_FILT_LBL_X 53
+#define PK_FILT_X     66
+#define PK_FILT_W     18
+#define PK_ADSR_X     86
+#define PK_ADSR_W     16
+#define PK_RING_X     104
 
 /* 波形简图：逐列取幅度，相邻两列高度不同就补竖线，跳变沿是实心的。
  *
@@ -1070,74 +1078,20 @@ static void pk_wave_icon(lm_gfx_t *g, int x, int y, uint8_t ctrl, int duty)
     }
 }
 
-/* 环形调制：圆圈 + 箭头 + 来源通道号。
- *
- * $D404/$D40B/$D412 的 bit2 表示"这一路的三角波被上一路振荡器调制"，
- * 所以来源就是 ch-1（ch1 的该位硬件上无效）。画成一个循环箭头配数字，
- * 一眼看出"从哪一路转进来"。 */
-static void pk_ring_icon(lm_gfx_t *g, int x, int y, int src_ch)
-{
-  char num[2];
-  int  r;
-
-  /* 6x6 的圈，右下角开一个缺口，缺口旁放一个箭头尖 —— 顺时针方向。
-   * 6 px 太小，用 lm_ring 的浮点半径会把圈画成方块，所以逐点写死。 */
-  static const char *ring[6] =
-  {
-    ".#####",
-    "#....#",
-    "#....#",
-    "#....#",
-    "#....#",
-    ".####."
-  };
-  static const char *tip[6] =
-  {
-    "....#.",
-    "......",
-    "......",
-    "......",
-    "......",
-    "......"
-  };
-
-  for (r = 0; r < 6; r++)
-    {
-      int c;
-
-      for (c = 0; c < 6; c++)
-        {
-          if (ring[r][c] == '#')
-            {
-              lm_pixel(g, (float)(x + c), (float)(y + r));
-            }
-
-          if (tip[r][c] == '#')
-            {
-              lm_pixel(g, (float)(x + c), (float)(y + r));
-            }
-        }
-    }
-
-  lm_font(g, LM_FONT_TINY);
-  num[0] = (char)('0' + (src_ch % 10));
-  num[1] = ' ';
-  lm_text(g, (float)(x + 7), (float)y, num);
-}
-
 /* 空心外框 + 实心填充（音量：电平大小） */
 static void pk_bar(lm_gfx_t *g, int x, int y, int w, int frac)
 {
   int fill;
 
-  lm_frame(g, (float)x, (float)y, (float)(w - 1), (float)(PK_BAR_H - 1));
+  lm_frame(g, (float)x, (float)(y + PK_BAR_Y),
+           (float)(w - 1), (float)(PK_BAR_H - 1));
 
   if (frac < 0)   return;         /* 负值 = 只画框（滤波未路由） */
   if (frac > 100) frac = 100;
 
   fill = ((w - 2) * frac + 50) / 100;
   if (fill > 0)
-    lm_box(g, (float)(x + 1), (float)(y + 1),
+    lm_box(g, (float)(x + 1), (float)(y + PK_BAR_Y + 1),
            (float)fill, (float)(PK_BAR_H - 2));
 }
 
@@ -1150,14 +1104,44 @@ static void pk_slider(lm_gfx_t *g, int x, int y, int w, int pos100)
 {
   int cx;
 
-  lm_frame(g, (float)x, (float)y, (float)(w - 1), (float)(PK_BAR_H - 1));
+  lm_frame(g, (float)x, (float)(y + PK_BAR_Y),
+           (float)(w - 1), (float)(PK_BAR_H - 1));
 
   if (pos100 < 0)   return;       /* 未路由：只留空轨道 */
   if (pos100 > 100) pos100 = 100;
 
   /* 游标 3 px，左右各留 1 px 让它不会盖住边框 */
   cx = x + 1 + ((w - 4) * pos100 + 50) / 100;
-  lm_box(g, (float)cx, (float)(y + 1), 3.f, (float)(PK_BAR_H - 2));
+  lm_box(g, (float)cx, (float)(y + PK_BAR_Y + 1), 3.f, (float)(PK_BAR_H - 2));
+}
+
+/* ADSR 包络折线：A 上升 / D 降到 sustain 电平 / S 平台 / R 落到 0。
+ *
+ * 四个段宽度固定（A/D/S/R 各 4 px），高度由寄存器决定：
+ *   $D405 (AD): 高 4 位 = attack，低 4 位 = decay
+ *   $D406 (SR): 高 4 位 = sustain 电平，低 4 位 = release
+ * attack/decay/release 是速率（0..15，越大越快），在 16 px 里画成
+ * 斜线段数就够了；sustain 是电平，直接用高度表示。
+ */
+static void pk_adsr(lm_gfx_t *g, int x, int y, uint8_t ad, uint8_t sr)
+{
+  int sus = sr >> 4;                      /* 0..15 */
+  int seg = PK_ADSR_W / 4;                /* 4 px 一段 */
+  int top = y + PK_BAR_Y;                 /* 最高电平那一行 */
+  int bot = y + PK_BAR_Y + PK_BAR_H - 1;  /* 静音那一行 */
+  int sus_y = bot - (sus * (PK_BAR_H - 1) + 7) / 15;
+
+  lm_line(g, (float)x, (float)bot,
+          (float)(x + seg - 1), (float)top);                    /* attack */
+
+  lm_line(g, (float)(x + seg), (float)top,
+          (float)(x + 2 * seg - 1), (float)sus_y);              /* decay */
+
+  lm_hline(g, (float)(x + 2 * seg), (float)sus_y,
+           (float)seg);                                          /* sustain */
+
+  lm_line(g, (float)(x + 3 * seg), (float)sus_y,
+          (float)(x + 3 * seg + seg - 1), (float)bot);          /* release */
 }
 
 static void pk_channel_line(lm_gfx_t *g, int y, int ch,
@@ -1174,32 +1158,26 @@ static void pk_channel_line(lm_gfx_t *g, int y, int ch,
 
   pw     = (uint16_t)(((r[base + 3] & 0x0f) << 8) | r[base + 2]);
   duty   = (int)(((uint32_t)pw * 100u + 2047u) / 4095u);
-  /* reSIDfp 的 cutoff 映射（filter8580.cpp: fc = cutoff*100/2047 为主，
-   * 这里只取归一化位置）。11 位 -> 0..100 就是游标位置。 */
+
   /* 滤波截止频率是 11 位，**两个寄存器拼起来**：
    *
-   *   $D415 bit0..2  = FC 低 3 位（bit3..7 不用）
-   *   $D416 bit0..7  = FC 高位 8 位（全部有效）
-   *
+   *   $D415 bit0..2 = FC 低 3 位    $D416 bit0..7 = FC 高位 8 位
    *   FC = ($D416 << 3) | ($D415 & 7)
    *
-   * resIDfp 的 Filter8580::updateCenterFrequency() 也是拿这 11 位当作
-   * DAC 的选择位（getFC()），一位就是一级电阻。之前把 $D416 只取低 3 位
-   * 是错的，会把单调扫频画成一圈圈循环。
-   *
-   * 滤波器还有别的寄存器，但都不影响这条轨道的位置：
-   *   $D417 bit0..2 = 三路分别是否进滤波器（决定画不画游标）
+   * 这是 reSIDfp Filter8580::updateCenterFrequency() 里 getFC() 的 11 位
+   * DAC 选择位，一位一级电阻。另外三个寄存器不影响这条轨道的位置：
+   *   $D417 bit0..2 = 三路是否进滤波器（决定画不画游标）
    *   $D417 bit4..7 = resonance（谐振量，不是截止频率）
-   *   $D418 bit4..7 = 低通/带通/高通模式（同一个截止点，选的曲线不同）
+   *   $D418 bit4..6 = 低通 / 带通 / 高通
    */
   cut    = (int)(((((uint16_t)r[0x16] << 3) | (r[0x15] & 0x07)) & 0x7ff)
                  * 100 / 2047);
-  routed = (r[0x17] >> (ch - 1)) & 1;             /* $D417 滤波路由 */
+  routed = (r[0x17] >> (ch - 1)) & 1;
 
   lm_font(g, LM_FONT_TINY);
 
   num[0] = (char)('0' + (ch % 10));
-  num[1] = ' ';
+  num[1] = '\0';
   lm_text(g, 1, y, num);                          /* 通道号 */
 
   pk_wave_icon(g, PK_WAVE_X, y, ctrl, duty);      /* 波形 + 占空比 */
@@ -1207,9 +1185,7 @@ static void pk_channel_line(lm_gfx_t *g, int y, int ch,
   lm_text(g, PK_VOL_LBL_X, y, "V:");
   pk_bar(g, PK_VOL_X, y, PK_VOL_W, vol * 100 / 15);
 
-  /* 滤波模式两个字：$D418 bit4/5/6 = 低通 / 带通 / 高通。
-   * SID 没有"HF/MF/LF"三档，只有这三个可以同时置位的开关（同时置位时
-   * 输出是三者并联），所以标签按当前使能的位置写成 LP / BP / HP。 */
+  /* 滤波模式两字母：$D418 bit4/5/6 = 低通 / 带通 / 高通（可同时置位）。 */
   {
     uint8_t mode = r[0x18];
     const char *lbl = "F:";
@@ -1222,11 +1198,20 @@ static void pk_channel_line(lm_gfx_t *g, int y, int ch,
   }
   pk_slider(g, PK_FILT_X, y, PK_FILT_W, routed ? cut : -1);
 
-  /* 环形调制标记放最右侧，形状像 "O3"：圆形循环箭头 + 被调制的通道号。
-   * $D4x4 bit2 只对 ch2/ch3 有效（ch1 没有"上一路"），来源固定 ch-1。 */
+  /* ADSR：$D405/$D406（ch2 用 $D40C/$D40D，ch3 用 $D413/$D414） */
+  pk_adsr(g, PK_ADSR_X, y, r[base + 5], r[base + 6]);
+
+  /* 环形调制：$D4x4 bit2 = 本路三角波被上一路调制。
+   * 用 "R:3" 表示（R = ring，3 = 被哪一路拖）。只 ch2/ch3 有上一路。 */
   if (ch > 1 && (ctrl & 0x04))
     {
-      pk_ring_icon(g, PK_RING_X, y, ch - 1);
+      char ring[4];
+
+      ring[0] = 'R';
+      ring[1] = ':';
+      ring[2] = (char)('0' + ((ch - 1) % 10));
+      ring[3] = '\0';
+      lm_text(g, PK_RING_X, y, ring);
     }
 }
 
