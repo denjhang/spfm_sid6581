@@ -969,9 +969,9 @@ static void st_update(lm_page_t *p, float dt)
  *   6..21   波形简图 16 px
  *   24..31  "V:"
  *   33..50  音量条 18 px（已砍半）
- *   53..64  "LP:" / "BP:" / "HP:"
- *   66..83  滤波游标 18 px
- *   86..101 ADSR 包络折线
+ *   53..68  ADSR 包络折线 16 px  <- 和音量同类，紧挨在它右边
+ *   71..82  "LP:" / "BP:" / "HP:"
+ *   84..101 滤波游标 18 px
  *   104..115 "R:3"（环形调制，只 ch2/ch3）
  */
 #define PK_WAVE_X     6
@@ -980,11 +980,11 @@ static void st_update(lm_page_t *p, float dt)
 #define PK_VOL_LBL_X  24
 #define PK_VOL_X      33
 #define PK_VOL_W      18
-#define PK_FILT_LBL_X 53
-#define PK_FILT_X     66
-#define PK_FILT_W     18
-#define PK_ADSR_X     86
+#define PK_ADSR_X     53      /* ADSR 紧挨音量条右边（同类信息） */
 #define PK_ADSR_W     16
+#define PK_FILT_LBL_X 71
+#define PK_FILT_X     84
+#define PK_FILT_W     18
 #define PK_RING_X     104
 
 /* 波形简图：逐列取幅度，相邻两列高度不同就补竖线，跳变沿是实心的。
@@ -1185,6 +1185,10 @@ static void pk_channel_line(lm_gfx_t *g, int y, int ch,
   lm_text(g, PK_VOL_LBL_X, y, "V:");
   pk_bar(g, PK_VOL_X, y, PK_VOL_W, vol * 100 / 15);
 
+  /* ADSR：$D405/$D406（ch2 用 $D40C/$D40D，ch3 用 $D413/$D414）。
+   * 和音量条是同类信息（都在描述"这一路多响、怎么变响"），所以紧挨着放。 */
+  pk_adsr(g, PK_ADSR_X, y, r[base + 5], r[base + 6]);
+
   /* 滤波模式两字母：$D418 bit4/5/6 = 低通 / 带通 / 高通（可同时置位）。 */
   {
     uint8_t mode = r[0x18];
@@ -1197,9 +1201,6 @@ static void pk_channel_line(lm_gfx_t *g, int y, int ch,
     lm_text(g, PK_FILT_LBL_X, y, lbl);
   }
   pk_slider(g, PK_FILT_X, y, PK_FILT_W, routed ? cut : -1);
-
-  /* ADSR：$D405/$D406（ch2 用 $D40C/$D40D，ch3 用 $D413/$D414） */
-  pk_adsr(g, PK_ADSR_X, y, r[base + 5], r[base + 6]);
 
   /* 环形调制：$D4x4 bit2 = 本路三角波被上一路调制。
    * 用 "R:3" 表示（R = ring，3 = 被哪一路拖）。只 ch2/ch3 有上一路。 */
