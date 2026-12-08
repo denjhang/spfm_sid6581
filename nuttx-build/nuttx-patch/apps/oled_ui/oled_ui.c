@@ -937,51 +937,167 @@ static void st_update(lm_page_t *p, float dt)
   lm_marquee_update(&s_st_marquee, dt);
 }
 
-/* 通道参数行：`CH1 sin F8A0 R- V0F`
+/* 通道行：波形简图 + 音量条 + 滤波条
  *
- * 4x6 字体约 4 px/字符，18 字符 = 72 px，右侧留白不挤。
- * 这一行同时是两块钢琴之间的分隔带 —— 用户要求"钢琴不能全部紧贴在一起"。
+ * 原来那行 `CH1 sin F8A0 R- V0F` 全是裸数字，用户原话是"根本不可读，
+ * 都不知道那数字什么意思"。改成一排图形，全部用像素画：
+ *
+ *   [1] <波形>  V[====------]  F[===--------]
+ *    |     |     |                 |
+ *    |     |     |                 +-- 滤波器截止频率 $D415/$D416（11 位）
+ *    |     |     +-------------------- 音量 $D406/$D40D/$D414 高半字节
+ *    |     +-------------------------- 波形：三角/锯齿/方波/噪声
+ *    +-------------------------------- 通道号
+ *
+ * 方波的占空比不另写数字，直接画在图上：高电平占一个周期的比例就是
+ * PW 寄存器的值（12 位 / 4095）。多个波形位同时使能时按 AND 叠加，
+ * 画出来就是 6581 实际输出的组合波形，比只显示"主波形"准确。
  */
-static const char *pk_wave_name(uint8_t ctrl)
-{
-  uint8_t w = ctrl & 0xf0;
 
-  if (w == 0x00) return "off";
-  if (w & 0x80)  return "nse";
-  if (w & 0x40)  return "pls";
-  if (w & 0x20)  return "saw";
-  return "tri";
+#define PK_LINE_H     6       /* 一行占 6 px（4x6 字体高度） */
+#define PK_WAVE_X     6       /* 波形简图起点，16 px 宽 */
+#define PK_WAVE_W     16
+#define PK_BAR_H      5       /* 进度条外框高度 */
+#define PK_VOL_LBL_X  23      /* "V:" 两个字符 = 8 px */
+#define PK_VOL_X      31
+#define PK_VOL_W      43
+#define PK_FILT_LBL_X 75
+#define PK_FILT_X     83
+#define PK_FILT_W      43
+#define PK_FILT_R     125     /* 右端列，用来算 125-83+1 = 43 */
+
+
+/* 噪声波形用的固定图案。用常数表而不是 rand()：否则每次重画都不一样，
+ * 屏幕上会抖成一片噪声，反而看不出这是噪声波形。 */
+static const uint8_t pk_noise_bits[16] =
+{
+  1, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0
+};
+
+/* 第 col 列（0..w-1）的波形幅度：0 = 最低，1 = 最高，-1 = 一个波形都没使能。
+ *
+ * duty 是方波占空比的百分数（0..100）。多个 bit 同时置位时取最小值 ——
+ * 6581 的组合波形在数字域上就是各波形按位与，这里照这个画。 */
+static float pk_wave_col(uint8_t ctrl, int duty, int col, int w)
+{
+  float p = ((float)col + 0.5f) / (float)w;
+  float v = 1.0f;
+  int   any = 0;
+
+  if (ctrl & 0x10)                      /* triangle */
+    {
+      float t = (p < 0.5f) ? (p * 2.0f) : ((1.0f - p) * 2.0f);
+
+      v = (any && v < t) ? v : t;
+      any = 1;
+    }
+
+  if (ctrl & 0x20)                      /* sawtooth */
+    {
+      float s = p;
+
+      v = (any && v < s) ? v : s;
+      any = 1;
+    }
+
+  if (ctrl & 0x40)                      /* pulse：宽度就是占空比 */
+    {
+      float q = ((float)col < (float)w * (float)duty / 100.0f) ? 1.0f : 0.0f;
+
+      v = (any && v < q) ? v : q;
+      any = 1;
+    }
+
+  if (ctrl & 0x80)                      /* noise */
+    {
+      float n = (float)pk_noise_bits[col % 16];
+
+      v = (any && v < n) ? v : n;
+      any = 1;
+    }
+
+  return any ? v : -1.0f;
+}
+
+/* 画 10x6 的波形简图。逐列取幅度，相邻两列高度不同就补一条竖线，
+ * 这样方波的跳变边沿是实心的，不会断成两截散点。 */
+static void pk_wave_icon(lm_gfx_t *g, int x, int y, uint8_t ctrl, int duty)
+{
+  int prev = -1;
+  int c;
+
+  for (c = 0; c < PK_WAVE_W; c++)
+    {
+      float v = pk_wave_col(ctrl, duty, c, PK_WAVE_W);
+      int   r;
+
+      if (v < 0.0f)
+        {
+          prev = -1;
+          continue;
+        }
+
+      r = (int)((1.0f - v) * (float)(PK_LINE_H - 1) + 0.5f);
+
+      if (prev >= 0 && r != prev)
+        {
+          int a = (prev < r) ? prev : r;
+          int b = (prev < r) ? r : prev;
+
+          lm_vline(g, (float)(x + c), (float)(y + a), (float)(b - a + 1));
+        }
+
+      lm_pixel(g, (float)(x + c), (float)(y + r));
+      prev = r;
+    }
+}
+
+/* 空心外框 + 实心填充的进度条，frac = 0..100。 */
+static void pk_bar(lm_gfx_t *g, int x, int y, int w, int frac)
+{
+  int fill;
+
+  lm_frame(g, (float)x, (float)y, (float)(w - 1), (float)(PK_BAR_H - 1));
+
+  if (frac < 0)   return;         /* 负值 = 只画框（滤波未路由） */
+  if (frac > 100) frac = 100;
+
+  fill = ((w - 2) * frac + 50) / 100;
+  if (fill > 0)
+    lm_box(g, (float)(x + 1), (float)(y + 1),
+           (float)fill, (float)(PK_BAR_H - 2));
 }
 
 static void pk_channel_line(lm_gfx_t *g, int y, int ch,
                             const volatile uint8_t *r)
 {
-  char    b[32];
-  int     ctrl, vol, base;
-  uint16_t cut;
-  int     routed;
-  int     ring;
+  char     num[2];
+  uint16_t pw;
+  int      base, vol, duty, cut, routed;
+  uint8_t  ctrl;
 
-  base   = (ch - 1) * 7;              /* 0x00 / 0x07 / 0x0E */
-  ctrl   = r[base + 4];
-  vol    = r[base + 6] >> 4;
-  ring   = (ch != 2) && (ctrl & 0x04);
-  cut    = (uint16_t)(((r[0x16] & 0x07) << 8) | r[0x15]);
-  routed = (r[0x17] >> (ch - 1)) & 1;
+  base = (ch - 1) * 7;                            /* 0x00 / 0x07 / 0x0E */
+  ctrl = r[base + 4];                             /* 波形选择 + gate */
+  vol  = r[base + 6] >> 4;                        /* sustain 高半字节 0..15 */
 
-  if (routed)
-    {
-      snprintf(b, sizeof(b), "CH%d %s %03X %c V%X",
-               ch, pk_wave_name((uint8_t)ctrl), cut, ring ? '+' : '-', vol);
-    }
-  else
-    {
-      snprintf(b, sizeof(b), "CH%d %s --- %c V%X",
-               ch, pk_wave_name((uint8_t)ctrl), ring ? '+' : '-', vol);
-    }
+  pw     = (uint16_t)(((r[base + 3] & 0x0f) << 8) | r[base + 2]);
+  duty   = (int)(((uint32_t)pw * 100u + 2047u) / 4095u);
+  cut    = (int)((((uint16_t)(r[0x16] & 0x07) << 8) | r[0x15]) * 100 / 2047);
+  routed = (r[0x17] >> (ch - 1)) & 1;             /* $D417 滤波路由 */
 
   lm_font(g, LM_FONT_TINY);
-  lm_text(g, 1, y, b);
+
+  num[0] = (char)('0' + (ch % 10));
+  num[1] = ' ';
+  lm_text(g, 1, y, num);                          /* 通道号 */
+
+  pk_wave_icon(g, PK_WAVE_X, y, ctrl, duty);      /* 波形 + 占空比 */
+
+  lm_text(g, PK_VOL_LBL_X, y, "V:");
+  pk_bar(g, PK_VOL_X, y, PK_VOL_W, vol * 100 / 15);
+
+  lm_text(g, PK_FILT_LBL_X, y, "F:");
+  pk_bar(g, PK_FILT_X, y, PK_FILT_W, routed ? cut : -1);
 }
 
 static void st_render(lm_page_t *p, lm_gfx_t *g)
