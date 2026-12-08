@@ -45,7 +45,7 @@
 #endif
 
 #define MSHM_MAGIC      0x4D53484Du     /* "MSHM" */
-#define MSHM_VERSION    4               /* 4 = 加子曲名/时长列表 */
+#define MSHM_VERSION    5               /* 5 = 子曲名缓冲 24 -> 64 字节 */
 
 #define MSHM_FRAME_BYTES  2048          /* 128 x 16 页 */
 #define MSHM_PAYLOAD_MAX  44            /* 上行报告 20..63 */
@@ -56,7 +56,8 @@
 #define MSHM_TITLE_MAX    40
 #define MSHM_DIR_MAX      40
 #define MSHM_SUB_SLOTS    16            /* 子曲名列表最多 16 条 */
-#define MSHM_SUB_NAME     24            /* 每条名字缓存上限 */
+#define MSHM_SUB_NAME     64            /* 每条名字缓存上限（HVSC 最长 81 字符，
+                                         * 截到这个长度还能留出滚动空间） */
 
 /* ---- 板 → 主机：播放器页上的旋钮/按键意图 ----
  *

@@ -55,6 +55,15 @@
 #  define MSHM_TITLE_MAX 40
 #endif
 
+/* 子曲名/条数的布局约定，同样必须和 mirror_shm.h 一致（板端没有共享
+ * 内存时也要能编）。 */
+#ifndef MSHM_SUB_NAME
+#  define MSHM_SUB_NAME 64
+#endif
+
+/* 子曲列表一次显示几行：y=99 起、行距 7、屏底 128。 */
+#define ST_SUB_ROWS 4
+
 /****************************************************************************
  * 设置项
  *
@@ -880,6 +889,12 @@ typedef struct
   int          sub_n_seen;     /* 上次看到的条数 */
   int          sub_play_seen;  /* 上次看到的 subsong_cur，变了要跟过去 */
   lm_spring_t  sub_cur;        /* 光标框的 y（行号单位），带弹性动画 */
+
+  /* 名字跑马灯：**只滚名字**，编号和时长原地不动。
+   * 每行一个，文本放在 sub_mq_txt 里（lm_marquee_set 只存指针）。 */
+  lm_marquee_t sub_mq[ST_SUB_ROWS];
+  int          sub_mq_idx[ST_SUB_ROWS];
+  char         sub_mq_txt[ST_SUB_ROWS][MSHM_SUB_NAME + 1];
 } status_t;
 
 static status_t s_status;
@@ -943,6 +958,21 @@ static void st_enter(lm_page_t *p)
 
   lm_spring_init(&s->sub_cur, LM_MOTION_SNAPPY, 0.f, 6.f);
 
+  {
+    int i;
+
+    for (i = 0; i < ST_SUB_ROWS; i++)
+      {
+        s->sub_mq_idx[i]   = -1;
+        s->sub_mq_txt[i][0] = '\0';
+        lm_marquee_init(&s->sub_mq[i], LM_FONT_TINY, "", 1.f);
+        /* 4x6 字体比 UI 字体窄，默认 22 px/s + 1.2 s 停顿显得太慢。 */
+        s->sub_mq[i].speed = 26.f;
+        s->sub_mq[i].hold  = 1.0f;
+        s->sub_mq[i].gap   = 14.f;
+      }
+  }
+
   /* 强制下一次 refresh 重设文字 */
   s_st_title_seq = 0xFFFFFFFFu;
 
@@ -991,6 +1021,13 @@ static void st_update(lm_page_t *p, float dt)
 #endif
 
   lm_spring_update(&s->sub_cur, dt);
+
+  {
+    int i;
+
+    for (i = 0; i < ST_SUB_ROWS; i++)
+      lm_marquee_update(&s->sub_mq[i], dt);
+  }
 }
 
 /* 通道行：波形简图 + 音量条 + 滤波条
@@ -1305,7 +1342,7 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
       fcur = (int)s_mirror_shm->file_cur;
       ftot = (int)s_mirror_shm->file_n;
 
-      if (s_mirror_shm->dirname[0] != ' ')
+      if (s_mirror_shm->dirname[0] != '\0')
         {
           dir = (const char *)s_mirror_shm->dirname;
         }
@@ -1385,7 +1422,7 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
         snprintf(b, sizeof(b), "subsong -/-");
       }
 
-    lm_text(g, PK_X0, 93, b);
+    lm_text(g, PK_X0, 92, b);
 
     if (ftot > 0)
       {
@@ -1393,7 +1430,7 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
          * 原来这提示单独占 y=103 一行，正好和下面的子曲列表撞上。 */
         snprintf(b, sizeof(b), "file %d/%d%s", fcur, ftot,
                  s->lock_file ? " [F]" : "");
-        lm_text_right(g, LM_W - 2, 93, b);
+        lm_text_right(g, LM_W - 2, 92, b);
       }
   }
 
@@ -1410,10 +1447,13 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
 #ifdef HAVE_MIRROR_SHM
   if (s_mirror_shm != NULL && tot > 0)
     {
-      /* 行距 7 px：4x6 字体只占 6 px，多出的 1 px 就是"行间距"。
-       * 光标框画 6 px 高（y..y+5），正好框住整行字、上下各留出缝隙，
-       * **不会把字切一半**。4 行 × 7 = 28 px，从 100 到 127 刚好放下。 */
-      const int list_y  = 100;
+      /* 行距 7 px，4 行 = 28 px。起点定在 **99 而不是 100**：
+       * 4x6 字体画在 y 上时点亮 y+1..y+6，于是 99 起每行前面都有 1 条
+       * 空白行（99 / 106 / 113 / 120），最后一行（文字 121..126）下面
+       * 还多出 127 这一条空白行。四条空白行刚好够画光标框的上下横线，
+       * 一个字形像素都不盖。起点用 100 的话最后一行下面没有空白行，
+       * 底边只能切字。 */
+      const int list_y  = 99;
       const int row_h   = 7;
       const int rows    = 4;
       int       n       = (int)s_mirror_shm->sub_n;
@@ -1436,11 +1476,21 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
 
           for (i = 0; i < rows && top + i < n; i++)
             {
+              /* 三块各自独立：
+               *   - 编号：固定左对齐，永远不滚
+               *   - 名字：宽度不够就自动跑马灯滚动
+               *   - 时长：固定右对齐，永远不滚
+               * 用户原话"只滚动名称，不滚动编号和曲目时长"。 */
               int  idx = top + i;
               int  y   = list_y + i * row_h;
-              char b[MSHM_SUB_NAME + 8];
+              char num[8];
+              char dur[12];
+              int  dur_w = 0;
+              int  name_x = 7;
+              int  name_w;
               int  cursor = (idx == sel);
               int  currow = (idx == playing);
+              const char *nm = (const char *)s_mirror_shm->sub_name[idx];
 
               /* 正在播：左侧实心三角（4x5） */
               if (currow)
@@ -1449,37 +1499,78 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
                   lm_box(g, 2, (float)(y + 2), 1.f, 1.f);
                 }
 
-              snprintf(b, sizeof(b), "%d %s",
-                       idx + 1, (const char *)s_mirror_shm->sub_name[idx]);
-              lm_text(g, 7, y, b);
+              snprintf(num, sizeof(num), "%d ", idx + 1);
+              lm_text(g, 7, y, num);
+              name_x += lm_text_w(g, num);
 
+              dur[0] = '\0';
               if (s_mirror_shm->sub_len_s[idx] > 0)
                 {
-                  char t[12];
-
-                  snprintf(t, sizeof(t), "%d:%02d",
+                  snprintf(dur, sizeof(dur), "%d:%02d",
                            s_mirror_shm->sub_len_s[idx] / 60,
                            s_mirror_shm->sub_len_s[idx] % 60);
-                  lm_text_right(g, LM_W - 2, y, t);
+                  dur_w = lm_text_w(g, dur) + 3;   /* 3 px 隔开名字和时长 */
+                }
+
+              /* 名字区右边界 = 时长左边界（没有时长就贴右边）。 */
+              name_w = (LM_W - 2 - dur_w) - name_x;
+              if (name_w < 8) name_w = 8;
+
+              if (nm[0] != '\0')
+                {
+                  lm_marquee_t *m = &s->sub_mq[i];
+
+                  /* 文字变了才重设（lm_marquee_set 会把 t 归零，每帧调
+                   * 一次就永远不滚）。**必须比内容，不能只比行号** ——
+                   * 换文件时行号一样、名字全变了。 */
+                  if (s->sub_mq_idx[i] != idx ||
+                      strcmp(s->sub_mq_txt[i], nm) != 0)
+                    {
+                      s->sub_mq_idx[i] = idx;
+                      snprintf(s->sub_mq_txt[i], sizeof(s->sub_mq_txt[i]),
+                               "%s", nm);
+                      lm_marquee_set(m, s->sub_mq_txt[i]);
+                    }
+
+                  m->width = (float)name_w;
+                  lm_marquee_draw(m, g, (float)name_x, (float)y);
+                  lm_font(g, LM_FONT_TINY);   /* marquee 会改字体，复位 */
+                }
+
+              if (dur[0] != '\0')
+                {
+                  lm_text_right(g, LM_W - 2, y, dur);
                 }
 
               /* 光标框：整行 1 px 描边，和"正在播"的三角分开表达。
                *
-               * 高度必须盖满字体（6 px），并且**不能吃掉行间距** ——
-               * 原来写 row_h-1 只有 5 px，正好把 4x6 的字底下一行切掉。
-               * 现在固定 6 px（frame 的 h 参数是 5 = 6 像素高），上下各
-               * 留 0.5 px 缝，字不会被切。
+               * **两条横线一律落在空白行上，绝不压选中项自己的像素。**
                *
-               * y 用弹簧补偿，所以框会随列表一起滑动，不会一格一格跳。 */
+               * 数字是量出来的（tools/glyphrows.c 逐像素打点），不是猜的：
+               * 4x6 字体 pos-top 画在 y 上时，字形占 y+1..y+6（g/j/p/y 的
+               * 下伸部到 y+6），y 与 y+7 是空行；lm_frame 的两条横线在
+               * y 和 y+h-1。所以框必须 y..y+7，即 h=8 ——
+               *   h=6（旧版）横线压 y+5，切字
+               *   h=7        横线压 y+6，切下伸部
+               *   h=8        横线落在 y 与 y+7，一个字形像素都不碰
+               * 用户原话："宁愿让候选框遮盖其他行的像素，也不要遮盖当前
+               * 选中的像素"。y+7 是下一行的空白首行，盖的也是空行。 */
               if (cursor)
                 {
                   float fy = (float)list_y + (fsel - (float)top) * (float)row_h;
+                  float fh = 8.f;
 
-                  /* 4x6 字体占 y..y+5（6 px）。框画 7 px 高（y..y+6），
-                   * 多出的那一行正好落在行间距上 —— 既不切字，也不贴死
-                   * 下一行。frame 的 h 参数是"右下角相对 y 的偏移"，
-                   * 所以 h=6 就是 7 像素高。 */
-                  lm_frame(g, 4, fy, (float)(LM_W - 7), 6.f);
+                  /* 最后一行贴着屏底：bottom 线会出屏（y=127 时到 128），
+                   * 收一像素保持方块合口。 */
+                  if (fy + fh - 1.f > (float)(LM_H - 1))
+                    fh = (float)(LM_H - 1) - fy;
+
+                  /* **竖线必须避开文字**：时长是 lm_text_right(LM_W-2)，
+                   * 最后一个点亮的列是 125。框从 x=3 起、宽 LM_W-4，
+                   * 右竖线落在 3+124-1 = 126 —— 正好在 125 右边一格，
+                   * 一个字形像素都不碰。原来 x=4/宽 LM_W-7 的右竖线在
+                   * x=124，正好切时长最后 2 个字符。 */
+                  lm_frame(g, 3, fy, (float)(LM_W - 4), fh);
                 }
 
               (void)playing;

@@ -13,7 +13,9 @@
 extern "C" {
 #endif
 
-#define META_NAME_MAX  24
+#define META_NAME_MAX  64   /* 与 MSHM_SUB_NAME 一致。HVSC 里 19481 条子曲名
+                             * 有 13701 条超过 23 字符，最长 81 —— 压在 24
+                             * 就会把大多数名字拦腰截断，"滚动"也就无从谈起 */
 
 typedef struct
 {
