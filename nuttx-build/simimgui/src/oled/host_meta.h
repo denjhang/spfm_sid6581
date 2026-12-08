@@ -18,7 +18,12 @@ extern "C" {
 typedef struct
 {
     char     name[META_NAME_MAX];   /* 空串 = 没名字 */
-    uint16_t len_s;                 /* 0 = 时长未知 */
+    uint16_t len_s;                 /* 整秒，显示用；0 = 时长未知 */
+    uint32_t len_ms;                /* 毫秒，判定何时切曲用。
+                                     *
+                                     * 必须保留毫秒：Songlengths 里是
+                                     * "0:04.498" 这种精度，截成 4 秒会让
+                                     * 4.5 秒的曲子在第 4 秒就被切掉。 */
 } host_meta_sub_t;
 
 /* md5 是 SidTune::createMD5() 的结果（32 个十六进制字符）。
