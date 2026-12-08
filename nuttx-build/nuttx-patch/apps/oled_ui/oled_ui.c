@@ -841,7 +841,13 @@ static void pk_draw_voice(lm_gfx_t *g, int y, int key, int gated)
     }
 }
 
-/* 从一个声部的寄存器算出键号；频率为 0 返回 -1。 */
+/* 从一个声部的寄存器算出键号；频率为 0 返回 -1。
+ *
+ * **噪声也走这条路**：SID 的噪声不是独立音源，它同样是把 \$D400/\$D401
+ * 的相位累加器高位抽出来做伪随机，频率寄存器决定噪声的"音高"。
+ * 所以噪声声部按同一个公式映射到琴键上是硬件本身的语义，不需要
+ * 分支 —— 用户要的"噪音频率映射到钢琴键盘"就是这个。
+ */
 static int pk_voice_key(const volatile uint8_t *r, int freq_hi)
 {
   uint16_t f = (uint16_t)((r[freq_hi] << 8) | r[freq_hi - 1]);
@@ -1168,6 +1174,8 @@ static void pk_channel_line(lm_gfx_t *g, int y, int ch,
 
   pw     = (uint16_t)(((r[base + 3] & 0x0f) << 8) | r[base + 2]);
   duty   = (int)(((uint32_t)pw * 100u + 2047u) / 4095u);
+  /* reSIDfp 的 cutoff 映射（filter8580.cpp: fc = cutoff*100/2047 为主，
+   * 这里只取归一化位置）。11 位 -> 0..100 就是游标位置。 */
   cut    = (int)((((uint16_t)(r[0x16] & 0x07) << 8) | r[0x15]) * 100 / 2047);
   routed = (r[0x17] >> (ch - 1)) & 1;             /* $D417 滤波路由 */
 
