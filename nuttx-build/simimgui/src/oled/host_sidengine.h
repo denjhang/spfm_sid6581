@@ -42,6 +42,10 @@ int host_engine_ended(void);
 int    host_engine_pal(void);
 double host_engine_frame_ms(void);
 
+/* 曲子的 MD5（libsidplayfp 自己算，32 个十六进制字符 + NUL）。
+ * 用来查 HVSC 的 Songlengths.md5 / STIL.txt。没有曲子时返回空串。 */
+const char *host_engine_md5(void);
+
 #ifdef __cplusplus
 }
 #endif

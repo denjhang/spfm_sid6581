@@ -211,6 +211,19 @@ extern "C" double host_engine_elapsed(void)
     return (double)g->frames / (double)g->rate;
 }
 
+extern "C" const char *host_engine_md5(void)
+{
+    static char md5[SidTune::MD5_LENGTH + 1];
+
+    if (!g || !g->tune) return "";
+    /* Songlengths.md5 用的是 **新** 方法（全文件内容，
+     * HVSC#68 起）。旧方法 createMD5() 得到的哈希
+     * 在数据库里查不到（实测 Robots.sid：
+     * old=29f33fce... new=cfa8a19d... 只有 new 能命中）。 */
+    if (!g->tune->createMD5New(md5)) return "";
+    return md5;
+}
+
 extern "C" int host_engine_ended(void)  { return g ? g->ended : 1; }
 extern "C" int host_engine_pal(void)    { return g ? g->pal : 1; }
 extern "C" double host_engine_frame_ms(void) { return g ? g->frame_ms : 19.96; }

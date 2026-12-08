@@ -868,6 +868,18 @@ typedef struct
   uint32_t     info_seen;      /* 上次看到的 info_seq，变了就重建跑马灯 */
   int          lock_file;      /* 按住 SW 再旋转 = 切文件 */
   float        phase;
+
+  /* ---- 子曲列表 ----
+   *
+   * 宿主（PC 或板上位机）从 HVSC 的 STIL.txt 取子曲名、Songlengths.md5
+   * 取子曲时长，灌进共享内存的 sub_* 字段。列表本身只是显示 + 光标，
+   * **转轮不会立刻换曲**（用户原话："不是说一扭就切换"），只有按 SW
+   * 才把选中项报给宿主去播放。
+   */
+  int          sub_sel;        /* 光标项（0 基） */
+  int          sub_n_seen;     /* 上次看到的条数 */
+  int          sub_play_seen;  /* 上次看到的 subsong_cur，变了要跟过去 */
+  lm_spring_t  sub_cur;        /* 光标框的 y（行号单位），带弹性动画 */
 } status_t;
 
 static status_t s_status;
@@ -925,6 +937,11 @@ static void st_enter(lm_page_t *p)
   s->info_seen = 0xFFFFFFFFu;
   s->lock_file = 0;
   s->phase     = 0;
+  s->sub_sel      = 0;
+  s->sub_n_seen   = -1;
+  s->sub_play_seen = -1;
+
+  lm_spring_init(&s->sub_cur, LM_MOTION_SNAPPY, 0.f, 6.f);
 
   /* 强制下一次 refresh 重设文字 */
   s_st_title_seq = 0xFFFFFFFFu;
@@ -941,6 +958,39 @@ static void st_update(lm_page_t *p, float dt)
 
   st_refresh_title(s);
   lm_marquee_update(&s_st_marquee, dt);
+
+  /* 列表状态跟着共享内存走：
+   *   - 条数变了（换曲了）：把光标夹回范围，直接跳到正在播的那一项；
+   *   - 正在播的子曲变了（宿主切过去了）：光标跟过去，不要停在旧位置。 */
+#ifdef HAVE_MIRROR_SHM
+  if (s_mirror_shm != NULL)
+    {
+      int n    = (int)s_mirror_shm->sub_n;
+      int play = (int)s_mirror_shm->subsong_cur - 1;
+
+      if (n != s->sub_n_seen)
+        {
+          s->sub_n_seen = n;
+          s->sub_sel    = (play >= 0 && play < n) ? play : 0;
+          lm_spring_snap(&s->sub_cur, (float)s->sub_sel);
+        }
+
+      if (play != s->sub_play_seen)
+        {
+          s->sub_play_seen = play;
+          if (play >= 0 && play < n)
+            {
+              s->sub_sel = play;
+              lm_spring_set(&s->sub_cur, (float)s->sub_sel);
+            }
+        }
+
+      if (s->sub_sel >= n) s->sub_sel = n > 0 ? n - 1 : 0;
+      if (s->sub_sel < 0)  s->sub_sel = 0;
+    }
+#endif
+
+  lm_spring_update(&s->sub_cur, dt);
 }
 
 /* 通道行：波形简图 + 音量条 + 滤波条
@@ -1344,15 +1394,116 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
       }
   }
 
-  if (s->lock_file)
+  /* ---- 子曲名列表 ----
+   *
+   * 放在 "subsong x/y" 下面。用户要求：
+   *   - 有子曲名才画（没有资料就保持现在的样子，不画空列表）
+   *   - **正在播放的那一项**用三角形指向它
+   *   - **光标**（转轮选中的待播项）用方框圈住
+   *
+   * 4 行可见、6 px 行距，光标移动时整个窗口跟着滚。光标位置走弹簧，
+   * 所以转过一格是"滑"过去的，不是"跳"过去的。
+   */
+#ifdef HAVE_MIRROR_SHM
+  if (s_mirror_shm != NULL && tot > 0)
     {
-      lm_text(g, PK_X0, 103, "[file]");
+      const int list_y  = 101;
+      const int row_h   = 6;
+      const int rows    = 4;
+      int       n       = (int)s_mirror_shm->sub_n;
+      int       sel     = s->sub_sel;
+      int       playing = cur - 1;
+      int       top;
+      int       i;
+
+      if (n > 0)
+        {
+          /* 窗口顶部跟着**弹簧值**走，不跟 sel —— 这样转过一格是整个
+           * 列表"滑"过去、光标框也跟着连续移动，不是瞬跳。 */
+          float fsel = s->sub_cur.value;
+
+          top = (int)(fsel - (float)(rows / 2) + 0.5f);
+          if (top + rows > n) top = n - rows;
+          if (top < 0) top = 0;
+
+          lm_font(g, LM_FONT_TINY);
+
+          for (i = 0; i < rows && top + i < n; i++)
+            {
+              int  idx = top + i;
+              int  y   = list_y + i * row_h;
+              char b[MSHM_SUB_NAME + 8];
+              int  cursor = (idx == sel);
+              int  currow = (idx == playing);
+
+              /* 正在播：左侧实心三角（4x5） */
+              if (currow)
+                {
+                  lm_box(g, 1, (float)(y + 1), 1.f, 3.f);
+                  lm_box(g, 2, (float)(y + 2), 1.f, 1.f);
+                }
+
+              snprintf(b, sizeof(b), "%d %s",
+                       idx + 1, (const char *)s_mirror_shm->sub_name[idx]);
+              lm_text(g, 7, y, b);
+
+              if (s_mirror_shm->sub_len_s[idx] > 0)
+                {
+                  char t[12];
+
+                  snprintf(t, sizeof(t), "%d:%02d",
+                           s_mirror_shm->sub_len_s[idx] / 60,
+                           s_mirror_shm->sub_len_s[idx] % 60);
+                  lm_text_right(g, LM_W - 2, y, t);
+                }
+
+              /* 光标框：整行 1 px 描边，和"正在播"的三角分开表达。
+               * y 用弹簧补偿，所以框会随列表一起滑动，不会一格一格跳。 */
+              if (cursor)
+                {
+                  float fy = (float)list_y + (fsel - (float)top) * (float)row_h;
+
+                  lm_frame(g, 5, fy, (float)(LM_W - 8), (float)(row_h - 1));
+                }
+
+              (void)playing;
+            }
+        }
     }
+#endif
+}
+
+/* 子曲列表的按键。
+ *
+ * 旋钮**不在**这里处理 —— 编码器在 pump_encoder() 里被截住（播放器页上
+ * 转轮只移动光标，不切换，用户明确要求"不是说一扭就切换"）。这里只管
+ * SW：短按 = 播放光标那一项（报给宿主），长按由 LUMEN 统一处理（回主页）。
+ *
+ * 但如果长按期间转了轮子，pump_encoder() 已经把 long_fired 置上，
+ * BACK LONG 就不会发出来 —— 那时旋转是切文件，不是退出。 */
+static bool st_key(lm_page_t *p, lm_event_t e)
+{
+  status_t *s = (status_t *)p;
+
+  if (e.key == LM_KEY_OK && e.kind == LM_PRESS)
+    {
+#ifdef HAVE_MIRROR_SHM
+      if (s_mirror_shm != NULL && s->sub_n_seen > 0)
+        {
+          (void)mshm_nav_push(s_mirror_shm, MSHM_NAV_PLAY,
+                              (int16_t)s->sub_sel);
+          return true;
+        }
+#endif
+      return false;
+    }
+
+  return false;
 }
 
 static const lm_page_ops_t status_ops =
 {
-  st_enter, NULL, NULL, NULL, st_update, st_render, NULL, NULL
+  st_enter, NULL, NULL, st_key, st_update, st_render, NULL, NULL
 };
 
 /****************************************************************************
@@ -2540,19 +2691,45 @@ static void pump_encoder(void)
         {
           bool hold = (port_keys(NULL) & LM_KEYBIT(LM_KEY_ENTER)) != 0;
 
-          /* 主循环每帧都会调 pump_encoder，而 port_keys() 返回的是当前
-           * 电平，所以这里读到的"是否按住"和 LUMEN 自己判三档用的是
-           * 同一个来源。 */
+          /* 播放器页上旋钮有两种语义，**都靠"这一格发生时 SW 是不是按住"
+           * 来区分**（用户明确要求分清）：
+           *
+           *   不按住 -> 只移动子曲列表的光标，**不切曲**
+           *             （"不是说一扭就切换，只有按 SW 才会播放它"）
+           *   按住   -> 切文件（回给上位机），并**压掉长按**
+           *             （"长按状态下如果动了滚轮，就是切换文件而不是
+           *              退出这个界面"）
+           *
+           * 压长按的做法：把 LUMEN 的 long_fired 这一位置上。它是
+           * "这个键已经解析过"的标记 —— 置上之后，按住到 1200 ms 不会
+           * 再发 BACK LONG（那个全局手势会回主页），松手也不会发 OK。
+           * 所以"按住转轮切文件"整段操作不会额外触发任何导航。
+           */
           s_status.lock_file = hold ? 1 : 0;
 
-#ifdef HAVE_MIRROR_SHM
-          if (s_mirror_shm != NULL)
+          if (hold)
             {
-              (void)mshm_nav_push(s_mirror_shm,
-                                  hold ? MSHM_NAV_FILE : MSHM_NAV_SUBSONG,
-                                  (int16_t)(step > 0 ? 1 : -1));
-            }
+              s_ui.keys.long_fired |= (uint8_t)LM_KEYBIT(LM_KEY_ENTER);
+
+#ifdef HAVE_MIRROR_SHM
+              if (s_mirror_shm != NULL)
+                {
+                  (void)mshm_nav_push(s_mirror_shm, MSHM_NAV_FILE,
+                                      (int16_t)(step > 0 ? 1 : -1));
+                }
 #endif
+            }
+          else if (s_status.sub_n_seen > 0)
+            {
+              int sel = s_status.sub_sel + (step > 0 ? 1 : -1);
+
+              if (sel < 0) sel = 0;
+              if (sel >= s_status.sub_n_seen) sel = s_status.sub_n_seen - 1;
+
+              s_status.sub_sel = sel;
+              lm_spring_set(&s_status.sub_cur, (float)sel);
+            }
+
           continue;
         }
 
@@ -2565,6 +2742,10 @@ static void pump_encoder(void)
       (port_keys(NULL) & LM_KEYBIT(LM_KEY_ENTER)) == 0)
     {
       s_status.lock_file = 0;
+
+      /* 松手：把刚才为了"按住转轮"压掉的长按标记清掉，让下一次短按
+       * 能正常发出 OK PRESS（否则这个键就永久哑了）。 */
+      s_ui.keys.long_fired &= (uint8_t)~LM_KEYBIT(LM_KEY_ENTER);
     }
 }
 

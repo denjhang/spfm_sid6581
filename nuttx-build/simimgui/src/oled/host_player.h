@@ -20,6 +20,10 @@ int  host_player_subsong(void);
 /* 子曲 +1 / -1 */
 void host_player_next_subsong(int delta);
 
+/* 直接播某一个子曲（0 基）。板端子曲列表
+ * 按 SW 时走这条。 */
+void host_player_play_subsong(int subsong);
+
 /* 音频后端：0 = WinMM(waveOut)，1 = DirectSound。默认 WinMM。
  * 从设置里改，正在播放时切换会重开输出。 */
 void host_player_set_backend(int backend);

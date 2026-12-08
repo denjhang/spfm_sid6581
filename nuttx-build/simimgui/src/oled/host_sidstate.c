@@ -94,6 +94,30 @@ void host_sidstate_set_progress(int elapsed_s, int len_s)
     s_shm.len_s     = (uint16_t)(len_s > 0 ? len_s : 0);
 }
 
+/* 子曲名列表。主机（模拟器）查完 HVSC 的 STIL/Songlengths 后灌进来。
+ *
+ * 顺序必须照 mirror_shm.h 的约定：先写文本，再写 sub_n，最后 sub_seq++，
+ * 板端只认 sub_seq 变化。 */
+void host_sidstate_set_subsongs(const char *const *names,
+                                const uint16_t *len_s, int n)
+{
+    int i;
+
+    if (n > MSHM_SUB_SLOTS) n = MSHM_SUB_SLOTS;
+    if (n < 0) n = 0;
+
+    for (i = 0; i < MSHM_SUB_SLOTS; i++)
+    {
+        const char *src = (i < n && names) ? names[i] : NULL;
+        snprintf((char *)s_shm.sub_name[i], MSHM_SUB_NAME, "%s",
+                 src ? src : "");
+        s_shm.sub_len_s[i] = (i < n && len_s) ? len_s[i] : 0;
+    }
+
+    s_shm.sub_n = (uint8_t)n;
+    s_shm.sub_seq++;
+}
+
 void host_sidstate_set_time(int32_t tz_off_min)
 {
     s_shm.unix_time  = (uint32_t)time(NULL);

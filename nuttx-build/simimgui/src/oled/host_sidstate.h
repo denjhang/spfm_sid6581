@@ -29,6 +29,10 @@ void host_sidstate_set_song(const char *title, const char *dirname,
                             int subsong_cur, int subsong_n,
                             int file_cur, int file_n);
 
+/* 子曲名列表（HVSC STIL + Songlengths 查出来的）。n = 0 表示没有资料。 */
+void host_sidstate_set_subsongs(const char *const *names,
+                                const uint16_t *len_s, int n);
+
 /* 时间：模拟器里 tz_off_min 由播放面板给，秒数取 PC 当前时间 */
 void host_sidstate_set_time(int32_t tz_off_min);
 

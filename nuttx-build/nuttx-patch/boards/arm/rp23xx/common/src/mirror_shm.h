@@ -45,7 +45,7 @@
 #endif
 
 #define MSHM_MAGIC      0x4D53484Du     /* "MSHM" */
-#define MSHM_VERSION    3               /* 3 = 加 elapsed_s / len_s（进度条） */
+#define MSHM_VERSION    4               /* 4 = 加子曲名/时长列表 */
 
 #define MSHM_FRAME_BYTES  2048          /* 128 x 16 页 */
 #define MSHM_PAYLOAD_MAX  44            /* 上行报告 20..63 */
@@ -55,6 +55,8 @@
 #define MSHM_SID_REGS     32            /* $D400..$D41F 影子寄存器 */
 #define MSHM_TITLE_MAX    40
 #define MSHM_DIR_MAX      40
+#define MSHM_SUB_SLOTS    16            /* 子曲名列表最多 16 条 */
+#define MSHM_SUB_NAME     24            /* 每条名字缓存上限 */
 
 /* ---- 板 → 主机：播放器页上的旋钮/按键意图 ----
  *
@@ -65,6 +67,7 @@
  */
 #define MSHM_NAV_SUBSONG  1             /* 参数 = ±1 */
 #define MSHM_NAV_FILE     2             /* 参数 = ±1 */
+#define MSHM_NAV_PLAY     3             /* 参数 = 子曲下标（0 基）：SW 确认选中项 */
 
 /* 主机 -> 板端 ui_req 的取值 */
 #define MSHM_UI_REQ_PLAYER 1            /* 按操作逻辑走到播放器页 */
@@ -163,6 +166,20 @@ struct mshm_s
   /* 这首已经放了多少秒（进度条用）。0..300，到 300 主机就换曲。 */
   volatile uint16_t elapsed_s;
   volatile uint16_t len_s;              /* 这首的目标时长，现在恒 300 */
+
+  /* ---- 子曲名列表（主机写，板端读）----
+   *
+   * HVSC 的 STIL.txt 里有子曲名，
+   * Songlengths.md5 里有子曲时长。不是每首
+   * 都有——没有就 sub_n = 0，页面不画列表。
+   *
+   * 写入顺序：先写文本，再写 sub_n，最后 sub_seq++。
+   * 读方只看 sub_seq，所以不会读到半截的名字。
+   */
+  volatile uint32_t sub_seq;            /* 每更新一次 +1 */
+  volatile uint8_t  sub_n;              /* 有几条（0 = 没有子曲名资料） */
+  char              sub_name[MSHM_SUB_SLOTS][MSHM_SUB_NAME];
+  volatile uint16_t sub_len_s[MSHM_SUB_SLOTS];   /* 0 = 时长未知 */
 
   /* ---- 板端 SID 影子寄存器（rpfm_rxreport 顺手写，oled_ui 读）----
    *
