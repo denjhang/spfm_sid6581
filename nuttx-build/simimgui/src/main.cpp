@@ -117,37 +117,41 @@ static void RenderOledWindow() {
     // ---- Right pane ----
     ImGui::BeginChild("RightPane", ImVec2(0, 0), false);
 
-    float topSectionHeight = 0.f;
+    /* 舞台尺寸。
+     *
+     * 两条硬约束，按用户要求：
+     *   1. **舞台宽度必须撑满** —— 它下面的文件浏览器 / Log 和它左边缘
+     *      对齐，宽度一收，右栏下半截就错开了。
+     *   2. **画面下面不能留空** —— 容器高度必须是 128*整数倍 + 内边距。
+     *
+     * 所以高度按"宽度允许的整数倍"来定，而不是反过来。宽度给了几倍，
+     * 容器就有多高，画面刚好填满。
+     */
     float rightAvail      = ImGui::GetContentRegionAvail().y;
     float statusAreaWidth = 560;
+    float stageMaxW       = ImGui::GetContentRegionAvail().x - statusAreaWidth;
 
-    /* 上半：舞台（128x128 屏幕）+ 状态区。
+    /* 倍数取宽、高两个上限里小的那个：
+     *   宽度给 7 倍但高度只够 4 倍 → 用 4 倍，容器高度按 4 倍算，
+     *   于是画面上下**刚好填满**，不会在底部留一条空带。
      *
-     * **高度必须按"屏幕能放到几倍"反算**，不能写死。原来硬编码 350，
-     * 于是 128 点阵只能放到 2x = 256，下面空出一大片 —— 用户截图里那段
-     * 空白就是这个常量造成的。
+     * 容器宽度**始终是 stageMaxW（撑满）**，不能缩 —— 它下面的文件浏览器
+     * 和 Log 是从这里开始向下排的，宽度一收右栏下半截就错位了。屏幕在
+     * 容器里水平居中（DrawPanel 自己做的），所以看起来仍然居中。
      *
-     * 现在：先按宽度和可用高度各算一次倍数，取小的（点对点是整数倍），
-     * 再把舞台高度设成 128*倍数 + 余量。这样容器和画面刚好贴合，
-     * 320x240 的小窗到 4K 都不会留白。 */
-    ImGui::BeginGroup();
+     * 高度上限留 170 px 给下半截（文件浏览器 / 日志）。 */
+    float hLimit = rightAvail - 170.f;
+    if (hLimit < 128.f + 16.f) hLimit = 128.f + 16.f;
 
-    float stageMaxW = ImGui::GetContentRegionAvail().x - statusAreaWidth;
-    float stageW;
-    {
-        int sW = (int)((stageMaxW - 16.f) / 128.f);
-        int sH = (int)((rightAvail * 0.62f - 16.f) / 128.f);
-        int sc = sW < sH ? sW : sH;
+    int scW = (int)((stageMaxW - 16.f) / 128.f);
+    int scH = (int)((hLimit     - 16.f) / 128.f);
 
-        if (sc < 1)  sc = 1;
-        if (sc > 10) sc = 10;
+    int sc = scW < scH ? scW : scH;
+    if (sc < 1)  sc = 1;
+    if (sc > 10) sc = 10;
 
-        /* 舞台宽高都按 128*倍数 + 16 px 内边距算，容器和画面刚好贴合，
-         * 不多留一条空带。 */
-        topSectionHeight = 128.f * (float)sc + 16.f;
-        stageW           = 128.f * (float)sc + 16.f;
-        if (stageW > stageMaxW) stageW = stageMaxW;
-    }
+    float topSectionHeight = 128.f * (float)sc + 16.f;
+    float stageW           = stageMaxW;
 
     /* 舞台 = 一整块屏幕区域。
      *

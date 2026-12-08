@@ -85,13 +85,15 @@ void Update(const ImVec2 &rectMin, const ImVec2 &rectMax)
     if (io.MouseWheel != 0.f) {
         s_wheelAcc += io.MouseWheel;
 
+        /* ImGui 的 MouseWheel 正 = 滚轮往上推。直觉上"往下滚 = 往下一项"，
+         * 所以这里正负和原先相反 —— 用户实测按旧写法手感是反的。 */
         while (s_wheelAcc >= 1.f) {
             s_wheelAcc -= 1.f;
-            Step(1);            /* 下滚 = 下一项 */
+            Step(-1);           /* 上滚 = 上一项 */
         }
         while (s_wheelAcc <= -1.f) {
             s_wheelAcc += 1.f;
-            Step(-1);           /* 上滚 = 上一项 */
+            Step(1);            /* 下滚 = 下一项 */
         }
     }
 
