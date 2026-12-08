@@ -1410,8 +1410,11 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
 #ifdef HAVE_MIRROR_SHM
   if (s_mirror_shm != NULL && tot > 0)
     {
-      const int list_y  = 102;
-      const int row_h   = 6;
+      /* 行距 7 px：4x6 字体只占 6 px，多出的 1 px 就是"行间距"。
+       * 光标框画 6 px 高（y..y+5），正好框住整行字、上下各留出缝隙，
+       * **不会把字切一半**。4 行 × 7 = 28 px，从 100 到 127 刚好放下。 */
+      const int list_y  = 100;
+      const int row_h   = 7;
       const int rows    = 4;
       int       n       = (int)s_mirror_shm->sub_n;
       int       sel     = s->sub_sel;
@@ -1461,12 +1464,22 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
                 }
 
               /* 光标框：整行 1 px 描边，和"正在播"的三角分开表达。
+               *
+               * 高度必须盖满字体（6 px），并且**不能吃掉行间距** ——
+               * 原来写 row_h-1 只有 5 px，正好把 4x6 的字底下一行切掉。
+               * 现在固定 6 px（frame 的 h 参数是 5 = 6 像素高），上下各
+               * 留 0.5 px 缝，字不会被切。
+               *
                * y 用弹簧补偿，所以框会随列表一起滑动，不会一格一格跳。 */
               if (cursor)
                 {
                   float fy = (float)list_y + (fsel - (float)top) * (float)row_h;
 
-                  lm_frame(g, 5, fy, (float)(LM_W - 8), (float)(row_h - 1));
+                  /* 4x6 字体占 y..y+5（6 px）。框画 7 px 高（y..y+6），
+                   * 多出的那一行正好落在行间距上 —— 既不切字，也不贴死
+                   * 下一行。frame 的 h 参数是"右下角相对 y 的偏移"，
+                   * 所以 h=6 就是 7 像素高。 */
+                  lm_frame(g, 4, fy, (float)(LM_W - 7), 6.f);
                 }
 
               (void)playing;
