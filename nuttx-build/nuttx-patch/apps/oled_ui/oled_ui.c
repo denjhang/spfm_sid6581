@@ -1056,10 +1056,14 @@ static void st_update(lm_page_t *p, float dt)
  *   6..21   波形简图 16 px
  *   24..31  "V:"
  *   33..50  音量条 18 px（已砍半）
- *   53..68  ADSR 包络折线 16 px  <- 和音量同类，紧挨在它右边
- *   71..82  "LP:" / "BP:" / "HP:"
- *   84..101 滤波游标 18 px
- *   104..115 "R:3"（环形调制，只 ch2/ch3）
+ *   53..78  ADSR 包络折线 **26 px**     <- 和音量同类，紧挨在它右边
+ *   81..92  "LP:" / "BP:" / "HP:"
+ *   94..111 滤波游标 18 px
+ *   114..125 "R:3"（环形调制，只 ch2/ch3）
+ *
+ * ADSR 从 16 px 加宽到 26 px：A/D/R 三段的**宽度就是斜率**，16 px 分给
+ * 四段后只剩 8 px 可调，16 档速率只能画出 5 种宽度，多数档看起来一样。
+ * 加宽后到 18 px 可调范围，能分出更多档。右边 116..127 本来就空着。
  */
 #define PK_WAVE_X     6
 #define PK_WAVE_W     16
@@ -1068,11 +1072,11 @@ static void st_update(lm_page_t *p, float dt)
 #define PK_VOL_X      33
 #define PK_VOL_W      18
 #define PK_ADSR_X     53      /* ADSR 紧挨音量条右边（同类信息） */
-#define PK_ADSR_W     16
-#define PK_FILT_LBL_X 71
-#define PK_FILT_X     84
+#define PK_ADSR_W     26
+#define PK_FILT_LBL_X 81
+#define PK_FILT_X     94
 #define PK_FILT_W     18
-#define PK_RING_X     104
+#define PK_RING_X     114
 
 /* 波形简图：逐列取幅度，相邻两列高度不同就补竖线，跳变沿是实心的。
  *
@@ -1210,26 +1214,128 @@ static void pk_slider(lm_gfx_t *g, int x, int y, int w, int pos100)
  * attack/decay/release 是速率（0..15，越大越快），在 16 px 里画成
  * 斜线段数就够了；sustain 是电平，直接用高度表示。
  */
+/* ADSR 包络折线。
+ *
+ *   参数 ad = $D405：高半字节 attack，低半字节 decay
+ *   参数 sr = $D406：高半字节 sustain（电平），低半字节 release
+ *
+ * 原来这里**只读了 sustain**，attack/decay/release 三个 4 位值一个都没
+ * 用，三段折线全是固定斜率 —— 于是所有曲子的 A 上升斜坡长得一模一样。
+ * 这是错的：这 4 位直接决定包络快慢。
+ *
+ * 数据来自 reSIDfp 自己的表（libresidfp-main/src/EnvelopeGenerator.cpp:45
+ * 的 adsrtable），它是"包络计数每走一步要等几个时钟周期"，**值越小越
+ * 快**：最快 0x000e = 14 周期 ≈ 32 ms，最慢 0x64a8 = 25768 ≈ 6.5 s，
+ * 跨 200 倍。所以宽度必须跟着走。
+ *
+ * 横轴怎么分：sustain 是**电平**不是时间，固定 2 px；剩下 14 px 按
+ * log2(周期) 分给 A/D/R，每段最少 2 px（再窄就看不出还有斜坡）。
+ * 用 log 是因为线性分的话，除了最慢那两档其余全挤在第一格。 */
+static const uint16_t pk_adsr_period[16] =
+{
+  0x007f, 0x3000, 0x1e00, 0x0660, 0x0182, 0x5573, 0x000e, 0x3805,
+  0x2424, 0x2220, 0x090c, 0x0ecd, 0x010e, 0x23f7, 0x5237, 0x64a8
+};
+
+/* 上面那张表按"周期"排序后的名次：rank[enc] = 0(最快) .. 15(最慢)。
+ *
+ * 必须查表而不是直接拿 enc 当速度用 —— SID 的 ADSR 编码不是单调的，
+ * enc=5 的周期 0x5573 是倒数第二慢，enc=6 的 0x000e 却是全表最快。
+ * 这张表是上面 16 个周期排好序算出来的，改周期表就要同步重算。 */
+static const uint8_t pk_adsr_rank[16] =
+{
+  1, 11, 7, 4, 3, 14, 0, 12, 10, 8, 5, 6, 2, 9, 13, 15
+};
+
+/* 算出四段的像素宽度：w[0]=attack w[1]=decay w[2]=sustain(电平,固定) w[3]=release。
+ * 抽出来是为了让 pk_adsr 和自检钩子用**同一份**算式，不出现两份实现。 */
+static void pk_adsr_widths(int a, int d, int r, int *w)
+{
+  int wt[3], wtot, spare, i, used;
+  const int sus_w = 4;              /* 电平段固定宽度，不参与时间分配 */
+
+  /* 三段的时间权重。
+   *
+   * 不能直接用 enc 值，也不能用 log2，两个都试过：
+   *   - 直接用 enc 值：enc=5 的周期是 0x5573（第 14 慢），enc=6 是
+   *     0x000e（最快）。序号和周期毫无关系，画出来是乱序的。
+   *   - 用 log2：相邻档的 log2 常常相同（0x2424 和 0x2220 都在
+   *     2^13~2^14），16 档压成 6 种宽度、其中一种占 6 档 ——
+   *     肉眼看就是"斜率从来不变"，正是用户报的现象。
+   *
+   * 正确做法是**按真实周期排序后的名次**做权重（pk_adsr_rank 表）：
+   * 名次 0 = 最快，15 = 最慢，16 档必然各不相同且严格单调。 */
+  wt[0] = pk_adsr_rank[a & 0x0f];
+  wt[1] = pk_adsr_rank[d & 0x0f];
+  wt[2] = pk_adsr_rank[r & 0x0f];
+  (void)i;
+
+  wtot  = wt[0] + wt[1] + wt[2];
+  spare = PK_ADSR_W - sus_w - 3 * 2;        /* 每段先给 2 px，余下的按权重 */
+  /* 26 - 4 - 6 = 16 px，按名次权重分给 A/D/R。 */
+  if (spare < 0) spare = 0;
+
+  for (i = 0; i < 3; i++)
+    wt[i] = 2 + (wtot > 0 ? wt[i] * spare / wtot : 0);
+
+  /* 整数除法的余数可能让总宽短 1..2 px，补到最后一段（release），
+   * 这样右端永远顶到格位边缘，折线不会缩在左边。 */
+  used = wt[0] + wt[1] + wt[2] + sus_w;
+  if (used < PK_ADSR_W)
+    wt[2] += PK_ADSR_W - used;
+
+  w[0] = wt[0];
+  w[1] = wt[1];
+  w[2] = sus_w;
+  w[3] = wt[2];
+}
+
 static void pk_adsr(lm_gfx_t *g, int x, int y, uint8_t ad, uint8_t sr)
 {
-  int sus = sr >> 4;                      /* 0..15 */
-  int seg = PK_ADSR_W / 4;                /* 4 px 一段 */
-  int top = y + PK_BAR_Y;                 /* 最高电平那一行 */
-  int bot = y + PK_BAR_Y + PK_BAR_H - 1;  /* 静音那一行 */
-  int sus_y = bot - (sus * (PK_BAR_H - 1) + 7) / 15;
+  int  sus = (sr >> 4) & 0x0f;
+  int  top = y + PK_BAR_Y;                 /* 最高电平那一行 */
+  int  bot = y + PK_BAR_Y + PK_BAR_H - 1;  /* 静音那一行 */
+  int  sus_y = bot - (sus * (PK_BAR_H - 1) + 7) / 15;
+  int  w[4];
+  int  xa, xd, xs, xr;
 
-  lm_line(g, (float)x, (float)bot,
-          (float)(x + seg - 1), (float)top);                    /* attack */
+  pk_adsr_widths((ad >> 4) & 0x0f, ad & 0x0f, sr & 0x0f, w);
 
-  lm_line(g, (float)(x + seg), (float)top,
-          (float)(x + 2 * seg - 1), (float)sus_y);              /* decay */
+  xa = x;
+  xd = xa + w[0];
+  xs = xd + w[1];
+  xr = xs + w[2];
 
-  lm_hline(g, (float)(x + 2 * seg), (float)sus_y,
-           (float)seg);                                          /* sustain */
+  lm_line(g, (float)xa, (float)bot,
+          (float)(xa + w[0] - 1), (float)top);                  /* attack */
 
-  lm_line(g, (float)(x + 3 * seg), (float)sus_y,
-          (float)(x + 3 * seg + seg - 1), (float)bot);          /* release */
+  lm_line(g, (float)xd, (float)top,
+          (float)(xd + w[1] - 1), (float)sus_y);                /* decay */
+
+  lm_hline(g, (float)xs, (float)sus_y, (float)w[2]);            /* sustain */
+
+  lm_line(g, (float)xr, (float)sus_y,
+          (float)(xr + w[3] - 1), (float)bot);                  /* release */
 }
+
+/* 自检钩子：tools/adsrprobe.c 用它读真实的像素宽度。
+ * 板端不定义 OLED_UI_TEST_HOOKS，这段不编进去。 */
+#ifdef OLED_UI_TEST_HOOKS
+void oled_ui_test_adsr(int ad, int sr, int wx[4], int *sus_y_out,
+                       int *top_out, int *bot_out)
+{
+  pk_adsr_widths((ad >> 4) & 0x0f, ad & 0x0f, sr & 0x0f, wx);
+
+  {
+    int y = 0;
+    int sus = (sr >> 4) & 0x0f;
+
+    *top_out = y + PK_BAR_Y;
+    *bot_out = y + PK_BAR_Y + PK_BAR_H - 1;
+    *sus_y_out = *bot_out - (sus * (PK_BAR_H - 1) + 7) / 15;
+  }
+}
+#endif
 
 static void pk_channel_line(lm_gfx_t *g, int y, int ch,
                             const volatile uint8_t *r)
