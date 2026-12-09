@@ -1395,18 +1395,35 @@ static void pk_channel_line(lm_gfx_t *g, int y, int ch,
   }
   pk_slider(g, PK_FILT_X, y, PK_FILT_W, routed ? cut : -1);
 
-  /* 环形调制：$D4x4 bit2 = 本路三角波被上一路调制。
-   * 用 "R:3" 表示（R = ring，3 = 被哪一路拖）。只 ch2/ch3 有上一路。 */
-  if (ch > 1 && (ctrl & 0x04))
-    {
-      char ring[4];
+  /* 环形调制：$D4x4 bit2 = 本路三角波的最高位被上一路的最高位 XOR。
+   *
+   * "R:" 常驻 —— 不亮的时候也要有个位置标记，不然用户不知道这一格是
+   * 干嘛的。**只在打开时才补上通道号**，所以：
+   *     关： R:
+   *     开： R:3   （ch1 取 ch3，ch2 取 ch1，ch3 取 ch2）
+   *
+   * 上一路的取法照 reSIDfp 的接线（libresidfp-main/src/SID.cpp:161）：
+   *     voice[0].setOtherVoices(voice[2], ...)   -> ch1 的 prev 是 ch3
+   *     voice[1].setOtherVoices(voice[0], ...)   -> ch2 的 prev 是 ch1
+   *     voice[2].setOtherVoices(voice[1], ...)   -> ch3 的 prev 是 ch2
+   * 所以是环形而不是链形 —— 原来写死 ch > 1，漏掉了 ch1 也能开环形
+   * 调制（它被 ch3 调制）。 */
+  {
+    char ring[4];
+    int  src = (ch == 1) ? 3 : (ch - 1);
 
-      ring[0] = 'R';
-      ring[1] = ':';
-      ring[2] = (char)('0' + ((ch - 1) % 10));
-      ring[3] = '\0';
-      lm_text(g, PK_RING_X, y, ring);
-    }
+    ring[0] = 'R';
+    ring[1] = ':';
+    ring[2] = '\0';
+    ring[3] = '\0';
+
+    if (ctrl & 0x04)
+      {
+        ring[2] = (char)('0' + (src % 10));
+      }
+
+    lm_text(g, PK_RING_X, y, ring);
+  }
 }
 
 static void st_render(lm_page_t *p, lm_gfx_t *g)
