@@ -44,6 +44,8 @@ int    host_engine_ended(void)   { return 0; }
 int    host_engine_pal(void)     { return 1; }
 double host_engine_frame_ms(void) { return 19.6; }
 const char *host_engine_md5(void) { return ""; }
+int host_engine_model(void)        { return -1; }
+int host_engine_header_model(void) { return -1; }
 
 /* ---------------- 音频（什么都不做）---------------- */
 
@@ -62,6 +64,12 @@ void host_sidstate_set_subsongs(const char *const *names, const uint16_t *lens, 
 { (void)names; (void)lens; (void)n; }
 
 void host_sidstate_set_progress(int el, int len) { (void)el; (void)len; }
+
+void host_sidstate_set_tune_info(int model, int format, int speed)
+{ (void)model; (void)format; (void)speed; }
+
+void host_sidstate_set_file_list(const char *const *names, int n)
+{ (void)names; (void)n; }
 void host_sidstate_set_time(int tz) { (void)tz; }
 void host_sidstate_clear_regs(void) { }
 int  host_sidstate_nav_pop(uint8_t *op, int16_t *arg)

@@ -895,6 +895,18 @@ typedef struct
   lm_marquee_t sub_mq[ST_SUB_ROWS];
   int          sub_mq_idx[ST_SUB_ROWS];
   char         sub_mq_txt[ST_SUB_ROWS][MSHM_SUB_NAME + 1];
+
+  /* ---- 文件列表模式 ----
+   *
+   * 长按 SW 0.5..1.5 s 松手 = 在"子曲列表"和"文件列表"之间切换。
+   * 两个列表共用同一块屏幕区域和同一套滚动/光标/跑马灯逻辑，
+   * 只换数据源，所以下面这些状态是平行的第二份。 */
+  int          list_mode;      /* 0 = 子曲，1 = 文件 */
+  int          file_sel;       /* 文件列表光标（0 基） */
+  lm_spring_t  file_cur;       /* 文件列表光标的 y（行号单位） */
+  int          file_n_seen;    /* 上次看到的 file_list_n */
+  int          fq_idx[ST_SUB_ROWS];
+  char         fq_txt[ST_SUB_ROWS][MSHM_SUB_NAME + 1];
 } status_t;
 
 static status_t s_status;
@@ -973,6 +985,20 @@ static void st_enter(lm_page_t *p)
       }
   }
 
+  s->list_mode    = 0;
+  s->file_sel     = 0;
+  s->file_n_seen  = -1;
+  lm_spring_init(&s->file_cur, LM_MOTION_SNAPPY, 0.f, 6.f);
+  {
+    int i;
+
+    for (i = 0; i < ST_SUB_ROWS; i++)
+      {
+        s->fq_idx[i]   = -1;
+        s->fq_txt[i][0] = ' ';
+      }
+  }
+
   /* 强制下一次 refresh 重设文字 */
   s_st_title_seq = 0xFFFFFFFFu;
 
@@ -1017,10 +1043,28 @@ static void st_update(lm_page_t *p, float dt)
 
       if (s->sub_sel >= n) s->sub_sel = n > 0 ? n - 1 : 0;
       if (s->sub_sel < 0)  s->sub_sel = 0;
+
+      /* 文件列表：正在播的那一首变了就跟过去（换文件时由宿主写
+       * file_cur），同时把光标夹回范围。 */
+      {
+        int fn = (int)s_mirror_shm->file_list_n;
+        int fc = (int)s_mirror_shm->file_cur - 1;
+
+        if (fn != s->file_n_seen)
+          {
+            s->file_n_seen = fn;
+            s->file_sel = (fc >= 0 && fc < fn) ? fc : 0;
+            lm_spring_snap(&s->file_cur, (float)s->file_sel);
+          }
+
+        if (s->file_sel >= fn) s->file_sel = fn > 0 ? fn - 1 : 0;
+        if (s->file_sel < 0)   s->file_sel = 0;
+      }
     }
 #endif
 
   lm_spring_update(&s->sub_cur, dt);
+  lm_spring_update(&s->file_cur, dt);
 
   {
     int i;
@@ -1247,6 +1291,34 @@ static const uint8_t pk_adsr_rank[16] =
   1, 11, 7, 4, 3, 14, 0, 12, 10, 8, 5, 6, 2, 9, 13, 15
 };
 
+/* 播放器页顶部那一行：型号 / 格式 / 中断源。
+ *
+ *   0 号参数 model  ：0 = MOS6581，1 = MOS8580，其它 = "MOS ?"
+ *   1 号参数 format ：0 = PSID，1 = RSID，其它 = 不显示
+ *   2 号参数 speed  ：0 = VBI，1 = CIA，其它 = 不显示
+ *
+ * 抽成函数是为了让自检钩子能用**同一份**拼装逻辑，不出现两份实现。 */
+static void pk_tune_line(int model, int format, int speed,
+                         char *out, size_t cap)
+{
+  const char *mdl = (model == 1) ? "MOS8580"
+                  : (model == 0) ? "MOS6581"
+                                 : "MOS ?";
+  const char *fmt = (format == 1) ? "RSID"
+                  : (format == 0) ? "PSID"
+                                  : "";
+  const char *spd = (speed == 1) ? "CIA"
+                  : (speed == 0) ? "VBI"
+                                 : "";
+  int n = 0;
+
+  n += snprintf(out + n, cap - (size_t)n, "%s", mdl);
+  if (fmt[0] != ' ' && n < (int)cap)
+    n += snprintf(out + n, cap - (size_t)n, " %s", fmt);
+  if (spd[0] != ' ' && n < (int)cap)
+    n += snprintf(out + n, cap - (size_t)n, " %s", spd);
+}
+
 /* 算出四段的像素宽度：w[0]=attack w[1]=decay w[2]=sustain(电平,固定) w[3]=release。
  * 抽出来是为了让 pk_adsr 和自检钩子用**同一份**算式，不出现两份实现。 */
 static void pk_adsr_widths(int a, int d, int r, int *w)
@@ -1321,6 +1393,13 @@ static void pk_adsr(lm_gfx_t *g, int x, int y, uint8_t ad, uint8_t sr)
 /* 自检钩子：tools/adsrprobe.c 用它读真实的像素宽度。
  * 板端不定义 OLED_UI_TEST_HOOKS，这段不编进去。 */
 #ifdef OLED_UI_TEST_HOOKS
+/* 自检钩子：顶部那行"型号 格式 中断源"的拼装。 */
+void oled_ui_test_tune_line(int model, int format, int speed,
+                            char *out, int cap)
+{
+  pk_tune_line(model, format, speed, out, (size_t)cap);
+}
+
 void oled_ui_test_adsr(int ad, int sr, int wx[4], int *sus_y_out,
                        int *top_out, int *bot_out)
 {
@@ -1435,7 +1514,6 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
   int   have = 0;
   int   elapsed = 0, len = 300;
   int   cur = 0, tot = 0, fcur = 0, ftot = 0;
-  const char *dir = "sid/games";
 
   status_bar(p->ui, g, 0);
   lm_dotted_hline(g, 0, 8, LM_W, 2);
@@ -1464,11 +1542,6 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
       tot  = (int)s_mirror_shm->subsong_n;
       fcur = (int)s_mirror_shm->file_cur;
       ftot = (int)s_mirror_shm->file_n;
-
-      if (s_mirror_shm->dirname[0] != '\0')
-        {
-          dir = (const char *)s_mirror_shm->dirname;
-        }
 
       /* 三行通道参数 + 三行钢琴，交替排列 */
       pk_channel_line(g, 19, 1, r);
@@ -1529,9 +1602,34 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
       }
   }
 
-  /* ---- 底部两行 ---- */
+  /* ---- 底部两行 ----
+   *
+   * y=84 这一行原来是目录名（"sid/games"），用户说"没啥用"。换成本曲
+   * 真正有信息量的三件事：
+   *
+   *     MOS6581 PSID VBI
+   *     ^型号   ^格式 ^中断源
+   *
+   * 型号来自 .sid 文件头（HVSC 61157 首里 25542 首是 8580，写"6581"
+   * 的地方必须是真读出来的，不是兜底值）；格式 PSID/RSID；中断源
+   * VBI（垂直回扫，每帧一次）/ CIA（CIA1 定时器，可以更快）。
+   */
   lm_font(g, LM_FONT_TINY);
-  lm_text(g, PK_X0, 84, dir);
+  {
+    char line[32];
+    int  m = -1, f = -1, sp = -1;
+
+#ifdef HAVE_MIRROR_SHM
+    if (s_mirror_shm != NULL)
+      {
+        m  = (int)s_mirror_shm->sid_model;
+        f  = (int)s_mirror_shm->tune_format;
+        sp = (int)s_mirror_shm->tune_speed;
+      }
+#endif
+    pk_tune_line(m, f, sp, line, sizeof(line));
+    lm_text(g, PK_X0, 84, line);
+  }
 
   {
     char b[32];
@@ -1557,18 +1655,18 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
       }
   }
 
-  /* ---- 子曲名列表 ----
+  /* ---- 列表：子曲 / 文件（长按 SW 切换）----
    *
-   * 放在 "subsong x/y" 下面。用户要求：
-   *   - 有子曲名才画（没有资料就保持现在的样子，不画空列表）
-   *   - **正在播放的那一项**用三角形指向它
-   *   - **光标**（转轮选中的待播项）用方框圈住
+   * 用户要求：
+   *   - 子曲有名字才画，**正在播放的那一项**用三角形指向它
+   *   - **光标**（转轮选中的待播项）用方框圈住，转过一格整列"滑"过去
+   *   - **只滚动名称**，编号和时长原地不动
+   *   - 长按 SW 0.5..1.5 s 松手 -> 这个位置换成**文件列表**
    *
-   * 4 行可见、6 px 行距，光标移动时整个窗口跟着滚。光标位置走弹簧，
-   * 所以转过一格是"滑"过去的，不是"跳"过去的。
+   * 两个列表共用同一块区域和同一套滚动/光标/跑马灯，只换数据源。
    */
 #ifdef HAVE_MIRROR_SHM
-  if (s_mirror_shm != NULL && tot > 0)
+  if (s_mirror_shm != NULL)
     {
       /* 行距 7 px，4 行 = 28 px。起点定在 **99 而不是 100**：
        * 4x6 字体画在 y 上时点亮 y+1..y+6，于是 99 起每行前面都有 1 条
@@ -1576,21 +1674,24 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
        * 还多出 127 这一条空白行。四条空白行刚好够画光标框的上下横线，
        * 一个字形像素都不盖。起点用 100 的话最后一行下面没有空白行，
        * 底边只能切字。 */
-      const int list_y  = 99;
-      const int row_h   = 7;
-      const int rows    = 4;
-      int       n       = (int)s_mirror_shm->sub_n;
-      int       sel     = s->sub_sel;
-      int       playing = cur - 1;
-      int       top;
-      int       i;
+      const int list_y = 99;
+      const int row_h  = 7;
+      const int rows   = ST_SUB_ROWS;
+
+      int   file_mode = (s->list_mode != 0);
+      int   n         = file_mode ? (int)s_mirror_shm->file_list_n
+                                  : (int)s_mirror_shm->sub_n;
+      int   sel       = file_mode ? s->file_sel : s->sub_sel;
+      int   playing   = file_mode ? ((int)s_mirror_shm->file_cur - 1)
+                                  : (cur - 1);
+      float fsel      = file_mode ? s->file_cur.value : s->sub_cur.value;
+      int   top;
+      int   i;
 
       if (n > 0)
         {
           /* 窗口顶部跟着**弹簧值**走，不跟 sel —— 这样转过一格是整个
            * 列表"滑"过去、光标框也跟着连续移动，不是瞬跳。 */
-          float fsel = s->sub_cur.value;
-
           top = (int)(fsel - (float)(rows / 2) + 0.5f);
           if (top + rows > n) top = n - rows;
           if (top < 0) top = 0;
@@ -1602,7 +1703,7 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
               /* 三块各自独立：
                *   - 编号：固定左对齐，永远不滚
                *   - 名字：宽度不够就自动跑马灯滚动
-               *   - 时长：固定右对齐，永远不滚
+               *   - 时长：固定右对齐，永远不滚（文件列表没有时长）
                * 用户原话"只滚动名称，不滚动编号和曲目时长"。 */
               int  idx = top + i;
               int  y   = list_y + i * row_h;
@@ -1613,7 +1714,15 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
               int  name_w;
               int  cursor = (idx == sel);
               int  currow = (idx == playing);
-              const char *nm = (const char *)s_mirror_shm->sub_name[idx];
+              const char *nm = file_mode
+                                 ? (const char *)s_mirror_shm->file_name[idx]
+                                 : (const char *)s_mirror_shm->sub_name[idx];
+              /* 跑马灯状态两个模式各一份？**共用一份**：切模式时下一帧
+               * 名字就全变了，sub_mq 会被 lm_marquee_set() 重设，不会
+               * 出现"文件列表沿用子曲滚动位置"的错觉。 */
+              lm_marquee_t *m = &s->sub_mq[i];
+              int  *mq_idx   = file_mode ? &s->fq_idx[i] : &s->sub_mq_idx[i];
+              char *mq_txt   = file_mode ? s->fq_txt[i] : s->sub_mq_txt[i];
 
               /* 正在播：左侧实心三角（4x5） */
               if (currow)
@@ -1626,8 +1735,8 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
               lm_text(g, 7, y, num);
               name_x += lm_text_w(g, num);
 
-              dur[0] = '\0';
-              if (s_mirror_shm->sub_len_s[idx] > 0)
+              dur[0] = ' ';
+              if (!file_mode && s_mirror_shm->sub_len_s[idx] > 0)
                 {
                   snprintf(dur, sizeof(dur), "%d:%02d",
                            s_mirror_shm->sub_len_s[idx] / 60,
@@ -1639,20 +1748,16 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
               name_w = (LM_W - 2 - dur_w) - name_x;
               if (name_w < 8) name_w = 8;
 
-              if (nm[0] != '\0')
+              if (nm[0] != ' ')
                 {
-                  lm_marquee_t *m = &s->sub_mq[i];
-
                   /* 文字变了才重设（lm_marquee_set 会把 t 归零，每帧调
                    * 一次就永远不滚）。**必须比内容，不能只比行号** ——
                    * 换文件时行号一样、名字全变了。 */
-                  if (s->sub_mq_idx[i] != idx ||
-                      strcmp(s->sub_mq_txt[i], nm) != 0)
+                  if (*mq_idx != idx || strcmp(mq_txt, nm) != 0)
                     {
-                      s->sub_mq_idx[i] = idx;
-                      snprintf(s->sub_mq_txt[i], sizeof(s->sub_mq_txt[i]),
-                               "%s", nm);
-                      lm_marquee_set(m, s->sub_mq_txt[i]);
+                      *mq_idx = idx;
+                      snprintf(mq_txt, MSHM_SUB_NAME + 1, "%s", nm);
+                      lm_marquee_set(m, mq_txt);
                     }
 
                   m->width = (float)name_w;
@@ -1660,7 +1765,7 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
                   lm_font(g, LM_FONT_TINY);   /* marquee 会改字体，复位 */
                 }
 
-              if (dur[0] != '\0')
+              if (dur[0] != ' ')
                 {
                   lm_text_right(g, LM_W - 2, y, dur);
                 }
@@ -1670,14 +1775,9 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
                * **两条横线一律落在空白行上，绝不压选中项自己的像素。**
                *
                * 数字是量出来的（tools/glyphrows.c 逐像素打点），不是猜的：
-               * 4x6 字体 pos-top 画在 y 上时，字形占 y+1..y+6（g/j/p/y 的
-               * 下伸部到 y+6），y 与 y+7 是空行；lm_frame 的两条横线在
-               * y 和 y+h-1。所以框必须 y..y+7，即 h=8 ——
-               *   h=6（旧版）横线压 y+5，切字
-               *   h=7        横线压 y+6，切下伸部
-               *   h=8        横线落在 y 与 y+7，一个字形像素都不碰
-               * 用户原话："宁愿让候选框遮盖其他行的像素，也不要遮盖当前
-               * 选中的像素"。y+7 是下一行的空白首行，盖的也是空行。 */
+               * 4x6 字体 pos-top 画在 y 上时字形占 y+1..y+6，y 与 y+7 是
+               * 空行；lm_frame 的两条横线在 y 和 y+h-1。所以框必须
+               * y..y+7，即 h=8。 */
               if (cursor)
                 {
                   float fy = (float)list_y + (fsel - (float)top) * (float)row_h;
@@ -1690,9 +1790,7 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
 
                   /* **竖线必须避开文字**：时长是 lm_text_right(LM_W-2)，
                    * 最后一个点亮的列是 125。框从 x=3 起、宽 LM_W-4，
-                   * 右竖线落在 3+124-1 = 126 —— 正好在 125 右边一格，
-                   * 一个字形像素都不碰。原来 x=4/宽 LM_W-7 的右竖线在
-                   * x=124，正好切时长最后 2 个字符。 */
+                   * 右竖线落在 x=126 —— 正好在 125 右边一格。 */
                   lm_frame(g, 3, fy, (float)(LM_W - 4), fh);
                 }
 
@@ -1715,17 +1813,47 @@ static bool st_key(lm_page_t *p, lm_event_t e)
 {
   status_t *s = (status_t *)p;
 
+  /* 短按 SW（< 500 ms）= 播放/打开光标那一项。
+   *
+   * 子曲模式 -> MSHM_NAV_PLAY，让宿主切到这一首子曲。
+   * 文件模式 -> MSHM_NAV_FILE **带绝对值**，宿主直接跳到那一首。
+   *             （跳文件和"上一首/下一首"是两个 op，不能混用：
+   *              按住转轮发的是 ±1，这里发的是下标。） */
   if (e.key == LM_KEY_OK && e.kind == LM_PRESS)
     {
 #ifdef HAVE_MIRROR_SHM
-      if (s_mirror_shm != NULL && s->sub_n_seen > 0)
+      if (s_mirror_shm != NULL)
         {
-          (void)mshm_nav_push(s_mirror_shm, MSHM_NAV_PLAY,
-                              (int16_t)s->sub_sel);
-          return true;
+          if (s->list_mode != 0)
+            {
+              if (s->file_n_seen > 0)
+                {
+                  (void)mshm_nav_push(s_mirror_shm, MSHM_NAV_FILE_AT,
+                                      (int16_t)s->file_sel);
+                  return true;
+                }
+            }
+          else if (s->sub_n_seen > 0)
+            {
+              (void)mshm_nav_push(s_mirror_shm, MSHM_NAV_PLAY,
+                                  (int16_t)s->sub_sel);
+              return true;
+            }
         }
 #endif
       return false;
+    }
+
+  /* 长按 SW 500..1500 ms 松手 = BACK PRESS。在播放器页上它的含义是
+   * **切换列表**，而不是退出页面 —— 用户明确要求"0.5s 到 1s 内是
+   * 切换 sub 列表为文件列表"。
+   *
+   * 1.5 s 以上是 BACK LONG，由 LUMEN 的全局手势直接回主页，不会走到
+   * 这里（dispatch 的第 2 步先吃掉了）。 */
+  if (e.key == LM_KEY_BACK && e.kind == LM_PRESS)
+    {
+      s->list_mode = !s->list_mode;
+      return true;
     }
 
   return false;
@@ -2948,6 +3076,21 @@ static void pump_encoder(void)
                                       (int16_t)(step > 0 ? 1 : -1));
                 }
 #endif
+            }
+          else if (s_status.list_mode != 0)
+            {
+              /* 文件列表：转轮移文件光标（同样**不立刻切曲**）。 */
+              if (s_status.file_n_seen > 0)
+                {
+                  int sel = s_status.file_sel + (step > 0 ? 1 : -1);
+
+                  if (sel < 0) sel = 0;
+                  if (sel >= s_status.file_n_seen)
+                    sel = s_status.file_n_seen - 1;
+
+                  s_status.file_sel = sel;
+                  lm_spring_set(&s_status.file_cur, (float)sel);
+                }
             }
           else if (s_status.sub_n_seen > 0)
             {

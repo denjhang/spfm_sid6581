@@ -45,7 +45,7 @@
 #endif
 
 #define MSHM_MAGIC      0x4D53484Du     /* "MSHM" */
-#define MSHM_VERSION    5               /* 5 = 子曲名缓冲 24 -> 64 字节 */
+#define MSHM_VERSION    6               /* 6 = 加文件列表 + 格式/模型/中断源 */
 
 #define MSHM_FRAME_BYTES  2048          /* 128 x 16 页 */
 #define MSHM_PAYLOAD_MAX  44            /* 上行报告 20..63 */
@@ -56,6 +56,7 @@
 #define MSHM_TITLE_MAX    40
 #define MSHM_DIR_MAX      40
 #define MSHM_SUB_SLOTS    16            /* 子曲名列表最多 16 条 */
+#define MSHM_FILE_SLOTS   64            /* 文件列表最多 64 首（目录里扫出来的） */
 #define MSHM_SUB_NAME     64            /* 每条名字缓存上限（HVSC 最长 81 字符，
                                          * 截到这个长度还能留出滚动空间） */
 
@@ -69,6 +70,7 @@
 #define MSHM_NAV_SUBSONG  1             /* 参数 = ±1 */
 #define MSHM_NAV_FILE     2             /* 参数 = ±1 */
 #define MSHM_NAV_PLAY     3             /* 参数 = 子曲下标（0 基）：SW 确认选中项 */
+#define MSHM_NAV_FILE_AT  4             /* 参数 = 文件下标（0 基）：文件列表里 SW 确认 */
 
 /* 主机 -> 板端 ui_req 的取值 */
 #define MSHM_UI_REQ_PLAYER 1            /* 按操作逻辑走到播放器页 */
@@ -168,6 +170,19 @@ struct mshm_s
   volatile uint16_t elapsed_s;
   volatile uint16_t len_s;              /* 这首的目标时长，现在恒 300 */
 
+  /* ---- 文件本身的属性（播放器页顶部那一行）----
+   *
+   * 原来那一行显示的是目录名（"sid/games"），信息量为零 —— 用户点名要
+   * 换成"型号 / 格式 / 中断源"三件真正有意义的事。
+   *
+   *   model  0 = MOS6581，1 = MOS8580，-1 = 文件头没写
+   *   format 0 = PSID，1 = RSID，-1 = 其它
+   *   speed  0 = VBI（垂直回扫，50/60 Hz），1 = CIA 定时器
+   */
+  volatile int8_t   sid_model;
+  volatile int8_t   tune_format;
+  volatile int8_t   tune_speed;
+
   /* ---- 子曲名列表（主机写，板端读）----
    *
    * HVSC 的 STIL.txt 里有子曲名，
@@ -181,6 +196,17 @@ struct mshm_s
   volatile uint8_t  sub_n;              /* 有几条（0 = 没有子曲名资料） */
   char              sub_name[MSHM_SUB_SLOTS][MSHM_SUB_NAME];
   volatile uint16_t sub_len_s[MSHM_SUB_SLOTS];   /* 0 = 时长未知 */
+
+  /* ---- 文件列表（和子曲列表同一套 UI，长按 SW 切换）----
+   *
+   * 用户要求"长按 SW 0.5~1 s 把子曲列表切成文件列表"。文件列表没有时长，
+   * 只有文件名（去掉 .sid 后缀）。
+   *
+   * 同样：先写文本，再写 file_n，最后 file_seq++。
+   */
+  volatile uint32_t file_seq;
+  volatile uint8_t  file_list_n;
+  char              file_name[MSHM_FILE_SLOTS][MSHM_SUB_NAME];
 
   /* ---- 板端 SID 影子寄存器（rpfm_rxreport 顺手写，oled_ui 读）----
    *

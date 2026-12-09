@@ -29,6 +29,15 @@ void host_sidstate_set_song(const char *title, const char *dirname,
                             int subsong_cur, int subsong_n,
                             int file_cur, int file_n);
 
+/* 曲目本身的属性，显示在播放器页顶部那一行：
+ *   model  0=MOS6581 1=MOS8580 -1=文件头没写
+ *   format 0=PSID 1=RSID -1=未知
+ *   speed  0=VBI 1=CIA -1=未知 */
+void host_sidstate_set_tune_info(int model, int format, int speed);
+
+/* 文件列表（同目录下所有 .sid 的名字，去掉扩展名）。 */
+void host_sidstate_set_file_list(const char *const *names, int n);
+
 /* 子曲名列表（HVSC STIL + Songlengths 查出来的）。n = 0 表示没有资料。 */
 void host_sidstate_set_subsongs(const char *const *names,
                                 const uint16_t *len_s, int n);

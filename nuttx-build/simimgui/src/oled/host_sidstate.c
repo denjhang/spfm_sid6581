@@ -94,6 +94,43 @@ void host_sidstate_set_progress(int elapsed_s, int len_s)
     s_shm.len_s     = (uint16_t)(len_s > 0 ? len_s : 0);
 }
 
+/* 曲目本身的属性：型号 / 格式 / 中断源（播放器页顶部那一行）。
+ *
+ *   model  0=6581 1=8580 -1=文件头没写
+ *   format 0=PSID 1=RSID -1=其它
+ *   speed  0=VBI  1=CIA  -1=未知
+ *
+ * 写最后一步才 info_seq++，读方不会读到半截。 */
+void host_sidstate_set_tune_info(int model, int format, int speed)
+{
+    s_shm.sid_model   = (int8_t)model;
+    s_shm.tune_format = (int8_t)format;
+    s_shm.tune_speed  = (int8_t)speed;
+    s_shm.info_seq++;
+}
+
+/* 文件列表：同一个目录里扫出来的 .sid（去掉扩展名）。
+ *
+ * 顺序照 mirror_shm.h 的约定：先写文本，再写 file_list_n，最后
+ * file_seq++。 */
+void host_sidstate_set_file_list(const char *const *names, int n)
+{
+    int i;
+
+    if (n > MSHM_FILE_SLOTS) n = MSHM_FILE_SLOTS;
+    if (n < 0) n = 0;
+
+    for (i = 0; i < MSHM_FILE_SLOTS; i++)
+    {
+        const char *src = (i < n && names) ? names[i] : NULL;
+        snprintf((char *)s_shm.file_name[i], MSHM_SUB_NAME, "%s",
+                 src ? src : "");
+    }
+
+    s_shm.file_list_n = (uint8_t)n;
+    s_shm.file_seq++;
+}
+
 /* 子曲名列表。主机（模拟器）查完 HVSC 的 STIL/Songlengths 后灌进来。
  *
  * 顺序必须照 mirror_shm.h 的约定：先写文本，再写 sub_n，最后 sub_seq++，

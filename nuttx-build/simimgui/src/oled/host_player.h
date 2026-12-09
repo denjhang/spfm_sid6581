@@ -28,6 +28,9 @@ void host_player_play_subsong(int subsong);
  * 立刻生效用 —— 这两项都是初始化参数。 */
 void host_player_reload(void);
 
+/* 文件列表里按 SW：直接跳到当前目录第 idx 首（0 基，目录扫描顺序）。 */
+void host_player_play_file_at(int idx);
+
 /* 音频后端：0 = WinMM(waveOut)，1 = DirectSound。默认 WinMM。
  * 从设置里改，正在播放时切换会重开输出。 */
 void host_player_set_backend(int backend);

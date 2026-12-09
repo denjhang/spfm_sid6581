@@ -37,6 +37,12 @@
  *   1. 先按文件头的 n_songs 建满 n 条（名字留空）
  *   2. 能查到 HVSC 元数据就用它填名字和时长（条数以文件头为准）
  */
+/* scan_dir / path_basename 的定义在后面，publish_file_list 要用。 */
+static int  scan_dir(const char *dir, char paths[][512], int cap);
+static void path_basename(const char *path, char *out, size_t cap);
+static char s_dir[512];
+static int  s_dir_n;
+
 /* 数据库里查不到时长时的兜底值（.sid 头里确实没有长度）。 */
 #define PLAY_SECONDS  300
 
@@ -192,22 +198,16 @@ static void path_basename(const char *path, char *out, size_t cap)
     snprintf(out, cap, "%s", sep ? sep + 1 : path);
 }
 
-/* scan_dir() 的定义在文件下面（它要 s_dir），这里先声明。 */
-static int scan_dir(const char *dir, char paths[][512], int cap);
-static char s_dir[512];
-
 /* 目录里有多少首 .sid、当前这首排第几。
  *
  * "file 1/1" 一直不变，用户按住 SW 转轮切了文件也看不出变化 ——
  * 所以这里真去数一次目录。scan_dir() 读的是 s_dir，host_player_open
  * 时已经填好。 */
-static int s_dir_n = -1;
-
 static int dir_count(void)
 {
     static char paths[256][512];
 
-    if (s_dir_n < 0)
+    if (s_dir_n <= 0)
         s_dir_n = scan_dir(s_dir, paths, 256);
 
     return s_dir_n > 0 ? s_dir_n : 1;
@@ -230,6 +230,73 @@ static int dir_index_of(const char *path)
         if (a && nm && strcmp(a, nm) == 0) return i + 1;
     }
     return 1;
+}
+
+/* 型号 / 格式 / 中断源 —— 播放器页顶部那一行要显示的三件事。
+ *
+ * 全部只读 .sid 文件头（sid_song_probe 不跑 6502）：
+ *   flags >> 4 & 3    0 = 没写，1 = 6581，2 = 8580，3 = 两者皆可
+ *   is_rsid           1 = RSID
+ *   speed 的对应位     0 = VBI（垂直回扫），1 = CIA 定时器
+ *                    speed == 0 表示全部子曲都走 VBI
+ *
+ * "没写"和"两者皆可"都显示成 MOS ?，因为文件真的没指定 —— 填 6581
+ * 会让人以为是从文件里读出来的。 */
+static void publish_tune_info(const char *path, int subsong)
+{
+    sid_song_info_t info;
+    int model = -1, fmt = -1, spd = -1;
+
+    memset(&info, 0, sizeof(info));
+
+    if (sid_song_probe(path, &info) == 0)
+    {
+        int bits = (info.flags >> 4) & 3;
+
+        if      (bits == 1) model = 0;
+        else if (bits == 2) model = 1;
+        else                model = -1;
+
+        fmt = info.is_rsid ? 1 : 0;
+
+        if (info.speed == 0)
+            spd = 0;                      /* 全部 VBI */
+        else if (subsong >= 0 && subsong < 32)
+            spd = ((info.speed >> subsong) & 1) ? 1 : 0;
+        else
+            spd = 0;
+    }
+
+    host_sidstate_set_tune_info(model, fmt, spd);
+}
+
+/* 文件列表：和当前这首同一个目录下的全部 .sid（去掉扩展名）。 */
+static void publish_file_list(void)
+{
+    static char  paths[256][512];
+    static char  names[MSHM_FILE_SLOTS][MSHM_SUB_NAME];
+    const char  *ptrs[MSHM_FILE_SLOTS];
+    int          n, i;
+
+    n = scan_dir(s_dir, paths, 256);
+    if (n < 0) n = 0;
+    if (n > MSHM_FILE_SLOTS) n = MSHM_FILE_SLOTS;
+
+    for (i = 0; i < n; i++)
+    {
+        char  base[64];
+        char *dot;
+
+        path_basename(paths[i], base, sizeof(base));
+        dot = strrchr(base, '.');
+        if (dot != NULL) *dot = 0;
+
+        snprintf(names[i], MSHM_SUB_NAME, "%s", base);
+        ptrs[i] = names[i];
+    }
+
+    host_sidstate_set_file_list(ptrs, n);
+    s_dir_n = n > 0 ? n : 1;
 }
 
 static void publish_song_info(const char *path, int subsong)
@@ -368,7 +435,9 @@ static void play_loop(void)
 
         s_subsong = subsong;
         publish_song_info(s_path, subsong);
+        publish_tune_info(s_path, subsong);
         publish_subsong_list(s_path);
+        publish_file_list();
         s_playing = 1;
 
         if (host_audio_open(s_backend, s_hwnd) != 0)
@@ -522,6 +591,7 @@ int host_player_open(const char *path, int subsong)
     }
 
     s_builtin_idx = -1;
+    s_dir_n = 0;                    /* 目录变了，下次 dir_count() 重扫 */
     for (int i = 0; i < BUILTIN_N; i++) {
         const char *p = strrchr(s_builtin[i], '/');
         const char *q = strrchr(s_path, '/');
@@ -610,6 +680,24 @@ void host_player_skip_file(int delta)
     s_file_reload = 1;
 }
 
+/* 文件列表里按 SW：直接跳到第 idx 首（0 基，按目录扫描顺序）。 */
+void host_player_play_file_at(int idx)
+{
+    static char paths[256][512];
+    int n;
+
+    if (idx < 0) return;
+
+    n = scan_dir(s_dir, paths, 256);
+    if (n <= 0 || idx >= n) return;
+
+    snprintf(s_path, sizeof(s_path), "%s", paths[idx]);
+    s_builtin_idx     = -1;
+    s_pending_subsong = 0;
+    s_dir_n           = n;
+    s_file_reload     = 1;
+}
+
 void host_player_play_subsong(int subsong)
 {
     if (subsong < 0) subsong = 0;
@@ -626,8 +714,10 @@ void host_player_pump_nav(void)
             host_player_next_subsong(arg);
         } else if (op == 2) {   /* MSHM_NAV_FILE：按住 SW 转轮 = 切文件 */
             host_player_skip_file(arg > 0 ? 1 : -1);
-        } else if (op == 3) {   /* MSHM_NAV_PLAY：列表里选中的那一项 */
+        } else if (op == 3) {   /* MSHM_NAV_PLAY：子曲列表选中的那一项 */
             host_player_play_subsong((int)arg);
+        } else if (op == 4) {   /* MSHM_NAV_FILE_AT：文件列表里 SW 确认 */
+            host_player_play_file_at((int)arg);
         }
     }
 }
