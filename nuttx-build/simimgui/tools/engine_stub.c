@@ -54,7 +54,11 @@ void host_audio_close(void) { }
 int  host_audio_is_open(void) { return 1; }
 int  host_audio_backend(void) { return 0; }
 
-/* ---------------- 共享内存替身 ---------------- */
+/* ---------------- 共享内存替身 ----------------
+ *
+ * 定义 ENGINES_STUB_REAL_SIDSTATE 时跳过这一段 —— 那时链接的是真的
+ * host_sidstate.c（filepanic.c 要读真结构体）。 */
+#ifndef ENGINES_STUB_REAL_SIDSTATE
 
 void host_sidstate_set_song(const char *t, const char *d, int a, int b,
                             int c, int e)
@@ -74,6 +78,8 @@ void host_sidstate_set_time(int tz) { (void)tz; }
 void host_sidstate_clear_regs(void) { }
 int  host_sidstate_nav_pop(uint8_t *op, int16_t *arg)
 { (void)op; (void)arg; return 0; }
+
+#endif /* ENGINES_STUB_REAL_SIDSTATE */
 
 /* ---------------- 元数据 ---------------- */
 

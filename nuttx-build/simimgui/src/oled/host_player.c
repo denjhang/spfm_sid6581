@@ -127,6 +127,22 @@ static void             *s_hwnd;
  * 模型是 libsidplayfp 初始化时定死的。 */
 static volatile int      s_model = -1;
 
+/* 正在播这首的两个模型值：文件头声明的 / 实际选中的。
+ *
+ * **由播放线程写、UI 线程读**，所以只能是普通 int，不能是引擎对象。
+ * 原来 UI 直接调 host_engine_header_model()，那函数解引用引擎全局指针
+ * g —— 而 g 在切文件时被播放线程 delete/new。频繁切文件时 UI 正好读到
+ * 释放后的 Engine，接着解引用里面的 SidTuneInfo* 就是 NULL，崩在
+ * OledPanel::RenderOptions()。GDB 栈：
+ *
+ *   #0 TextInputFramework.dll
+ *   #1 host_engine_header_model()
+ *   #2 OledPanel::RenderOptions()
+ *
+ * 现在改成"引擎一开好就拷成两个 int"，UI 只读这两个值，永远不碰 g。 */
+static volatile int      s_hdr_model  = -1;
+static volatile int      s_used_model = -1;
+
 /* 内置曲目表：上面这些放完了就按目录往下走。路径相对仓库根。 */
 static const char *s_builtin[] =
 {
@@ -143,8 +159,8 @@ int  host_player_get_model(void)      { return s_model; }
 
 /* 界面要看的两个值：文件头声明了什么、实际用的什么。
  * 都从引擎现取，不在这里缓存 —— 缓存就会和真实状态对不上。 */
-int host_player_header_model(void) { return host_engine_header_model(); }
-int host_player_used_model(void)   { return host_engine_model(); }
+int host_player_header_model(void) { return s_hdr_model; }
+int host_player_used_model(void)   { return s_used_model; }
 
 /* 只报一次：数据库没编进来的话能立刻看出来 */
 static int s_meta_reported;
@@ -433,6 +449,10 @@ static void play_loop(void)
                     host_meta_available() ? "ok" : "MISSING");
         }
 
+        /* 引擎已经开好，此刻读模型是安全的（同一个线程）。 */
+        s_hdr_model  = host_engine_header_model();
+        s_used_model = host_engine_model();
+
         s_subsong = subsong;
         publish_song_info(s_path, subsong);
         publish_tune_info(s_path, subsong);
@@ -533,6 +553,12 @@ static void play_loop(void)
 
         /* 顺序不能反：先停驱动线程，再销毁引擎。 */
         host_audio_close();
+
+        /* 引擎要没了，先把对外暴露的模型值清空 —— UI 线程读的是这两个
+         * int，不是引擎对象。 */
+        s_hdr_model  = -1;
+        s_used_model = -1;
+
         host_engine_close();
         host_sidstate_clear_regs();
 
