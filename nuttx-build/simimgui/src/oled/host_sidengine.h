@@ -21,9 +21,10 @@
 extern "C" {
 #endif
 
-/* 打开一首 .sid。subsong 0 基；rate 采样率；model8580 非 0 用 8580。
+/* 打开一首 .sid。subsong 0 基；rate 采样率。
+ * model: -1 = 跟随 .sid 文件头（推荐），0 = 强制 MOS6581，1 = 强制 MOS8580。
  * 返回 0 成功，-1 失败（err 里是 libsidplayfp 自己的错误串）。 */
-int host_engine_open(const char *path, int subsong, int rate, int model8580,
+int host_engine_open(const char *path, int subsong, int rate, int model,
                      char *err, size_t errlen);
 
 void host_engine_close(void);
@@ -41,6 +42,13 @@ int host_engine_ended(void);
 /* 当前曲子的 PAL/NTSC 和一帧时长，界面上显示用。 */
 int    host_engine_pal(void);
 double host_engine_frame_ms(void);
+
+/* 实际选中的 SID 模型（libsidplayfp 的 info()，不是入参）：
+ * 0 = MOS6581，1 = MOS8580，-1 = 未知。 */
+int host_engine_model(void);
+
+/* .sid 文件头自己声明的模型：0 / 1 / -1（没写）。 */
+int host_engine_header_model(void);
 
 /* 曲子的 MD5（libsidplayfp 自己算，32 个十六进制字符 + NUL）。
  * 用来查 HVSC 的 Songlengths.md5 / STIL.txt。没有曲子时返回空串。 */

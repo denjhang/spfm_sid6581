@@ -112,6 +112,15 @@ static volatile int      s_playing;
 static volatile int      s_backend = HOST_AUDIO_BACKEND_WINMM;
 static void             *s_hwnd;
 
+/* SID 芯片模型：-1 = 跟随 .sid 文件头（默认），0 = 强制 6581，
+ * 1 = 强制 8580。
+ *
+ * 为什么默认是"跟随"而不是 6581：HVSC 61157 首里 25542 首文件头写的是
+ * 8580、24574 首写 6581、725 首两者皆可、10316 首没写。一刀切强制
+ * 6581 会把这 25542 首的音色弄错。改这个只影响**下一首** ——
+ * 模型是 libsidplayfp 初始化时定死的。 */
+static volatile int      s_model = -1;
+
 /* 内置曲目表：上面这些放完了就按目录往下走。路径相对仓库根。 */
 static const char *s_builtin[] =
 {
@@ -122,6 +131,14 @@ static const char *s_builtin[] =
 #define BUILTIN_N ((int)(sizeof(s_builtin) / sizeof(s_builtin[0])))
 
 void host_player_set_backend(int backend) { s_backend = backend; }
+
+void host_player_set_model(int model) { s_model = model; }
+int  host_player_get_model(void)      { return s_model; }
+
+/* 界面要看的两个值：文件头声明了什么、实际用的什么。
+ * 都从引擎现取，不在这里缓存 —— 缓存就会和真实状态对不上。 */
+int host_player_header_model(void) { return host_engine_header_model(); }
+int host_player_used_model(void)   { return host_engine_model(); }
 
 /* 只报一次：数据库没编进来的话能立刻看出来 */
 static int s_meta_reported;
@@ -317,6 +334,13 @@ static void play_loop(void)
 {
     int subsong = (s_pending_subsong >= 0) ? s_pending_subsong : 0;
 
+    /* **必须立刻消费掉。** host_player_open() 用 s_pending_subsong 把
+     * "从第几首开始"传进来；这里读完不清，下面 100 ms 的轮询
+     * （见 while (s_run) 里的 s_pending_subsong >= 0 分支）就会把它当成
+     * "用户刚要求换子曲"，把刚打开的这首关掉重开一次 ——
+     * 用户看到的现象就是"点一次要播两遍，第一遍只有 0.2 秒"。 */
+    s_pending_subsong = -1;
+
     for (; s_run; ) {
         char err[256] = { 0 };
         int  adv_file = 0;          /* 1 = 走完最后一个子曲，换文件 */
@@ -328,7 +352,7 @@ static void play_loop(void)
             subsong = 0;
         }
 
-        if (host_engine_open(s_path, subsong, 44100, 0,
+        if (host_engine_open(s_path, subsong, 44100, s_model,
                              err, sizeof err) != 0) {
             host_sidstate_set_song("(open failed)", err, 1, 1, 1, 1);
             s_playing = 0;
@@ -542,6 +566,19 @@ void host_player_next_subsong(int delta)
  * 板端只发"意图"，真正的换曲在主机侧做 —— 因为 MVP 阶段曲库在 PC 上，
  * 板上没有曲库索引。这条和 MSHM_NAV_PLAY 的区别是：NAV_FILE 换的是
  * **文件**（并回到第 1 子曲），NAV_PLAY 换的是**同一文件内的子曲**。 */
+/* 按当前路径 + 当前子曲重开一遍（不换曲）。
+ *
+ * 换 SID 模型、换音频后端之后想立刻听到效果时用：模型和后端都是
+ * 初始化参数，只有重开才生效。 */
+void host_player_reload(void)
+{
+    if (!s_run) return;
+
+    /* 只置子曲请求就够了：内层轮询看到它就 break，外层重开一遍。
+     * **不要**动 s_file_reload —— 那条路会把 subsong 强制归零。 */
+    s_pending_subsong = (s_subsong >= 0) ? s_subsong : 0;
+}
+
 void host_player_skip_file(int delta)
 {
     static char paths[256][512];

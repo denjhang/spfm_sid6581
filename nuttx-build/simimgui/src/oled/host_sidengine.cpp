@@ -83,7 +83,7 @@ void publish_regs(Engine *e)
 } /* namespace */
 
 extern "C" int host_engine_open(const char *path, int subsong, int rate,
-                                int model8580, char *err, size_t errlen)
+                                int model, char *err, size_t errlen)
 {
     host_engine_close();
 
@@ -118,8 +118,34 @@ extern "C" int host_engine_open(const char *path, int subsong, int rate,
     cfg.frequency       = (uint_least32_t)e->rate;
     cfg.samplingMethod  = SidConfig::INTERPOLATE;
     cfg.sidEmulation    = e->builder.get();
-    cfg.defaultSidModel = model8580 ? SidConfig::MOS8580 : SidConfig::MOS6581;
-    cfg.forceSidModel   = false;
+    /* model: -1 = 跟随文件头；0 = 强制 MOS6581；1 = 强制 MOS8580。
+     *
+     * 跟随时**把文件头声明的模型真的读出来传下去**，不要写死 6581 再
+     * 指望 forceSidModel=false 让库自己覆盖 —— 那种写法看着像"传了
+     * 6581"，文件头是 UNKNOWN/ANY 时还会静默退回 6581。
+     *
+     * HVSC 61157 首里 25542 首声明 8580、725 首两者皆可、10316 首没写，
+     * 所以这条默认路径决定了六成以上曲子的音色。 */
+    {
+        int hdr = -1;                       /* 文件头声明 */
+
+        switch (e->tune->getInfo()->sidModel(0)) {
+        case SidTuneInfo::SIDMODEL_6581: hdr = 0; break;
+        case SidTuneInfo::SIDMODEL_8580: hdr = 1; break;
+        default:                         hdr = -1; break;
+        }
+
+        if (model >= 0) {
+            cfg.defaultSidModel = model ? SidConfig::MOS8580 : SidConfig::MOS6581;
+            cfg.forceSidModel   = true;     /* 用户强制，忽略文件头 */
+        } else {
+            /* 跟随：文件头写什么就是什么；没写才用 6581 兜底
+             * （6581 是 C64 原装机型，也是库里剩下的多数）。 */
+            cfg.defaultSidModel = (hdr == 1) ? SidConfig::MOS8580
+                                             : SidConfig::MOS6581;
+            cfg.forceSidModel   = false;
+        }
+    }
     /* 超过 MAX 的 power-on delay 来自时间种子，会让同一首曲子每次相位不同。
      * 钉死，保证可复现（lsfpref 也这么做）。 */
     cfg.powerOnDelay    = SidConfig::MAX_POWER_ON_DELAY;
@@ -209,6 +235,31 @@ extern "C" double host_engine_elapsed(void)
     if (!g || g->rate <= 0) return 0.0;
     /* 已送去声卡的样本数 / 采样率 = 播放位置本身。 */
     return (double)g->frames / (double)g->rate;
+}
+
+/* 实际选中的 SID 模型：0 = 6581，1 = 8580，-1 = 说不清。
+ * 取 libsidplayfp 自己的 info()，不是我们传进去的参数 —— 这样"文件头
+ * 声明的模型到底有没有被采纳"是可以直接读出来的，不用靠听。 */
+extern "C" int host_engine_model(void)
+{
+    if (!g || !g->player) return -1;
+
+    switch (g->player->info().sidModel(0)) {
+    case SidTuneInfo::SIDMODEL_6581: return 0;
+    case SidTuneInfo::SIDMODEL_8580: return 1;
+    default:                         return -1;
+    }
+}
+
+extern "C" int host_engine_header_model(void)
+{
+    if (!g || !g->tune) return -1;
+
+    switch (g->tune->getInfo()->sidModel(0)) {
+    case SidTuneInfo::SIDMODEL_6581: return 0;
+    case SidTuneInfo::SIDMODEL_8580: return 1;
+    default:                         return -1;
+    }
 }
 
 extern "C" const char *host_engine_md5(void)

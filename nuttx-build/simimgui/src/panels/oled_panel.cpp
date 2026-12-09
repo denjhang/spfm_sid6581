@@ -12,6 +12,7 @@
 #include "core/app_mode.h"
 #include "core/gui_renderer.h"
 #include "oled/host_panel.h"
+#include "oled/host_player.h"
 #include "panel_model.h"
 #include "panel_replay.h"
 #include "debug_panels.h"
@@ -285,9 +286,53 @@ void OledPanel::RenderOptions()
         int b = host_player_get_backend();
 
         ImGui::TextUnformatted("音频后端");
-        if (ImGui::RadioButton("waveOut", b == 0)) host_player_set_backend(0);
-        if (ImGui::RadioButton("DirectSound", b == 1)) host_player_set_backend(1);
-        ImGui::TextDisabled("切换后下一曲生效");
+        if (ImGui::RadioButton("waveOut", b == 0)) {
+            host_player_set_backend(0);
+            host_player_reload();
+        }
+        if (ImGui::RadioButton("DirectSound", b == 1)) {
+            host_player_set_backend(1);
+            host_player_reload();
+        }
+    }
+
+    ImGui::Spacing();
+
+    /* SID 芯片模型。和"音频后端"是两件事：
+     *   后端 = PCM 怎么送到声卡（WinMM / DirectSound）
+     *   模型 = 谁在合成 PCM（MOS6581 / MOS8580）
+     * 模型由 libsidplayfp 在 initMixer 之前定死，只能整首重开，
+     * 所以切换时顺手 reload 一次，立刻能听出差别。
+     *
+     * 默认 "-1 = 跟随文件头"：HVSC 61157 首里 25542 首声明 8580，
+     * 一刀切 6581 会把它们的音色弄错。 */
+    {
+        int m = host_player_get_model();
+
+        ImGui::TextUnformatted("SID 芯片");
+        if (ImGui::RadioButton("跟随文件头", m < 0)) {
+            host_player_set_model(-1);
+            host_player_reload();
+        }
+        if (ImGui::RadioButton("MOS6581", m == 0)) {
+            host_player_set_model(0);
+            host_player_reload();
+        }
+        if (ImGui::RadioButton("MOS8580", m == 1)) {
+            host_player_set_model(1);
+            host_player_reload();
+        }
+
+        /* 把"文件头写了什么 / 实际用了什么"直接写出来，
+         * 不然用户没法判断"跟随文件头"到底跟到了哪。 */
+        {
+            int hdr  = host_player_header_model();
+            int used = host_player_used_model();
+            const char *hn = hdr  < 0 ? "-" : hdr  ? "8580" : "6581";
+            const char *un = used < 0 ? "-" : used ? "8580" : "6581";
+
+            ImGui::TextDisabled("文件头 %s  ->  实际 %s", hn, un);
+        }
     }
 }
 
