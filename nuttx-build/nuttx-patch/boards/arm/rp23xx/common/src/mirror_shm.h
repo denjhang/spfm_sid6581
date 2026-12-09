@@ -45,14 +45,17 @@
 #endif
 
 #define MSHM_MAGIC      0x4D53484Du     /* "MSHM" */
-#define MSHM_VERSION    6               /* 6 = 加文件列表 + 格式/模型/中断源 */
+#define MSHM_VERSION    7               /* 7 = 多芯片：sid_reg 按芯片分组 */
 
 #define MSHM_FRAME_BYTES  2048          /* 128 x 16 页 */
 #define MSHM_PAYLOAD_MAX  44            /* 上行报告 20..63 */
 #define MSHM_RING_SLOTS   256           /* 环形深度：256 个 chunk ≈ 4.7 帧 */
 #define MSHM_KEY_SLOTS    32            /* 按键环：16 深度就够，取整好算 */
 #define MSHM_NAV_SLOTS    16            /* 板 → 主机：旋钮/按键意图 */
-#define MSHM_SID_REGS     32            /* $D400..$D41F 影子寄存器 */
+#define MSHM_SID_REGS     32            /* $D400..$D41F 影子寄存器（每芯片） */
+#define MSHM_SID_CHIPS     4            /* 最多几块 SID：PSID v4 支持 3 块，
+                                         * 留 4 是因为 SPFM 总线有 4 根片选
+                                         * （4 个卡槽），日后要上 4 芯片 */
 #define MSHM_TITLE_MAX    40
 #define MSHM_DIR_MAX      40
 #define MSHM_SUB_SLOTS    16            /* 子曲名列表最多 16 条 */
@@ -179,7 +182,6 @@ struct mshm_s
    *   format 0 = PSID，1 = RSID，-1 = 其它
    *   speed  0 = VBI（垂直回扫，50/60 Hz），1 = CIA 定时器
    */
-  volatile int8_t   sid_model;
   volatile int8_t   tune_format;
   volatile int8_t   tune_speed;
 
@@ -214,10 +216,26 @@ struct mshm_s
    * （一次 store）。oled_ui 用它画 88 键钢琴和 $D418 音量条，**不需要
    * 在板上重跑一遍 SID**。
    *
-   * 编址按单芯片 0x00..0x1F（本板片选恒 0，见 docs/ 的"片选是常量"）。
+   * **按芯片分组**：0 = 主芯片（$D400），1..3 = 第 2..4 块。
+   * 原来只有一份 32 字节，多芯片曲子（PSID v3/v4 的 2SID/3SID）里
+   * 第 2、3 块的寄存器会被主芯片的覆盖掉 —— 钢琴上看不到它们的音高。
+   *
+   * 板端把片选号直接当组号用（本板 `cs_select()` 恒 0，多片时才分流，
+   * 见 docs/ 的"片选是常量"）。
    */
-  volatile uint8_t  sid_reg[MSHM_SID_REGS];
+  volatile uint8_t  sid_reg[MSHM_SID_CHIPS][MSHM_SID_REGS];
   volatile uint32_t sid_reg_seq;        /* 每写一次 +1，便于判"这帧有没有变" */
+
+  /* ---- 本曲用到几块 SID（主机写，界面读）----
+   *
+   * 0 = 未知/单芯片（显示成 1x）；1..4 = 实际块数。
+   * 用户要求"多芯片显示 2xMOS6581 / 3xMOS6581"。
+   *
+   * 第 2..4 块**只在钢琴上画音高**，不画通道行/音量/滤波器 —— 屏幕只有
+   * 128 px，三行通道参数已经占满，再塞三行会把钢琴挤没。 */
+  volatile uint8_t  sid_chip_n;
+  /* 每块芯片的型号（0=6581 1=8580 -1=没写），界面按块显示。 */
+  volatile int8_t   sid_chip_model[MSHM_SID_CHIPS];
 
   /* ---- 板 → 主机：旋钮/按键意图（oled_ui 写，rpfm_sid 读）----
    *

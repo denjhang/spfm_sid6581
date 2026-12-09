@@ -47,6 +47,15 @@ double host_engine_frame_ms(void);
  * 0 = MOS6581，1 = MOS8580，-1 = 未知。 */
 int host_engine_model(void);
 
+/* 本曲用了几块 SID（installedSIDs()，含主芯片）。
+ * PSID v3 最多 2 块、v4 最多 3 块；我们的共享内存按 4 块设计。 */
+int host_engine_sid_chips(void);
+
+/* 第 chip 块芯片实际选中的 / 文件头声明的模型。
+ * 0 = MOS6581，1 = MOS8580，-1 = 未知。 */
+int host_engine_chip_model(int chip);
+int host_engine_chip_header_model(int chip);
+
 /* .sid 文件头自己声明的模型：0 / 1 / -1（没写）。 */
 int host_engine_header_model(void);
 

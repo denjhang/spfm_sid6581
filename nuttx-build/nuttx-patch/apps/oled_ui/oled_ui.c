@@ -61,6 +61,14 @@
 #  define MSHM_SUB_NAME 64
 #endif
 
+/* 芯片数上限：PSID v4 最多 3 块，SPFM 总线 4 个卡槽。 */
+#ifndef MSHM_SID_CHIPS
+#  define MSHM_SID_CHIPS 4
+#endif
+#ifndef MSHM_SID_REGS
+#  define MSHM_SID_REGS 32
+#endif
+
 /* 子曲列表一次显示几行：y=99 起、行距 7、屏底 128。 */
 #define ST_SUB_ROWS 4
 
@@ -756,11 +764,43 @@ int oled_ui_get_piano_style(void)
   return g_pk_style;
 }
 
-static void pk_draw_voice(lm_gfx_t *g, int y, int key, int gated)
+/* 一组要同时点亮的声部（跨芯片合并）。
+ *
+ * 多芯片曲子（PSID v3/v4）里第 2、3 块芯片**只在钢琴上表示音高**，
+ * 不再单独占通道行 —— 128 px 上三行通道参数已经占满。所以这里收的是
+ * "这一行该亮哪些键"的集合：同一行上 chip0/chip1/chip2 的第 N 个声部
+ * 都进来，谁在响就点亮谁。
+ */
+typedef struct
+{
+  uint16_t f[MSHM_SID_CHIPS];   /* 各芯片本声部的频率寄存器；0 = 无 */
+  int      n;                   /* 有效个数（<= MSHM_SID_CHIPS） */
+} pk_voices_t;
+
+/* 这一行要不要点亮第 k 个键。 */
+static int pk_voices_hit(const pk_voices_t *v, int k)
+{
+  int i;
+
+  for (i = 0; i < v->n; i++)
+    {
+      if (v->f[i] == 0)
+        {
+          continue;                       /* 本芯片这个声部没发声 */
+        }
+
+      if (pk_key_from_reg(v->f[i]) == k)
+        {
+          return 1;
+        }
+    }
+
+  return 0;
+}
+
+static void pk_draw_voice(lm_gfx_t *g, int y, const pk_voices_t *v)
 {
   int k;
-
-  (void)gated;
 
   /* 1) 白键 */
   for (k = 0; k < PK_KEYS; k++)
@@ -779,7 +819,7 @@ static void pk_draw_voice(lm_gfx_t *g, int y, int key, int gated)
           lm_frame(g, (float)x, (float)y, (float)PK_WHITE_W, (float)PK_H);
 
           /* 按下 = 下半内芯反色（边框不动） */
-          if (k == key)
+          if (pk_voices_hit(v, k))
             {
               lm_gfx_mode(g, LM_XOR);
               lm_box(g, (float)x + 1, (float)(y + PK_H / 2),
@@ -792,7 +832,7 @@ static void pk_draw_voice(lm_gfx_t *g, int y, int key, int gated)
           lm_box(g, (float)x, (float)y, (float)PK_WHITE_W, (float)PK_H);
 
           /* 按下 = 下半内芯反色（边框不动） */
-          if (k == key)
+          if (pk_voices_hit(v, k))
             {
               lm_gfx_mode(g, LM_XOR);
               lm_box(g, (float)x + 1, (float)(y + PK_H / 2),
@@ -808,7 +848,7 @@ static void pk_draw_voice(lm_gfx_t *g, int y, int key, int gated)
 
           /* 点亮 = 下半部分反色，且不碰最底一行（键盘下沿保持连续）。
            * 用户 2026-12-08：点亮的琴键给一半做反色，是下半部分，不反边框。 */
-          if (k == key)
+          if (pk_voices_hit(v, k))
             {
               lm_gfx_mode(g, LM_XOR);
               lm_box(g, (float)x, (float)(y + PK_H / 2),
@@ -843,7 +883,7 @@ static void pk_draw_voice(lm_gfx_t *g, int y, int key, int gated)
       lm_box(g, (float)x, (float)y, (float)PK_BLACK_W, (float)PK_BLACK_H);
       lm_gfx_mode(g, LM_SET);
 
-      if (k == key)
+      if (pk_voices_hit(v, k))
         {
           lm_box(g, (float)x, (float)y, (float)PK_BLACK_W, (float)PK_BLACK_H);
         }
@@ -867,6 +907,15 @@ static int pk_voice_key(const volatile uint8_t *r, int freq_hi)
     }
 
   return pk_key_from_reg(f);
+}
+
+/* 取第 chip 块芯片第 voice 个声部（0..2）的频率寄存器。
+ * 一块芯片 3 个声部 × 7 字节：0/1 频率，2/3 脉宽，4 控制，5/6 ADSR。 */
+static uint16_t pk_chip_freq(const volatile uint8_t (*reg)[MSHM_SID_REGS],
+                             int chip, int voice)
+{
+  return (uint16_t)((reg[chip][voice * 7 + 1] << 8)
+                    | reg[chip][voice * 7 + 0]);
 }
 
 /****************************************************************************/
@@ -1298,7 +1347,7 @@ static const uint8_t pk_adsr_rank[16] =
  *   2 号参数 speed  ：0 = VBI，1 = CIA，其它 = 不显示
  *
  * 抽成函数是为了让自检钩子能用**同一份**拼装逻辑，不出现两份实现。 */
-static void pk_tune_line(int model, int format, int speed,
+static void pk_tune_line(int chips, int model, int format, int speed,
                          char *out, size_t cap)
 {
   const char *mdl = (model == 1) ? "MOS8580"
@@ -1312,7 +1361,17 @@ static void pk_tune_line(int model, int format, int speed,
                                  : "";
   int n = 0;
 
-  n += snprintf(out + n, cap - (size_t)n, "%s", mdl);
+  /* 多芯片写成 "2xMOS6581" / "3xMOS8580"（用户要求）。
+   * 单芯片不加前缀 —— "1xMOS6581" 多两个字占地方还不好看。 */
+  if (chips > 1)
+    {
+      n += snprintf(out + n, cap - (size_t)n, "%dx%s", chips, mdl);
+    }
+  else
+    {
+      n += snprintf(out + n, cap - (size_t)n, "%s", mdl);
+    }
+
   if (fmt[0] != ' ' && n < (int)cap)
     n += snprintf(out + n, cap - (size_t)n, " %s", fmt);
   if (spd[0] != ' ' && n < (int)cap)
@@ -1394,10 +1453,10 @@ static void pk_adsr(lm_gfx_t *g, int x, int y, uint8_t ad, uint8_t sr)
  * 板端不定义 OLED_UI_TEST_HOOKS，这段不编进去。 */
 #ifdef OLED_UI_TEST_HOOKS
 /* 自检钩子：顶部那行"型号 格式 中断源"的拼装。 */
-void oled_ui_test_tune_line(int model, int format, int speed,
+void oled_ui_test_tune_line(int chips, int model, int format, int speed,
                             char *out, int cap)
 {
-  pk_tune_line(model, format, speed, out, (size_t)cap);
+  pk_tune_line(chips, model, format, speed, out, (size_t)cap);
 }
 
 void oled_ui_test_adsr(int ad, int sr, int wx[4], int *sus_y_out,
@@ -1523,7 +1582,14 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
 #ifdef HAVE_MIRROR_SHM
   if (s_mirror_shm != NULL)
     {
-      const volatile uint8_t *r = s_mirror_shm->sid_reg;
+      /* 主芯片（chip 0）驱动全部通道行和音量/滤波信息。 */
+      const volatile uint8_t *r = s_mirror_shm->sid_reg[0];
+      int chips = (int)s_mirror_shm->sid_chip_n;
+      pk_voices_t pv1, pv2, pv3;
+      int  c;
+
+      if (chips < 1) chips = 1;
+      if (chips > MSHM_SID_CHIPS) chips = MSHM_SID_CHIPS;
 
       v1 = pk_voice_key(r, 0x01);
       v2 = pk_voice_key(r, 0x08);
@@ -1533,6 +1599,19 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
       g3 = (r[0x12] & 0x01) != 0;
       vol = r[0x18] & 0x0f;
       have = 1;
+
+      /* 钢琴：**所有芯片的同一路声部叠在同一行**。第 2、3、4 块芯片
+       * 只在这里出现（用户要求"只显示音高指示，不显示其他信息"）。 */
+      memset(&pv1, 0, sizeof pv1);
+      memset(&pv2, 0, sizeof pv2);
+      memset(&pv3, 0, sizeof pv3);
+
+      for (c = 0; c < chips; c++)
+        {
+          pv1.f[pv1.n++] = pk_chip_freq(s_mirror_shm->sid_reg, c, 0);
+          pv2.f[pv2.n++] = pk_chip_freq(s_mirror_shm->sid_reg, c, 1);
+          pv3.f[pv3.n++] = pk_chip_freq(s_mirror_shm->sid_reg, c, 2);
+        }
 
       elapsed = (int)s_mirror_shm->elapsed_s;
       len     = (int)s_mirror_shm->len_s;
@@ -1545,19 +1624,22 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
 
       /* 三行通道参数 + 三行钢琴，交替排列 */
       pk_channel_line(g, 19, 1, r);
-      pk_draw_voice(g, 25, v1, g1);
+      pk_draw_voice(g, 25, &pv1);
       pk_channel_line(g, 36, 2, r);
-      pk_draw_voice(g, 42, v2, g2);
+      pk_draw_voice(g, 42, &pv2);
       pk_channel_line(g, 53, 3, r);
-      pk_draw_voice(g, 59, v3, g3);
+      pk_draw_voice(g, 59, &pv3);
     }
   else
 #endif
     {
       /* 没有共享内存：仍画出骨架，只是全未按 */
-      pk_draw_voice(g, 25, v1, g1);
-      pk_draw_voice(g, 42, v2, g2);
-      pk_draw_voice(g, 59, v3, g3);
+      pk_voices_t empty;
+
+      memset(&empty, 0, sizeof empty);
+      pk_draw_voice(g, 25, &empty);
+      pk_draw_voice(g, 42, &empty);
+      pk_draw_voice(g, 59, &empty);
     }
 
   /* ---- $D418 总音量：高 5 px，左侧写 4018 标签 ---- */
@@ -1617,17 +1699,23 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
   lm_font(g, LM_FONT_TINY);
   {
     char line[32];
-    int  m = -1, f = -1, sp = -1;
+    int  ch = 1, m = -1, f = -1, sp = -1;
 
 #ifdef HAVE_MIRROR_SHM
     if (s_mirror_shm != NULL)
       {
-        m  = (int)s_mirror_shm->sid_model;
+        ch = (int)s_mirror_shm->sid_chip_n;
+        if (ch < 1) ch = 1;
+        if (ch > MSHM_SID_CHIPS) ch = MSHM_SID_CHIPS;
+
+        /* 型号取主芯片的（多芯片时各块型号通常一致；不一致的极少数
+         * 曲子在钢琴上分得出来，这行只报主芯片）。 */
+        m  = (int)s_mirror_shm->sid_chip_model[0];
         f  = (int)s_mirror_shm->tune_format;
         sp = (int)s_mirror_shm->tune_speed;
       }
 #endif
-    pk_tune_line(m, f, sp, line, sizeof(line));
+    pk_tune_line(ch, m, f, sp, line, sizeof(line));
     lm_text(g, PK_X0, 84, line);
   }
 

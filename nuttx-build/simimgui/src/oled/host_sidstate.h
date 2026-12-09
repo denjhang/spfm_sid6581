@@ -22,7 +22,15 @@ int host_sidstate_getbuf(void *out);
 
 /* libsidplayfp 每写一条 $D400..$D41F 就调一次 */
 void host_sidstate_write(uint8_t reg, uint8_t val);
+
+/* 同上，但指定第几块芯片（0 = 主芯片）。多芯片曲子用这条。 */
+void host_sidstate_write_chip(int chip, uint8_t reg, uint8_t val);
+
 void host_sidstate_clear_regs(void);
+
+/* 本曲用了几块 SID（1..MSHM_SID_CHIPS）以及每块型号
+ * （0=MOS6581 1=MOS8580 -1=文件头没写）。 */
+void host_sidstate_set_chips(int n, const int *models);
 
 /* 切曲 / 切子曲时调一次 */
 void host_sidstate_set_song(const char *title, const char *dirname,
@@ -30,10 +38,10 @@ void host_sidstate_set_song(const char *title, const char *dirname,
                             int file_cur, int file_n);
 
 /* 曲目本身的属性，显示在播放器页顶部那一行：
- *   model  0=MOS6581 1=MOS8580 -1=文件头没写
  *   format 0=PSID 1=RSID -1=未知
- *   speed  0=VBI 1=CIA -1=未知 */
-void host_sidstate_set_tune_info(int model, int format, int speed);
+ *   speed  0=VBI 1=CIA -1=未知
+ * （型号按芯片分开存，见 host_sidstate_set_chips。） */
+void host_sidstate_set_tune_info(int format, int speed);
 
 /* 文件列表（同目录下所有 .sid 的名字，去掉扩展名）。 */
 void host_sidstate_set_file_list(const char *const *names, int n);

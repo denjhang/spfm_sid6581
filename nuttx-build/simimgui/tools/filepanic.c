@@ -71,9 +71,12 @@ int main(int argc, char **argv)
 
             acc += (int)shm->file_list_n;
             acc += (int)shm->sub_n;
-            acc += (int)shm->sid_model;
             acc += (int)shm->tune_format;
             acc += (int)shm->tune_speed;
+            acc += (int)shm->sid_chip_n;
+
+            for (k = 0; k < MSHM_SID_CHIPS; k++)
+                acc += (int)shm->sid_chip_model[k];
 
             for (k = 0; k < MSHM_FILE_SLOTS; k++)
                 acc += (int)(unsigned char)shm->file_name[k][0];

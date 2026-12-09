@@ -39,6 +39,7 @@
 
 #include "host_sidengine.h"
 #include "host_sidstate.h"
+#include "mirror_shm.h"       /* MSHM_SID_CHIPS */
 
 namespace {
 
@@ -68,15 +69,27 @@ struct Engine
 
 Engine *g;
 
-/* 原版公开接口：$D400..$D41F 的最后写入值。屏幕只看 0x00..0x18。 */
+/* 原版公开接口：$D400..$D41F 的最后写入值。屏幕只看 0x00..0x18。
+ *
+ * **每块芯片都要取。** 多芯片曲子（PSID v3/v4 的 2SID/3SID）里
+ * installedSIDs() 会是 2 或 3，只取 0 号的话钢琴上看不到第 2、3 块的
+ * 音高。getSidStatus(i, ...) 对超出的 i 返回 false，就是天然的边界。 */
 void publish_regs(Engine *e)
 {
     uint8_t regs[32];
+    unsigned n = e->player->installedSIDs();
+    unsigned i;
+    int      r;
 
-    memset(regs, 0, sizeof regs);
-    if (e->player->getSidStatus(0, regs)) {
-        for (int r = 0; r < 32; r++)
-            host_sidstate_write((uint8_t)r, regs[r]);
+    if (n == 0) return;
+    if (n > MSHM_SID_CHIPS) n = MSHM_SID_CHIPS;
+
+    for (i = 0; i < n; i++) {
+        memset(regs, 0, sizeof regs);
+        if (!e->player->getSidStatus(i, regs)) continue;
+
+        for (r = 0; r < 32; r++)
+            host_sidstate_write_chip((int)i, (uint8_t)r, regs[r]);
     }
 }
 
@@ -240,6 +253,38 @@ extern "C" double host_engine_elapsed(void)
 /* 实际选中的 SID 模型：0 = 6581，1 = 8580，-1 = 说不清。
  * 取 libsidplayfp 自己的 info()，不是我们传进去的参数 —— 这样"文件头
  * 声明的模型到底有没有被采纳"是可以直接读出来的，不用靠听。 */
+/* 本曲用了几块 SID（libsidplayfp 的 installedSIDs()）。 */
+extern "C" int host_engine_sid_chips(void)
+{
+    if (!g || !g->player) return 0;
+
+    return (int)g->player->installedSIDs();
+}
+
+/* 第 chip 块芯片**实际选中**的模型：0 = 6581，1 = 8580，-1 = 未知。 */
+extern "C" int host_engine_chip_model(int chip)
+{
+    if (!g || !g->player || chip < 0) return -1;
+
+    switch (g->player->info().sidModel((unsigned)chip)) {
+    case SidTuneInfo::SIDMODEL_6581: return 0;
+    case SidTuneInfo::SIDMODEL_8580: return 1;
+    default:                         return -1;
+    }
+}
+
+/* 第 chip 块芯片在**文件头**里声明的模型（-1 = 没写/两者皆可）。 */
+extern "C" int host_engine_chip_header_model(int chip)
+{
+    if (!g || !g->tune || chip < 0) return -1;
+
+    switch (g->tune->getInfo()->sidModel((unsigned)chip)) {
+    case SidTuneInfo::SIDMODEL_6581: return 0;
+    case SidTuneInfo::SIDMODEL_8580: return 1;
+    default:                         return -1;
+    }
+}
+
 extern "C" int host_engine_model(void)
 {
     if (!g || !g->player) return -1;

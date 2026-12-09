@@ -44,6 +44,9 @@ int    host_engine_ended(void)   { return 0; }
 int    host_engine_pal(void)     { return 1; }
 double host_engine_frame_ms(void) { return 19.6; }
 const char *host_engine_md5(void) { return ""; }
+int host_engine_sid_chips(void)           { return 1; }
+int host_engine_chip_model(int c)         { (void)c; return 0; }
+int host_engine_chip_header_model(int c)  { (void)c; return -1; }
 int host_engine_model(void)        { return -1; }
 int host_engine_header_model(void) { return -1; }
 
@@ -69,8 +72,14 @@ void host_sidstate_set_subsongs(const char *const *names, const uint16_t *lens, 
 
 void host_sidstate_set_progress(int el, int len) { (void)el; (void)len; }
 
-void host_sidstate_set_tune_info(int model, int format, int speed)
-{ (void)model; (void)format; (void)speed; }
+void host_sidstate_set_tune_info(int format, int speed)
+{ (void)format; (void)speed; }
+
+void host_sidstate_write_chip(int chip, uint8_t reg, uint8_t val)
+{ (void)chip; (void)reg; (void)val; }
+
+void host_sidstate_set_chips(int n, const int *models)
+{ (void)n; (void)models; }
 
 void host_sidstate_set_file_list(const char *const *names, int n)
 { (void)names; (void)n; }

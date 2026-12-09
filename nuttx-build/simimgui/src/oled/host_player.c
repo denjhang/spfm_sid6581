@@ -262,8 +262,11 @@ static void publish_tune_info(const char *path, int subsong)
 {
     sid_song_info_t info;
     int model = -1, fmt = -1, spd = -1;
+    int chips = 1, models[MSHM_SID_CHIPS];
+    int i;
 
     memset(&info, 0, sizeof(info));
+    for (i = 0; i < MSHM_SID_CHIPS; i++) models[i] = -1;
 
     if (sid_song_probe(path, &info) == 0)
     {
@@ -283,7 +286,28 @@ static void publish_tune_info(const char *path, int subsong)
             spd = 0;
     }
 
-    host_sidstate_set_tune_info(model, fmt, spd);
+    /* 芯片数：以 libsidplayfp 实际装了几块为准（它会按 PSID v3/v4 的
+     * sidChipBase2/3 字段 AddExtraSid）。sid_song_probe 只读头，数不出
+     * 第 2/3 块的合法性，所以这里两个都问，取大的。 */
+    {
+        int by_engine = host_engine_sid_chips();
+
+        if (by_engine > chips) chips = by_engine;
+        if (chips > MSHM_SID_CHIPS) chips = MSHM_SID_CHIPS;
+
+        for (i = 0; i < chips; i++) {
+            int m = host_engine_chip_header_model(i);
+
+            /* 文件头没写的，用引擎实际选的（它会按 defaultSidModel 兜底）。 */
+            if (m < 0) m = host_engine_chip_model(i);
+            models[i] = m;
+        }
+
+        if (models[0] < 0) models[0] = model;
+    }
+
+    host_sidstate_set_tune_info(fmt, spd);
+    host_sidstate_set_chips(chips, models);
 }
 
 /* 文件列表：和当前这首同一个目录下的全部 .sid（去掉扩展名）。 */

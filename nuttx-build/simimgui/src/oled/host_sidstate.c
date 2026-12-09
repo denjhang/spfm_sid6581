@@ -54,11 +54,17 @@ int host_sidstate_getbuf(void *out)
 
 void host_sidstate_write(uint8_t reg, uint8_t val)
 {
+    host_sidstate_write_chip(0, reg, val);
+}
+
+void host_sidstate_write_chip(int chip, uint8_t reg, uint8_t val)
+{
     if (reg >= MSHM_SID_REGS) return;
+    if (chip < 0 || chip >= MSHM_SID_CHIPS) return;
 
     /* 0x00..0x18 是 SID 自己的寄存器，0x19..0x1F 是读寄存器/镜像，
      * 钢琴和音量条只看 0x00..0x18，全部照存不碍事。 */
-    s_shm.sid_reg[reg] = val;
+    s_shm.sid_reg[chip][reg] = val;
     s_shm.sid_reg_seq++;
 }
 
@@ -66,6 +72,24 @@ void host_sidstate_clear_regs(void)
 {
     memset((void *)s_shm.sid_reg, 0, sizeof(s_shm.sid_reg));
     s_shm.sid_reg_seq++;
+}
+
+/* 本曲用了几块 SID，以及每块的型号。 */
+void host_sidstate_set_chips(int n, const int *models)
+{
+    int i;
+
+    if (n < 1) n = 1;
+    if (n > MSHM_SID_CHIPS) n = MSHM_SID_CHIPS;
+
+    for (i = 0; i < MSHM_SID_CHIPS; i++) {
+        int m = (models && i < n) ? models[i] : -1;
+
+        s_shm.sid_chip_model[i] = (int8_t)m;
+    }
+
+    s_shm.sid_chip_n = (uint8_t)n;
+    s_shm.info_seq++;
 }
 
 void host_sidstate_set_song(const char *title, const char *dirname,
@@ -101,9 +125,8 @@ void host_sidstate_set_progress(int elapsed_s, int len_s)
  *   speed  0=VBI  1=CIA  -1=未知
  *
  * 写最后一步才 info_seq++，读方不会读到半截。 */
-void host_sidstate_set_tune_info(int model, int format, int speed)
+void host_sidstate_set_tune_info(int format, int speed)
 {
-    s_shm.sid_model   = (int8_t)model;
     s_shm.tune_format = (int8_t)format;
     s_shm.tune_speed  = (int8_t)speed;
     s_shm.info_seq++;
