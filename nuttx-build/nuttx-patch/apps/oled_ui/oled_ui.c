@@ -1672,13 +1672,13 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
       pk_draw_voice(g, 59, &empty);
     }
 
-  /* ---- $D418 总音量：高 5 px，左侧写 4018 标签 ---- */
+  /* ---- $D418 总音量：高 5 px，左侧写 D418 标签 ---- */
   {
-    int lab_w = 20;          /* "4018" + 空隙 */
+    int lab_w = 20;          /* "D418" + 空隙 */
     int bar_w = PK_TOTAL_W - lab_w;
 
     lm_font(g, LM_FONT_TINY);
-    lm_text(g, PK_X0, 70, "4018");
+    lm_text(g, PK_X0, 70, "D418");
 
     lm_frame(g, (float)(PK_X0 + lab_w), 70, (float)bar_w, 5);
 
