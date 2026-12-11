@@ -10,7 +10,6 @@
 
 #include "debug_panels.h"
 #include "panel_replay.h"
-#include "mirror/mirror_client.h"
 #include "mirror/mirror_hid.h"
 
 #include "imgui/imgui.h"
@@ -202,47 +201,35 @@ static void RenderDiffPanel()
 
 // ===== 入口 =====
 
-// 镜像模式下只显示串口统计（寄存器/命令流是 .bin 解析出来的，
+// 投屏模式下只显示接收统计（寄存器/命令流是 .bin 解析出来的，
 // 实时流里没有这些中间量）
+//
+// **串口那一支删掉了。** MirrorClient::Open() 全工程没有调用点，板上
+// mirror_stream.c 也早在 oled_ui/Makefile 里被注释掉 —— 那条路不存在。
+// 留着 `MirrorClient::IsOpen()` 判断永远为假，只是看着像"还有串口可用"。
+// 串口模块本身仍在（.bin 回放和 h5 对照要用它的帧解析），只是不再有
+// UI 假装它可以连。
 static void RenderMirrorInfo()
 {
-    ImGui::Text("Live Mirror");
+    ImGui::Text("投屏接收");
     ImGui::Separator();
 
-    if (MirrorHid::IsOpen()) {
-        ImGui::Text("link    HID 2E8A:1090");
-        ImGui::Spacing();
-        ImGui::Text("frames  %u", MirrorHid::Frames());
-        ImGui::Text("chunks  %u", MirrorHid::Chunks());
-        ImGui::Text("bad     %u", MirrorHid::BadChunks());
-        ImGui::Text("half    %u", MirrorHid::Incomplete());
-        if (!MirrorHid::HaveFrame()) {
-            ImGui::Spacing();
-            ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.4f, 1.0f),
-                               "no frame yet - is mirror.elf running?");
-        }
-        return;
-    }
-
-    ImGui::Text("port    %s", MirrorClient::PortName());
-    ImGui::Text("baud    %d", MirrorClient::Baud());
+    ImGui::Text("链路     HID 2E8A:1090");
     ImGui::Spacing();
-    ImGui::Text("frames  %u", MirrorClient::Frames());
-    ImGui::Text("bad     %u", MirrorClient::BadPackets());
-    ImGui::Text("dropped %u", MirrorClient::Drops());
-    ImGui::Spacing();
-    ImGui::Text("rot     %d", MirrorClient::Rotation());
-    ImGui::Text("power   %s", MirrorClient::DisplayOn() ? "on" : "off");
+    ImGui::Text("帧数     %u", MirrorHid::Frames());
+    ImGui::Text("坏包     %u", MirrorHid::BadChunks());
+    ImGui::Text("半包     %u", MirrorHid::Incomplete());
 
-    if (!MirrorClient::HaveFrame()) {
+    if (!MirrorHid::HaveFrame()) {
         ImGui::Spacing();
-        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.4f, 1.0f), "no frame yet");
+        ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.4f, 1.0f),
+                           "还没收到完整帧 —— 板上 mirror 在跑吗？");
     }
 }
 
 void Render()
 {
-    if (MirrorClient::IsOpen() || MirrorHid::IsOpen()) {
+    if (MirrorHid::IsOpen()) {
         RenderMirrorInfo();
         return;
     }

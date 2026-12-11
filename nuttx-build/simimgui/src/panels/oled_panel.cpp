@@ -13,6 +13,7 @@
 #include "core/gui_renderer.h"
 #include "oled/host_panel.h"
 #include "oled/host_player.h"
+#include "oled/host_engine.h"
 #include "panel_model.h"
 #include "panel_replay.h"
 #include "debug_panels.h"
@@ -235,104 +236,149 @@ bool OledPanel::ExportNow(const char *path)
     return true;
 }
 
-/* 选项：钢琴样式 + 音频后端。
+/* 选项面板 —— 左栏那一坨。
  *
  * **画在左栏**，不能塞在屏幕上方 —— 用户 2026-12-08：
  * "这个单选框应该全部统一放到左侧的侧边栏里面，不要去影响模拟器画面"。
- * 放在屏幕上方会把 128x128 的可视区域挤小。 */
+ *
+ * ## 2026-12-11 整理
+ *
+ * 用户："左侧边栏要整理一下，有的选项比较乱，而且没什么用。"
+ *
+ * 改的是**过时的控件和描述不清的文字**，控件形态保持不变（单选就是单选）：
+ *
+ *   1. **去掉"画面来源"整块**。顶部模式条已经写着"当前：模拟/投屏"，
+ *      这里再报一遍是纯重复。只留回放状态下的一行提示（那是真的会变）。
+ *   2. **音频后端收进"高级"**。waveOut / DirectSound 两个都能用，正常
+ *      没人需要切，留在外面只会让人犹豫。
+ *   3. **Export PNG 收进"高级"**。它是个取证工具，不是日常操作。
+ *   4. 每组单选前面补一行标题（"核心""芯片""钢琴"），原来只有一组
+ *      有 "钢琴样式" 的标题，另外两组光秃秃一列按钮，看不出在选什么。
+ *
+ * 保留下来的都是"会真影响你听到什么 / 看到什么"的：核心、芯片型号、
+ * 钢琴样式。 */
 void OledPanel::RenderOptions()
 {
-    int cur = oled_ui_get_piano_style();
-
-    /* 屏幕上下不再摆文字了 —— 用户要求"模拟器上下两个部分不要有文字"，
-     * 画面要占满。所以数据源/状态这部分搬到左栏，跟其它选项放一起。 */
-    {
-        const char *src;
-        ImVec4      col;
-
-        if (AppMode::IsMirror()) {
-            src = "投屏 / 板子实时";
-            col = ImVec4(0.4f, 1.0f, 0.5f, 1.0f);
-        } else if (PanelReplay::IsLoaded()) {
-            src = "回放 / .bin";
-            col = ImVec4(1.0f, 0.85f, 0.4f, 1.0f);
-        } else {
-            src = "本机模拟 / oled_ui.c";
-            col = ImVec4(0.55f, 0.8f, 1.0f, 1.0f);
-        }
-
-        ImGui::TextUnformatted("画面来源");
-        ImGui::PushStyleColor(ImGuiCol_Text, col);
-        ImGui::TextUnformatted(src);
-        ImGui::PopStyleColor();
-
-        if (AppMode::IsMirror())
-            ImGui::TextDisabled("MIRROR/HID  %s", MirrorHid::StatusLine());
-        else if (PanelReplay::IsLoaded())
-            ImGui::TextDisabled("REPLAY  %s", PanelReplay::StatusLine());
-
-        if (ImGui::SmallButton("Export PNG")) ExportPng();
-        ImGui::Separator();
+    /* ---- 回放提示（只有载入了 .bin 才出现）----
+     * 这时屏幕上的画面不是 oled_ui 而是回放流，不说一句会让人以为
+     * 程序坏了。其余情况一个字都不写 —— 投屏模式由下面那块
+     * "投屏状态"负责说明，模拟模式顶部模式条已经写了，都不必重复。 */
+    if (!AppMode::IsMirror() && PanelReplay::IsLoaded()) {
+        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.4f, 1.0f), "回放中");
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", PanelReplay::StatusLine());
+        ImGui::Spacing();
     }
 
-    ImGui::TextUnformatted("钢琴样式");
-    if (ImGui::RadioButton("空心/按下填充", cur == 0)) oled_ui_set_piano_style(0);
-    if (ImGui::RadioButton("反色", cur == 1)) oled_ui_set_piano_style(1);
-    if (ImGui::RadioButton("实心+缝", cur == 2)) oled_ui_set_piano_style(2);
-
-    ImGui::Spacing();
-
+    /* ---- 核心：谁在合成声音 ----
+     * 这不是风格选项，是格式兼容问题：
+     *   官方 v5 多芯片  只有 libsidplayfp 认
+     *   Wothke 的 v4E   只有 WebSid 原生认
+     * "自动"按文件头选。 */
+    ImGui::TextUnformatted("核心");
     {
+        static const char *items[HOST_CORE_N] = {
+            "自动", "libsidplayfp", "WebSid"
+        };
+        int c = host_player_get_core();
+
+        if (c < 0 || c >= HOST_CORE_N) c = 0;
+
+        for (int i = 0; i < HOST_CORE_N; i++) {
+            if (ImGui::RadioButton(items[i], c == i)) {
+                host_player_set_core(i);
+                host_player_reload();
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("谁在跑 6502 / SID。\n"
+                              "自动：v4E 走 WebSid，其它走 libsidplayfp。");
+        }
+
+        /* 说清"实际在用哪个"。选的是"自动"时才值得说 —— 用户自己
+         * 指定了核心，再说一遍是他刚点过的那个字，纯噪音。 */
+        if (c == 0) {
+            int act = host_player_active_core();
+
+            if (act >= 0)
+                ImGui::TextDisabled("  实际：%s%s",
+                                    act == 1 ? "libsidplayfp" : "WebSid",
+                                    host_player_is_playing() ? "" : "（已结束）");
+        }
+    }
+
+    /* ---- 芯片型号：那块 SID 是 6581 还是 8580 ----
+     * 默认跟随文件头 —— HVSC 61157 首里 25542 首声明 8580，
+     * 一刀切 6581 会把它们弄错。 */
+    ImGui::Spacing();
+    ImGui::TextUnformatted("芯片");
+    {
+        static const char *items[3] = { "跟随文件头", "MOS6581", "MOS8580" };
+        int m = host_player_get_model();
+        int idx = (m < 0) ? 0 : (m == 0 ? 1 : 2);
+
+        for (int i = 0; i < 3; i++) {
+            if (ImGui::RadioButton(items[i], idx == i)) {
+                host_player_set_model(i == 0 ? -1 : (i == 1 ? 0 : 1));
+                host_player_reload();
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("SID 芯片型号。模型在初始化时定死，切换会整首重开。");
+        }
+
+        /* 跟随文件头时，把"读到什么、用了什么"补一句 —— 否则用户不知道
+         * 跟到了哪。强制指定时这行没信息量，不画。 */
+        if (idx == 0) {
+            int hdr = host_player_header_model();
+            int used = host_player_used_model();
+            const char *hn = hdr < 0 ? "未写" : hdr ? "8580" : "6581";
+            const char *un = used < 0 ? "-" : used ? "8580" : "6581";
+
+            if (hdr >= 0)
+                ImGui::TextDisabled("  文件头 %s", hn);
+            else if (used >= 0)
+                ImGui::TextDisabled("  文件头未写，用 %s", un);
+        }
+    }
+
+    /* ---- 显示 ---- */
+    ImGui::Spacing();
+    ImGui::TextUnformatted("钢琴");
+    {
+        static const char *items[3] = { "空心/按下填充", "反色", "实心+缝" };
+        int cur = oled_ui_get_piano_style();
+
+        if (cur < 0 || cur > 2) cur = 0;
+
+        for (int i = 0; i < 3; i++) {
+            if (ImGui::RadioButton(items[i], cur == i))
+                oled_ui_set_piano_style(i);
+        }
+    }
+
+    /* ---- 高级：日常用不到，但排障 / 取证时需要 ---- */
+    ImGui::Spacing();
+    if (ImGui::TreeNode("高级")) {
         int b = host_player_get_backend();
 
-        ImGui::TextUnformatted("音频后端");
+        ImGui::TextDisabled("音频后端");
         if (ImGui::RadioButton("waveOut", b == 0)) {
             host_player_set_backend(0);
             host_player_reload();
         }
+        ImGui::SameLine();
         if (ImGui::RadioButton("DirectSound", b == 1)) {
             host_player_set_backend(1);
             host_player_reload();
         }
-    }
 
-    ImGui::Spacing();
+        ImGui::Spacing();
+        if (ImGui::Button("导出 PNG", ImVec2(-1, 0))) ExportPng();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("把当前屏幕按 1:1 存成 panel_NN.png");
 
-    /* SID 芯片模型。和"音频后端"是两件事：
-     *   后端 = PCM 怎么送到声卡（WinMM / DirectSound）
-     *   模型 = 谁在合成 PCM（MOS6581 / MOS8580）
-     * 模型由 libsidplayfp 在 initMixer 之前定死，只能整首重开，
-     * 所以切换时顺手 reload 一次，立刻能听出差别。
-     *
-     * 默认 "-1 = 跟随文件头"：HVSC 61157 首里 25542 首声明 8580，
-     * 一刀切 6581 会把它们的音色弄错。 */
-    {
-        int m = host_player_get_model();
-
-        ImGui::TextUnformatted("SID 芯片");
-        if (ImGui::RadioButton("跟随文件头", m < 0)) {
-            host_player_set_model(-1);
-            host_player_reload();
-        }
-        if (ImGui::RadioButton("MOS6581", m == 0)) {
-            host_player_set_model(0);
-            host_player_reload();
-        }
-        if (ImGui::RadioButton("MOS8580", m == 1)) {
-            host_player_set_model(1);
-            host_player_reload();
-        }
-
-        /* 把"文件头写了什么 / 实际用了什么"直接写出来，
-         * 不然用户没法判断"跟随文件头"到底跟到了哪。 */
-        {
-            int hdr  = host_player_header_model();
-            int used = host_player_used_model();
-            const char *hn = hdr  < 0 ? "-" : hdr  ? "8580" : "6581";
-            const char *un = used < 0 ? "-" : used ? "8580" : "6581";
-
-            ImGui::TextDisabled("文件头 %s  ->  实际 %s", hn, un);
-        }
+        ImGui::TreePop();
     }
 }
 
@@ -442,7 +488,7 @@ void OledPanel::Render()
     int ok = host_panel_get(fb, sizeof(fb), &rot, &displayOn, &contrast);
 
     if (!ok) {
-        ImGui::TextDisabled("waiting for first flush...");
+        ImGui::TextDisabled("等本机 oled_ui 发出第一帧…");
         return;
     }
 

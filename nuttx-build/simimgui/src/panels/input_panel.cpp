@@ -8,7 +8,9 @@
 //     → oled_ui.c 的 pump_encoder()  投 LM_KEY_NEXT/PREV + LM_PRESS
 //     → lm_ui_post() → 事件队列 → lm_ui_tick
 //
-//   SW（短按 OK / 400ms BACK / 1200ms 回主页）
+//   SW（短按 OK / 500ms BACK / 1500ms 回主页）—— 阈值来自
+//      nuttx-patch/apps/oled_ui/vendor/lm_user_config.h 的
+//      LM_KEY3_BACK_MS / LM_KEY3_HOME_MS
 //     → host_enc_set_sw(1/0)
 //     → enc_sw_pressed()
 //     → oled_ui.c 的 port_keys() 返回 LM_KEYBIT(LM_KEY_ENTER)
@@ -296,109 +298,100 @@ void PumpKeyboard()
 
 void Render()
 {
-    ImGui::Text("按键");
-    ImGui::Separator();
-
-    /* 模式不在这里切 —— 顶部那条是唯一的入口。这里只**说明**按键会去哪，
-     * 免得两个地方都能切、状态打架。 */
+    /* 模式说明只留一行 —— 顶部模式条已经写了"当前：模拟/投屏"，
+     * 这里只需要补"按键去哪"。原来那段"板上 oled_ui 收到后走它自己的
+     * 编码器入口"是实现细节，用户不需要。 */
     if (AppMode::IsMirror()) {
-        ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.65f, 1.0f),
-                           "投屏模式：按键发给板子（HID 遥控）");
-        ImGui::TextDisabled("板上 oled_ui 收到后走它自己的编码器入口");
+        ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.65f, 1.0f), "按键发给板子");
     } else if (IsDemo()) {
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
-                           "模拟模式：本机演示脚本自己在转");
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f),
-                           "此时旋钮 / SW 被忽略");
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "自带演示在转，按键被忽略");
     } else {
-        ImGui::TextColored(ImVec4(0.55f, 0.80f, 1.0f, 1.0f),
-                           "模拟模式：按键喂给本机的 oled_ui.c");
+        ImGui::TextColored(ImVec4(0.55f, 0.80f, 1.0f, 1.0f), "按键喂给本机 oled_ui");
     }
 
-    ImGui::Spacing();
-    bool demo = IsDemo();
-    ImGui::BeginDisabled(AppMode::IsMirror());
-    if (ImGui::Checkbox("本机自走演示", &demo)) {
-        SetDemo(demo);
-        LogPanel::Add("demo mode %s", demo ? "on" : "off");
+    /* 自走演示：只有模拟模式下有意义。投屏时直接不画（而不是画个灰的
+     * 再解释为什么不能用）—— 灰按钮最招人问"为什么点不了"。 */
+    if (!AppMode::IsMirror()) {
+        bool demo = IsDemo();
+        if (ImGui::Checkbox("自走演示", &demo)) {
+            SetDemo(demo);
+            LogPanel::Add("demo mode %s", demo ? "on" : "off");
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("让本机那份 oled_ui 自己巡游，用来长时间盯稳定性。");
+        }
     }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("让本机那份 oled_ui 自己巡游，用来长时间盯稳定性。\n"
-                          "投屏模式下不可用 —— 那时屏幕是板子的画面。");
-    }
-    ImGui::EndDisabled();
-
-    /* 旋钮 / SW 的**鼠标**操作在屏幕区域上（ScreenInput）：
-     *   鼠标在屏上滚轮 = 旋钮，左键/右键 = SW。
-     * 这里只留键盘那一条，加上状态显示。 */
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::TextDisabled("鼠标：鼠标移到屏上 -> 滚轮转旋钮，左键/右键 = SW");
 
     ImGui::BeginDisabled(IsDemo() && !AppMode::IsMirror());
 
-    if (ImGui::Button("<< Prev", ImVec2(-1, 30))) {
-        if (Remote()) RemoteStep(-1); else host_enc_post_steps(-1);
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("旋钮上一格（键盘 ↑ 或 [）");
+    /* 三个控件横着排一行，占原来两条整宽按钮的高度：Prev / SW / Next。
+     * SW 放中间，视觉上和真实编码器一致。 */
+    {
+        float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2) / 3;
+        if (w < 40) w = 40;
 
-    if (ImGui::Button("Next >>", ImVec2(-1, 30))) {
-        if (Remote()) RemoteStep(1); else host_enc_post_steps(1);
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("旋钮下一格（键盘 ↓ 或 ]）");
-
-    ImGui::Spacing();
-    ImGui::Text("SW button");
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("按住时长决定动作：\n"
-                          "  < 400ms         → OK\n"
-                          "  400–1200ms      → BACK\n"
-                          "  >= 1200ms       → 回主页（按住即触发）");
-    }
-
-    // SW 必须给**电平**：按下 = 1，松开 = 0。
-    // 用 IsItemActive（"这个按钮正被按住"）拿电平，不能用"点一下投一个事件"。
-    // 只写"面板按钮"这一路，与键盘那一路互不覆盖。
-    ImGui::Button(s_swBtn ? "SW (held)" : "SW", ImVec2(-1, 40));
-    bool held = ImGui::IsItemActive();
-    if (held != s_swBtn) {
-        s_swBtn = held;
-        if (Remote()) {
-            if (held) RemoteSwDown(); else RemoteSwUp();
-        } else {
-            host_enc_set_sw_src(HOST_SW_BUTTON, held ? 1 : 0);
+        if (ImGui::Button("<", ImVec2(w, 34))) {
+            if (Remote()) RemoteStep(-1); else host_enc_post_steps(-1);
         }
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("按住不放，松开时判定（键盘 Enter / 空格同效）");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("旋钮上一格（键盘 ↑ / [）");
+
+        ImGui::SameLine();
+        // SW 必须给**电平**：按下 = 1，松开 = 0。
+        // 用 IsItemActive 拿电平，不能用"点一下投一个事件"。
+        ImGui::Button(s_swBtn ? "SW*" : "SW", ImVec2(w, 34));
+        bool held = ImGui::IsItemActive();
+        if (held != s_swBtn) {
+            s_swBtn = held;
+            if (Remote()) {
+                if (held) RemoteSwDown(); else RemoteSwUp();
+            } else {
+                host_enc_set_sw_src(HOST_SW_BUTTON, held ? 1 : 0);
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("按住不放，松手时判定：\n"
+                              "  < 500 ms     → OK\n"
+                              "  500–1500 ms  → BACK（切列表）\n"
+                              "  >= 1500 ms   → 回主界面（按住即触发）");
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button(">", ImVec2(w, 34))) {
+            if (Remote()) RemoteStep(1); else host_enc_post_steps(1);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("旋钮下一格（键盘 ↓ / ]）");
     }
 
     ImGui::EndDisabled();
 
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Text("Keyboard");
-    ImGui::BulletText("↑ / ← / [    旋钮上一项");
-    ImGui::BulletText("↓ / → / ]    旋钮下一项");
-    ImGui::BulletText("Enter / Space  按住 SW");
-    ImGui::BulletText("  < 400ms    OK");
-    ImGui::BulletText("  400~1200ms BACK");
-    ImGui::BulletText("  > 1200ms   回主页");
-
+    /* 待处理 / 已发送的计数：只有非零才值得说一句。 */
     if (!IsDemo()) {
-        ImGui::Spacing();
         if (AppMode::IsMirror()) {
-            ImGui::TextDisabled("已发到板子的按键：%u", MirrorHid::KeysSent());
+            unsigned n = MirrorHid::KeysSent();
+
+            if (n) ImGui::TextDisabled("已发到板子 %u 次", n);
         } else {
-            ImGui::TextDisabled("pending steps: %d", host_enc_pending());
+            int n = host_enc_pending();
+
+            if (n) ImGui::TextDisabled("等 oled_ui 取走：%d 格", n);
         }
 
         /* 键盘走 GetAsyncKeyState，与焦点无关。唯一的例外是正在某个
-         * 输入框里打字（WantTextInput）—— 那时不抢键，这里要说一声。 */
+         * 输入框里打字（WantTextInput）。这个提示是真会出现的问题，
+         * 保留。 */
         if (ImGui::GetIO().WantTextInput) {
             ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.3f, 1.0f),
-                               "焦点在输入框 —— 键盘让给文本框，先点空白处");
+                               "焦点在输入框 —— 键盘让给文本框");
         }
+    }
+
+    /* 键位表和鼠标说明折叠起来：学过一次就不用再看。 */
+    if (ImGui::TreeNode("鼠标 / 键盘")) {
+        ImGui::BulletText("屏上滚轮 = 旋钮");
+        ImGui::BulletText("屏上左键/右键 = SW");
+        ImGui::BulletText("↑ ← [  /  ↓ → ] = 旋钮");
+        ImGui::BulletText("Enter / Space = SW");
+        ImGui::TreePop();
     }
 }
 

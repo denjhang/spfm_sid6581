@@ -82,20 +82,29 @@ static void RenderOledWindow() {
 
     ImGui::BeginChild("LeftPane", ImVec2(320, 0), true);
 
-    if (ImGui::CollapsingHeader("(1) 投屏  板子画面 + 遥控", ImGuiTreeNodeFlags_DefaultOpen)) {
-        MirrorPanel::Render();
-    }
-    ImGui::Spacing();
-    if (ImGui::CollapsingHeader("(2) 按键  旋钮 / SW", ImGuiTreeNodeFlags_DefaultOpen)) {
-        InputPanel::Render();
-    }
-    ImGui::Spacing();
-    if (ImGui::CollapsingHeader("(3) 显示 / 音频  选项",
-                                ImGuiTreeNodeFlags_DefaultOpen)) {
+    /* 左栏顺序按"多久用一次"排，不按功能编号。
+     *
+     * 原来四块是 (1)投屏 (2)按键 (3)显示/音频 (4)Replay —— 投屏排第一，
+     * 可模拟模式下它只有一句"不碰板子"，占着最显眼的位置。用户 2026-12-11：
+     * "左侧边栏要整理一下，有的选项比较乱，而且没什么用。"
+     *
+     * 现在：
+     *   音频 / 显示   选核心、选芯片、选钢琴 —— 每次听都要用，排第一
+     *   按键          旋钮 / SW
+     *   回放          只有载入 .bin 才默认展开
+     *   投屏状态      只有投屏模式才默认展开
+     */
+    if (ImGui::CollapsingHeader("音频 / 显示", ImGuiTreeNodeFlags_DefaultOpen)) {
         OledPanel::RenderOptions();
     }
     ImGui::Spacing();
-    if (ImGui::CollapsingHeader("(4) Replay  .bin 回放")) {
+    if (ImGui::CollapsingHeader("按键  旋钮 / SW", ImGuiTreeNodeFlags_DefaultOpen)) {
+        InputPanel::Render();
+    }
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("回放  .bin 事务流",
+                                PanelReplay::IsLoaded()
+                                    ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
         if (PanelReplay::IsLoaded()) {
             ReplayPanel::Render();
         } else {
@@ -103,11 +112,17 @@ static void RenderOledWindow() {
             ImGui::TextWrapped("右下文件浏览器里点一个 .bin，"
                                "或者把它拖到这个窗口上。");
             ImGui::Spacing();
-            if (ImGui::Button("Load DEMO.BIN", ImVec2(-1, 0))) {
+            if (ImGui::Button("载入内置 DEMO.BIN", ImVec2(-1, 0))) {
                 PanelReplay::AddDemo();
                 LogPanel::Add("replay: built-in DEMO.BIN");
             }
         }
+    }
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("投屏状态",
+                                AppMode::IsMirror()
+                                    ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+        MirrorPanel::Render();
     }
 
     ImGui::EndChild();
@@ -358,11 +373,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
              * 7.3 MB 一张，9 步自检就 65 MB —— 单纯为了留证据没必要。
              * 1/4 之后约 450 KB，看按钮和布局完全够。
              * 真要 1:1 就用面板上的 Export PNG（那是 128x128 屏幕本身）。 */
-            const int DN = 4;
+            const int DN = 1;
             const int W = (int)(d.Width / DN), H = (int)(d.Height / DN);
 
             uint8_t *rgba = (uint8_t *)malloc((size_t)W * H * 4);
-            bool ok = false;
+            /* 注意不要再写 `bool ok = false;` —— 那会遮蔽上面第 370 行的 ok，
+             * 截图明明写成功了，函数却 return false（--shot 自检就永远报失败）。 */
             if (rgba) {
                 for (int y = 0; y < H; y++) {
                     const uint8_t *src = (const uint8_t *)m.pData + (size_t)(y * DN) * m.RowPitch;
@@ -437,7 +453,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             if (*p == '"') p++;
             while (*p && *p != '"' && *p != ' ' && n < (int)sizeof(path) - 1)
                 path[n++] = *p++;
-            path[n] = ' ';
+            path[n] = '\0';
             if (n > 0) {
                 if (host_player_open(path, 0) == 0) {
                     LogPanel::Add("play: %s", path);
@@ -474,10 +490,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             int n = 0;
             p += 8;
             while (*p && *p != ' ' && n < (int)sizeof(buf) - 1) buf[n++] = *p++;
-            buf[n] = ' ';
+            buf[n] = '\0';
             char *comma = strchr(buf, ',');
             if (comma) {
-                *comma = ' ';
+                *comma = '\0';
                 asciiAt = atoi(comma + 1);
             }
             snprintf(asciiPath, sizeof(asciiPath), "%s", buf);
@@ -498,9 +514,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             int n = 0;
             p += 8;
             while (*p && *p != ' ' && n < (int)sizeof(buf) - 1) buf[n++] = *p++;
-            buf[n] = ' ';
+            buf[n] = '\0';
             char *comma = strchr(buf, ',');
-            if (comma) { *comma = ' '; stepsN = atoi(comma + 1); }
+            if (comma) { *comma = '\0'; stepsN = atoi(comma + 1); }
             stepsAt = atoi(buf);
             if (stepsAt <= 0) stepsAt = 12;
             if (stepsN  <= 0) stepsN  = 1;
@@ -519,9 +535,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             int n = 0;
             p += 12;
             while (*p && *p != ' ' && n < (int)sizeof(buf) - 1) buf[n++] = *p++;
-            buf[n] = ' ';
+            buf[n] = '\0';
             char *comma = strchr(buf, ',');
-            if (comma) { *comma = ' '; holdN = atoi(comma + 1); }
+            if (comma) { *comma = '\0'; holdN = atoi(comma + 1); }
             holdAt = atoi(buf);
             if (holdAt <= 0) holdAt = 12;
             if (holdN  <= 0) holdN  = 1;
@@ -767,8 +783,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
                 int n = 0;
                 lastShmLog = GetTickCount();
                 n += snprintf(b + n, sizeof(b) - n, "shm regs:");
-                for (int i = 0; i < 0x19 && n < (int)sizeof(b) - 8; i++)
-                    n += snprintf(b + n, sizeof(b) - n, " %02x", shm->sid_reg[i]);
+                for (int i = 0; i < MSHM_SID_REGS && n < (int)sizeof(b) - 8; i++)
+                    n += snprintf(b + n, sizeof(b) - n, " %02x",
+                                  (unsigned)shm->sid_reg[0][i]);
                 LogPanel::Add("%s", b);
                 LogPanel::Add("shm nav: in=%u drops=%u head=%u tail=%u",
                               (unsigned)shm->nav_in, (unsigned)shm->nav_drops,

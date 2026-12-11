@@ -20,6 +20,7 @@ SID 6581 / 8580 挂到 SPFM 并行总线的驱动 + 控制台冒烟测试。
 | [docs/接线表_374_02.md](docs/接线表_374_02.md) | 最早的接线（问题来源，仅作历史记录） |
 | [docs/交接文档.md](docs/交接文档.md) | **接手先看这个**：当前状态、不要再修的东西、下一步（按优先级）、写时序结论、门电路与版本记录 |
 | [docs/驱动说明.md](docs/驱动说明.md) | 驱动 API、写模式、字节流验证方法 |
+| [docs/播放器用法_两个播放器.md](docs/播放器用法_两个播放器.md) | **两个播放器放一起**：`spfmplayer.exe`（SPFM/FT232R）与 `rpfm_sid.exe`（RP2350A）的命令、参数、换文件、烧固件、选择对照表 |
 | [docs/播放器_spfmplayer.md](docs/播放器_spfmplayer.md) | **听音乐用这个**：`spfmplayer.exe` 的三种输入、播放列表、`--engine lsfp/native`、排错 |
 | [docs/播放器使用说明.md](docs/播放器使用说明.md) | **调试用**：`sidtest.exe` 的 `sidplay`/`sidlist`/`sidextract`、定时器与发送粒度、排错 |
 | [docs/sidvgm文件规范.md](docs/sidvgm文件规范.md) | **格式规范**：VGM 式容器、相对偏移、0x65/66/67 芯片 ID、0x41/42/43 写命令、GD3 |

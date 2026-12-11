@@ -2,3 +2,19 @@ build/
 bin/
 imgui.ini
 simimgui_config.ini
+
+# 构建目录就在本目录（cmake --build . ），不是 build/ 子目录 ⇒ 产物散在
+# 源码旁。这些一律不入库：ninja/cmake 状态、静态库、探针输出、截图。
+.ninja_deps
+.ninja_log
+build.ninja
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+lib*.a
+meta/
+*.png
+
+# 临时探针输出（这些 txt/log 是调试时重定向出来的）
+*.log
+*.txt

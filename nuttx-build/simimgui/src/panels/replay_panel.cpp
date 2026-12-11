@@ -35,7 +35,7 @@ void Render()
     }
 
     // ---- 载入 ----
-    if (ImGui::Button("Add DEMO.BIN", ImVec2(-1, 0))) {
+    if (ImGui::Button("载入内置 DEMO.BIN", ImVec2(-1, 0))) {
         PanelReplay::AddDemo();
         LogPanel::Add("demo added: DEMO.BIN");
     }
@@ -45,7 +45,7 @@ void Render()
     }
 
     ImGui::Spacing();
-    ImGui::TextDisabled("Click .bin in the browser to add it.");
+    ImGui::TextDisabled("在右下文件浏览器里点 .bin 加入列表");
     ImGui::Spacing();
     ImGui::Separator();
 
@@ -58,8 +58,8 @@ void Render()
     ImGui::BeginChild("##replaylist", ImVec2(0, listH), true);
 
     if (n == 0) {
-        ImGui::TextDisabled("(empty)");
-        ImGui::TextWrapped("把 WTRACE*.BIN 拖进窗口，或点上面的 Add DEMO.BIN。");
+        ImGui::TextDisabled("（空）");
+        ImGui::TextWrapped("把 WTRACE*.BIN 拖进窗口，或点上面的「载入内置 DEMO.BIN」。");
     } else {
         int sel = PanelReplay::Selected();
         for (int i = 0; i < n; i++) {
@@ -96,7 +96,7 @@ void Render()
     ImGui::SameLine();
 
     bool playing = PanelReplay::IsPlaying();
-    if (ImGui::Button(playing ? "Pause" : "Play", ImVec2(bw, 0))) {
+    if (ImGui::Button(playing ? "暂停" : "播放", ImVec2(bw, 0))) {
         PanelReplay::SetPlaying(!playing);
     }
 
@@ -113,7 +113,7 @@ void Render()
 
     // ---- 旋转 ----
     int rot = PanelReplay::Rotation();
-    ImGui::Text("Recorded rotation");
+    ImGui::Text("录制时的旋转角");
     if (ImGui::RadioButton("0", rot == 0))      PanelReplay::SetRotation(0);
     ImGui::SameLine();
     if (ImGui::RadioButton("90", rot == 90))    PanelReplay::SetRotation(90);
@@ -123,7 +123,7 @@ void Render()
     if (ImGui::RadioButton("270", rot == 270))  PanelReplay::SetRotation(270);
 
     ImGui::Spacing();
-    if (ImGui::Button("Back to LIVE", ImVec2(-1, 0))) {
+    if (ImGui::Button("回到实时画面", ImVec2(-1, 0))) {
         PanelReplay::Unload();
         LogPanel::Add("replay unloaded, back to live");
     }
