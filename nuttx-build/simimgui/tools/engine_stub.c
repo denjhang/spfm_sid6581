@@ -39,6 +39,12 @@ size_t host_engine_fill(short *buf, size_t frames)
     return 0;
 }
 
+size_t host_engine_fill_stereo(short *buf, size_t frames)
+{
+    (void)buf; (void)frames;
+    return 0;
+}
+
 double host_engine_elapsed(void) { return 0.0; }
 int    host_engine_ended(void)   { return 0; }
 int    host_engine_pal(void)     { return 1; }

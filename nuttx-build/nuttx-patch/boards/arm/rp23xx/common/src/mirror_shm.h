@@ -45,7 +45,7 @@
 #endif
 
 #define MSHM_MAGIC      0x4D53484Du     /* "MSHM" */
-#define MSHM_VERSION    7               /* 7 = 多芯片：sid_reg 按芯片分组 */
+#define MSHM_VERSION    9               /* 9 = SID 芯片上限 4 -> 10（PSID v5） */
 
 #define MSHM_FRAME_BYTES  2048          /* 128 x 16 页 */
 #define MSHM_PAYLOAD_MAX  44            /* 上行报告 20..63 */
@@ -53,9 +53,15 @@
 #define MSHM_KEY_SLOTS    32            /* 按键环：16 深度就够，取整好算 */
 #define MSHM_NAV_SLOTS    16            /* 板 → 主机：旋钮/按键意图 */
 #define MSHM_SID_REGS     32            /* $D400..$D41F 影子寄存器（每芯片） */
-#define MSHM_SID_CHIPS     4            /* 最多几块 SID：PSID v4 支持 3 块，
-                                         * 留 4 是因为 SPFM 总线有 4 根片选
-                                         * （4 个卡槽），日后要上 4 芯片 */
+#define MSHM_SID_CHIPS     10           /* 最多几块 SID。取值跟 WebSid（base.h:51
+                                         * MAX_SIDS 10）和 JSIDPlay2（默认
+                                         * jsidplay2.pla.max_sids=10）一致。
+                                         * 实测 Nutcracker_10SID 就是 10 块、
+                                         * The_Tuneful_Eight_8SID 是 8 块
+                                         * （`nSidFlags` 从 **0x7A** 起读，
+                                         * 从 124 起会各少一块）。
+                                         * 注意 SPFM 总线只有 4 根片选，
+                                         * 硬件上限 4；这里是屏幕显示上限。 */
 #define MSHM_TITLE_MAX    40
 #define MSHM_DIR_MAX      40
 #define MSHM_SUB_SLOTS    16            /* 子曲名列表最多 16 条 */

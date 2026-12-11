@@ -103,6 +103,7 @@ set(OLED_SOURCES
     src/oled/host_posix.c
     src/oled/host_sidstate.c
     src/oled/host_player.c
+    src/oled/host_engine.c
     src/oled/host_audio.c
     src/oled/host_meta.cpp
 )
@@ -232,11 +233,14 @@ if(EXISTS ${HVSC_DOC}/STIL.txt AND EXISTS ${HVSC_DOC}/Songlengths.md5)
 else()
     message(WARNING "refs/hvsc/DOCUMENTS 不在：子曲名/时长数据库将为空")
 endif()
-set(LS_SRC ${REPO_ROOT}/third_party/upstream/libsidplayfp-3.1.2/src)
+set(LS_SRC ${REPO_ROOT}/third_party/upstream/libsidplayfp-3.2.0/src)
 
+# ---- 音频核心 A：libsidplayfp（原版 reSIDfp）-------------------------
 add_library(sid_lsfp_lib STATIC
     ${REPO_ROOT}/src/sid_rsid.c
     src/oled/host_sidengine.cpp
+    src/oled/host_v4e.c
+    src/oled/host_chips.c
 )
 target_include_directories(sid_lsfp_lib PRIVATE
     ${LS_DIR}/include
@@ -251,6 +255,48 @@ target_include_directories(sid_lsfp_lib PRIVATE
 target_compile_definitions(sid_lsfp_lib PRIVATE HAVE_CXX17)
 target_compile_options(sid_lsfp_lib PRIVATE -O2 -w)
 
+# ---- 音频核心 B：WebSid（Wothke，原生认 PSID v4E / 0x4E）-------------
+#
+# 上游是 wothke/websid 原样 vendor 在 third_party/websid（src/ 一个字节
+# 没改）。三个编译参数是必须的，理由见 Makefile 的 WS_CFLAGS：
+#   -DRPI4               打开 sid.cpp 里的 recordPokeSID 钩子（不然那条
+#                        #ifdef 里的 SYS_CYCLES 调用不存在，行为一致但
+#                        少一条路径；保留是为了将来做寄存器流）
+#   -include compat.h    base.h 里 `typedef __uint32_t uint32_t` 是 glibc
+#                        内部类型名，MinGW 没有
+#   -fno-rtti            WebSid 不用 RTTI，开了会多一堆 typeinfo
+set(WS_DIR ${REPO_ROOT}/third_party/websid)
+set(WS_SRC ${WS_DIR}/src)
+file(GLOB WS_C_SOURCES   ${WS_SRC}/*.c)
+file(GLOB WS_CXX_SOURCES ${WS_SRC}/*.cpp)
+
+add_library(websid_lib STATIC
+    ${WS_C_SOURCES}
+    ${WS_CXX_SOURCES}
+    src/oled/host_websid_engine.cpp
+)
+target_include_directories(websid_lib PRIVATE
+    ${WS_SRC}
+    ${CMAKE_SOURCE_DIR}/src/oled
+    ${CMAKE_SOURCE_DIR}/../nuttx-patch/boards/arm/rp23xx/common/src
+    ${LS_SRC}          # sidmd5.h（header-only，算法和 createMD5New 一致）
+)
+# WebSid 上游是 C99/GNU11 + C++11 写的，**不能**用 CMAKE_CXX_STANDARD=11 的
+# 全局设置去覆盖它（那个是给本工程的 6 个 imgui 文件用的）；用逐文件选项。
+#
+# `-include compat.h` **必须加在两个 target 级**，不能只写在 exists 的
+# source 属性里：base.h 第 13 行的 `typedef __uint32_t uint32_t` 是 glibc
+# 的内部类型名，MinGW 上根本不存在，而 base.h 自己不 include <stdint.h>。
+# 漏了它，编译会在 host_websid_engine.cpp 的 `#include "base.h"` 处炸掉一整片
+# "uint32_t does not name a type"。
+set_source_files_properties(${WS_C_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "-std=gnu11;-O2;-w")
+set_source_files_properties(${WS_CXX_SOURCES} PROPERTIES
+    COMPILE_OPTIONS "-std=gnu++11;-O2;-w;-fno-rtti")
+target_compile_options(websid_lib PRIVATE
+    -O2 -w -DRPI4 -fno-rtti
+    -include ${WS_DIR}/win/compat.h)
+
 add_executable(OledSimulator WIN32 ${APP_SOURCES} ${META_OBJS})
 target_include_directories(OledSimulator PRIVATE ${COMMON_INCLUDES})
 target_compile_options(OledSimulator PRIVATE -Wall -Wextra -O2)
@@ -260,6 +306,7 @@ target_link_libraries(OledSimulator PRIVATE
     imgui_lib
     oled_ui_lib
     sid_lsfp_lib
+    websid_lib
     ${LS_DIR}/lib/libsidplayfp.a
     ${LS_DIR}/lib/libresidfp.a
     d3d11
