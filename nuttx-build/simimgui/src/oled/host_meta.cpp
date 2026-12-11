@@ -38,12 +38,18 @@
 
 #include "host_meta.h"
 
-/* 构建时由 objcopy 生成。用弱符号：万一构建时 refs/ 不在，链接仍然能成，
- * 只是数据库为空（页面上不显示子曲名）。 */
+/* 构建时由 objcopy 生成，只有 CMake 找到 refs/hvsc/DOCUMENTS 时才有。
+ *
+ * **不能用 `__attribute__((weak))` 兜底。** MinGW/PE 上一个"长度未知的
+ * 弱数组"生成的是 `.rdata$.refptr.xxx` 重定位，符号不存在时 ld 照样报
+ * `undefined reference` —— 弱属性对数组无效。所以改成编译期开关：没有
+ * 那两段 blob 时整段代码不参与编译。 */
+#ifdef HAVE_META_BLOBS
 extern "C" const unsigned char _binary_stil_txt_start[];
 extern "C" const unsigned char _binary_stil_txt_end[];
 extern "C" const unsigned char _binary_songlen_md5_start[];
 extern "C" const unsigned char _binary_songlen_md5_end[];
+#endif
 
 #define META_MAX_SUB   16
 #define LINE_MAX       1024
@@ -60,10 +66,15 @@ Blob stil_blob()
 {
     Blob b;
 
+#ifdef HAVE_META_BLOBS
     b.p = (const char *)_binary_stil_txt_start;
     b.n = (size_t)(_binary_stil_txt_end - _binary_stil_txt_start);
 
     if (b.p == NULL || b.n < 32) { b.p = ""; b.n = 0; }
+#else
+    b.p = "";
+    b.n = 0;
+#endif
     return b;
 }
 
@@ -71,11 +82,16 @@ Blob songlen_blob()
 {
     Blob b;
 
+#ifdef HAVE_META_BLOBS
     b.p = (const char *)_binary_songlen_md5_start;
     b.n = (size_t)(_binary_songlen_md5_end
                    - _binary_songlen_md5_start);
 
     if (b.p == NULL || b.n < 32) { b.p = ""; b.n = 0; }
+#else
+    b.p = "";
+    b.n = 0;
+#endif
     return b;
 }
 

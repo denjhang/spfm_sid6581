@@ -231,7 +231,17 @@ if(EXISTS ${HVSC_DOC}/STIL.txt AND EXISTS ${HVSC_DOC}/Songlengths.md5)
         DEPENDS ${META_STAGE}/songlen.md5
         COMMENT "embedding Songlengths.md5")
 else()
-    message(WARNING "refs/hvsc/DOCUMENTS 不在：子曲名/时长数据库将为空")
+    message(WARNING
+        "refs/hvsc/DOCUMENTS 不在：子曲名/时长数据库将为空。"
+        "（不是错误 —— 发出去的源码包不带 HVSC；host_meta.cpp 走 "
+        "HAVE_META_BLOBS 关闭的那条分支。）")
+endif()
+
+# host_meta.cpp 只在真的嵌了那两段 blob 时才引用 _binary_*_start/_end。
+# MinGW/PE 上"长度未知的弱数组"照样是 undefined reference（弱属性对数组
+# 无效），所以这里是编译期开关，不靠链接器兜底。
+if(META_OBJS)
+    target_compile_definitions(oled_ui_lib PRIVATE HAVE_META_BLOBS)
 endif()
 set(LS_SRC ${REPO_ROOT}/third_party/upstream/libsidplayfp-3.2.0/src)
 
