@@ -52,6 +52,27 @@ int  host_player_get_model(void);
 int  host_player_header_model(void);
 int  host_player_used_model(void);
 
+/* ---- 音频核心（单选）----
+ *
+ *   HOST_CORE_AUTO(0)    按文件头选：v4E -> WebSid，其它 -> libsidplayfp
+ *   HOST_CORE_LSFP(1)    强制 libsidplayfp（reSIDfp，音质基准）
+ *   HOST_CORE_WEBSID(2)  强制 WebSid（原生认 v4E）
+ *
+ * 和 backend/model 一样是初始化参数，改了要 host_player_reload() 才生效。
+ * host_player_active_core() 报的是**本次**真用的那个（自动模式的解析结果）。 */
+void host_player_set_core(int core);
+int  host_player_get_core(void);
+int  host_player_active_core(void);
+
+/* 用户选的那个核心在这个文件上会落到谁；-1 = 解析不出来。 */
+int  host_player_resolve_core(const char *path);
+
+/* 这个核心能不能开这个文件（界面把不能选的灰掉）。 */
+int  host_player_core_can_open(int core, const char *path);
+
+/* 正在播（或上一次播）的文件路径。 */
+const char *host_player_current_path(void);
+
 /* 主窗口句柄（DirectSound 的 SetCooperativeLevel 要用）。
  * main.cpp 建完窗口就调一次。 */
 void host_player_set_hwnd(void *hwnd);

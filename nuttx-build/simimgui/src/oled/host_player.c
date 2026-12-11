@@ -21,7 +21,7 @@
 #include "host_player.h"
 #include "host_sidstate.h"
 #include "host_audio.h"
-#include "host_sidengine.h"
+#include "host_engine.h"
 #include "host_meta.h"
 
 #include "sid_rsid.h"
@@ -157,6 +157,29 @@ void host_player_set_backend(int backend) { s_backend = backend; }
 void host_player_set_model(int model) { s_model = model; }
 int  host_player_get_model(void)      { return s_model; }
 
+/* 音频核心：0 = 自动（按文件头），1 = libsidplayfp，2 = WebSid。
+ * 和 backend / model 一样是**初始化参数**，改了要重开才生效。 */
+void host_player_set_core(int core) { host_engine_set_core(core); }
+int  host_player_get_core(void)     { return host_engine_get_core(); }
+
+/* 本次实际用的核心（自动模式下解析出来的）。-1 = 没在播。 */
+int  host_player_active_core(void)  { return host_engine_active_core(); }
+
+/* 用户选的（含"自动"）在这个文件上会落到哪个核心 —— 界面显示用。 */
+int  host_player_resolve_core(const char *path)
+{
+    return host_engine_resolve_core(host_engine_get_core(), path);
+}
+
+/* 这个核心能不能开这个文件；界面把不能选的灰掉。 */
+int  host_player_core_can_open(int core, const char *path)
+{
+    return host_engine_core_can_open(core, path);
+}
+
+/* 正在播（或上一次播）的文件路径。界面用它问"这个核心能不能开"。 */
+const char *host_player_current_path(void) { return s_path; }
+
 /* 界面要看的两个值：文件头声明了什么、实际用的什么。
  * 都从引擎现取，不在这里缓存 —— 缓存就会和真实状态对不上。 */
 int host_player_header_model(void) { return s_hdr_model; }
@@ -204,6 +227,29 @@ static void path_dirname(const char *path, char *out, size_t cap)
     }
 }
 
+/* 取文件名（不含目录），用来判断"当前这首是目录里的第几个"。
+ *
+ * **必须同时认 '\' 和 '/'。** 以前这里（以及 dir_index_of /
+ * player_advance_track / skip_file 里的同一段）只拿 strrchr(paths[i], '/')
+ * 的结果和当前路径的末段比大小 —— 在 Windows 上 paths[] 是 "%s/%s"
+ * 拼的（正斜杠），而 s_path 里带的是反斜杠（或混着两种），
+ * "c > b" 这种指针比较就把下标算到别的地方去了，于是 file_cur 一直
+ * 报 1。用户看到的现象就是：从 ImGui 文件浏览器切了曲，OLED 那边
+ * 文件列表的"正在播"还停在老位置。
+ */
+static const char *path_name_ptr(const char *path)
+{
+    const char *a = strrchr(path, 0x5C);
+    const char *b = strrchr(path, '/');
+
+    return (a > b) ? a + 1 : (b ? b + 1 : path);
+}
+
+static int path_name_eq(const char *x, const char *y)
+{
+    return strcmp(path_name_ptr(x), path_name_ptr(y)) == 0;
+}
+
 /* 取文件名（不含目录）。 */
 static void path_basename(const char *path, char *out, size_t cap)
 {
@@ -237,14 +283,8 @@ static int dir_index_of(const char *path)
     n = scan_dir(s_dir, paths, 256);
     if (n <= 0) return 1;
 
-    for (i = 0; i < n; i++) {
-        const char *a = strrchr(paths[i], '/');
-        const char *b = strrchr(path, '/');
-        const char *c = strrchr(path, 0x5C);
-        const char *nm = (c > b) ? c : b;
-
-        if (a && nm && strcmp(a, nm) == 0) return i + 1;
-    }
+    for (i = 0; i < n; i++)
+        if (path_name_eq(paths[i], path)) return i + 1;
     return 1;
 }
 
@@ -422,14 +462,8 @@ static void player_advance_track(void)
         return;
     }
 
-    for (i = 0; i < n; i++) {
-        const char *a = strrchr(paths[i], '/');
-        const char *b = strrchr(s_path, '/');
-        const char *c = strrchr(s_path, 0x5C);
-        const char *cur_name = (c > b) ? c : b;
-
-        if (a && cur_name && strcmp(a, cur_name) == 0) { cur = i; break; }
-    }
+    for (i = 0; i < n; i++)
+        if (path_name_eq(paths[i], s_path)) { cur = i; break; }
 
     i = (cur < 0) ? 0 : (cur + 1) % n;
     s_builtin_idx = -1;
@@ -707,14 +741,8 @@ void host_player_skip_file(int delta)
     n = scan_dir(s_dir, paths, 256);
     if (n <= 0) return;
 
-    for (i = 0; i < n; i++) {
-        const char *a = strrchr(paths[i], '/');
-        const char *b = strrchr(s_path, '/');
-        const char *c = strrchr(s_path, 0x5C);
-        const char *cur_name = (c > b) ? c : b;
-
-        if (a && cur_name && strcmp(a, cur_name) == 0) { cur = i; break; }
-    }
+    for (i = 0; i < n; i++)
+        if (path_name_eq(paths[i], s_path)) { cur = i; break; }
 
     if (cur < 0) cur = 0;
     i = (cur + delta + n * 4) % n;

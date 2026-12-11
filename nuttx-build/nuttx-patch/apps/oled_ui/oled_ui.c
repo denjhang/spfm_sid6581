@@ -637,9 +637,9 @@ static lm_page_t term_page = { &term_ops, "Console", NULL, 0 };
  *
  * 视觉（方案 A：空心矩形 + 按下实心）：
  *   未按白键   lm_frame   3x10（左右两列 + 上下边，内芯 1 px 空）
- *   按下白键   lm_box     实心填充
+ *   按下白键   下半截 lm_box 实心（最底一行不动）
  *   未按黑键   lm_box + alpha 0.5（Bayer 抖动 = 麻点矩形），2x6
- *   按下黑键   lm_box     实心
+ *   按下黑键   下半截 lm_box 实心（2x3，上半截保持挖空）
  *   绘制顺序：白键底 -> 按下的白键 -> 黑键（最后画，否则被白键填充咬掉）
  *
  * 键位判定用**寄存器阈值表**，不在这里算 log2：
@@ -859,7 +859,9 @@ static void pk_draw_voice(lm_gfx_t *g, int y, const pk_voices_t *v)
     }
 
   /* 2) 黑键：2 px x 6 px，骑在两条白键的交界上。
-   *    三种样式都是"未按 = 挖空（暗），按下 = 填充（亮）"。 */
+   *    三种样式都是"未按 = 挖空（暗），按下 = 填充（亮）"。
+   *    点亮只填**下半截**（2x3），和白键"只反下半部分"的规矩一致 ——
+   *    填整块的话黑键一亮面积是白键的两倍，看着像整个键都被反色了。 */
   for (k = 0; k < PK_KEYS; k++)
     {
       int x;
@@ -885,7 +887,17 @@ static void pk_draw_voice(lm_gfx_t *g, int y, const pk_voices_t *v)
 
       if (pk_voices_hit(v, k))
         {
-          lm_box(g, (float)x, (float)y, (float)PK_BLACK_W, (float)PK_BLACK_H);
+          /* **只点亮下半截。** 以前这里填的是整块 2x6，黑键一亮面积就是
+           * 白键的两倍，看着像"整个键都被反色了"（用户 2026-12-11 报的）。
+           * 现在照白键的规矩来：从 `y + PK_BLACK_H/2 = y+3` 起，只填
+           * 剩下 3 行。上半截保持未按时的挖空（暗），亮暗分界在半腰，
+           * 和白键按下的分界线是同一条视觉规则。
+           *
+           * 白键那边还要额外少填最底一行（键盘下沿要连贯），黑键浮在
+           * 白键上面、不参与外轮廓，所以这里填满下半截即可。 */
+          lm_box(g, (float)x, (float)(y + PK_BLACK_H / 2),
+                 (float)PK_BLACK_W,
+                 (float)(PK_BLACK_H - PK_BLACK_H / 2));
         }
     }
 }
@@ -954,6 +966,7 @@ typedef struct
   int          file_sel;       /* 文件列表光标（0 基） */
   lm_spring_t  file_cur;       /* 文件列表光标的 y（行号单位） */
   int          file_n_seen;    /* 上次看到的 file_list_n */
+  int          file_play_seen; /* 上次看到的 file_cur，变了要跟过去 */
   int          fq_idx[ST_SUB_ROWS];
   char         fq_txt[ST_SUB_ROWS][MSHM_SUB_NAME + 1];
 } status_t;
@@ -1037,6 +1050,7 @@ static void st_enter(lm_page_t *p)
   s->list_mode    = 0;
   s->file_sel     = 0;
   s->file_n_seen  = -1;
+  s->file_play_seen = -1;
   lm_spring_init(&s->file_cur, LM_MOTION_SNAPPY, 0.f, 6.f);
   {
     int i;
@@ -1104,6 +1118,22 @@ static void st_update(lm_page_t *p, float dt)
             s->file_n_seen = fn;
             s->file_sel = (fc >= 0 && fc < fn) ? fc : 0;
             lm_spring_snap(&s->file_cur, (float)s->file_sel);
+          }
+
+        /* **判断"换曲"不能只看 file_list_n。** 同一个目录里换一首，
+         * 条数一个都没变（110 首还是 110 首），可是"正在播的是第几首"
+         * 从 4 变成了 5。只认条数的话，从 ImGui 文件浏览器切曲之后，
+         * OLED 文件列表的光标和左侧三角就一直停在老文件上 —— 用户
+         * 2026-12-11 报的就是这个。子曲列表上面那段早就有 sub_play_seen
+         * 做同一件事，文件列表漏了这份。 */
+        if (fc != s->file_play_seen)
+          {
+            s->file_play_seen = fc;
+            if (fc >= 0 && fc < fn)
+              {
+                s->file_sel = fc;
+                lm_spring_set(&s->file_cur, (float)s->file_sel);
+              }
           }
 
         if (s->file_sel >= fn) s->file_sel = fn > 0 ? fn - 1 : 0;
