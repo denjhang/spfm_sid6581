@@ -13,6 +13,10 @@ PREFIX="$ROOT/third_party/local"
 UP="$ROOT/third_party/upstream"
 
 export MSYSTEM=MINGW64
+# libsidplayfp 3.2.0 用 pkg-config 找 libresidfp；不指这个路径它就会
+# "Package 'libresidfp' not found" 然后静默编出没有 ReSIDfpBuilder 的库
+# （症状：链接时 undefined reference to ReSIDfpBuilder::ReSIDfpBuilder）。
+export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export PATH=/mingw64/bin:/usr/bin:/bin
 
 build() {
@@ -29,7 +33,7 @@ build() {
 }
 
 build libresidfp-1.3.0
-build libsidplayfp-3.1.2
+build libsidplayfp-3.2.0
 
 echo "=== libraries"
 ls -l "$PREFIX/lib"/lib{sidplayfp,residfp}.a

@@ -19,6 +19,17 @@ third_party/upstream/*/config.status
 third_party/upstream/*/libtool
 third_party/upstream/*/stamp-h1
 
+# 上游配置/编译产物（3.2.0 那棵树是在原地 ./configure && make 过的）
+third_party/upstream/*/Makefile
+third_party/upstream/**/Makefile
+third_party/upstream/*/*.pc
+third_party/upstream/**/.deps/
+third_party/upstream/**/.libs/
+third_party/upstream/**/.dirstamp
+third_party/upstream/**/*.o
+third_party/upstream/**/*.lo
+third_party/upstream/**/*.a
+
 # libtool descriptors; the static libraries next to them are what we link
 *.la
 
