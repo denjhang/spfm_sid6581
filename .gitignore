@@ -76,3 +76,6 @@ refs/pxa/
 
 # walkthrough evidence (regenerate with python nuttx-build/run_walk.py)
 nuttx-build/walkout/
+
+# 发版脚本的说明文本（跟源码一起走，不算构建产物）
+!nuttx-build/tmp/relnotes-*.md
