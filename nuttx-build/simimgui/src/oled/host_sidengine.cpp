@@ -1,4 +1,4 @@
-/* host_sidengine.cpp - 模拟器的播放引擎：原版 libsidplayfp，只用公开 API
+/* host_sidengine.cpp - 音频核心 A：原版 libsidplayfp（reSIDfp），只用公开 API
  *
  * ## 播放就是原版，一个字没改
  *
@@ -25,6 +25,7 @@
  * 就是原版给的答案。
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <memory>
@@ -39,9 +40,32 @@
 
 #include "host_sidengine.h"
 #include "host_sidstate.h"
+#include "host_v4e.h"         /* PSID v4E（0x4E）-> v5，只在内存里 */
 #include "mirror_shm.h"       /* MSHM_SID_CHIPS */
 
 namespace {
+
+/* 读整个文件。v4E 要在内存里改写，不能走 SidTune(path) 直接开。 */
+bool slurp(const char *path, std::vector<uint8_t> &out)
+{
+    FILE *f = fopen(path, "rb");
+
+    if (!f) return false;
+
+    out.clear();
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return false; }
+
+    long sz = ftell(f);
+    if (sz <= 0) { fclose(f); return false; }
+    rewind(f);
+
+    out.resize((size_t)sz);
+    size_t got = fread(out.data(), 1, (size_t)sz, f);
+    fclose(f);
+
+    if (got != (size_t)sz) return false;
+    return true;
+}
 
 struct Engine
 {
@@ -50,20 +74,26 @@ struct Engine
     std::unique_ptr<ReSIDfpBuilder> builder;
 
     /* play() 一次产出的样本可能比调用方要的多，剩下的留在这里；
-     * 丢掉一个样本等于把整首曲子往前挪。和 demo/lsfpref 一样。 */
+     * 丢掉一个样本等于把整首曲子往前挪。和 demo/lsfpref 一样。
+     *
+     * **按交织立体声存**（L,R,L,R…）。以前这里存的是已经下混好的单声道，
+     * 于是不管 core 算出多漂亮的声像，出了 ls_engine_fill() 就只剩一条
+     * 声道 —— 用户 2026-12-11 报的"3SID/4SID 听不出左右"有一半是这个
+     * 造成的。单声道接口 ls_engine_fill() 仍然从这个缓冲里下混，行为不变。 */
     std::vector<short> pending;
-    size_t             pend_pos;
-    std::vector<short> work;
+    size_t             pend_pos;   /* 单位是 short（交织样本），不是帧 */
+    std::vector<short> work;       /* play() 一次产出的交织立体声 */
 
     unsigned  cycles;      /* 每轮跑的 6502 周期数，和 demo 的 5000 一致 */
     int       rate;
     int       ended;
     int       pal;
+    int       downmix;     /* 多芯片时把 L/R 平均成单声道，见 open 里的说明 */
     double    frame_ms;
     long long frames;      /* 已交给声卡的样本数 = 播放位置 */
 
     Engine()
-        : pend_pos(0), cycles(5000), rate(44100), ended(0), pal(1),
+        : pend_pos(0), cycles(5000), rate(44100), ended(0), pal(1), downmix(0),
           frame_ms(19.96), frames(0) {}
 };
 
@@ -95,10 +125,10 @@ void publish_regs(Engine *e)
 
 } /* namespace */
 
-extern "C" int host_engine_open(const char *path, int subsong, int rate,
+extern "C" int ls_engine_open(const char *path, int subsong, int rate,
                                 int model, char *err, size_t errlen)
 {
-    host_engine_close();
+    ls_engine_close();
 
     if (err && errlen) err[0] = 0;
 
@@ -111,8 +141,36 @@ extern "C" int host_engine_open(const char *path, int subsong, int rate,
     e->rate = rate > 0 ? rate : 44100;
     e->player.reset(new (std::nothrow) sidplayfp());
     e->builder.reset(new (std::nothrow) ReSIDfpBuilder("residfp"));
-    e->tune.reset(new (std::nothrow) SidTune(path));
-    if (!e->player || !e->builder || !e->tune) {
+    if (!e->player || !e->builder) {
+        if (err && errlen) snprintf(err, errlen, "out of memory");
+        delete e;
+        return -1;
+    }
+
+    /* PSID/RSID v4E（0x4E）是 WebSid 的扩展格式，libsidplayfp 只认 1..5。
+     * 在内存里改写成 v5 再交给它 —— 盘上文件一个字节都不动。
+     * 普通文件仍然走原来的 SidTune(path)，路径/错误串完全不变。 */
+    {
+        std::vector<uint8_t> raw;
+
+        if (slurp(path, raw) && host_v4e_is(raw.data(), raw.size())) {
+            uint8_t *v5 = NULL;
+            size_t   v5len = 0;
+
+            if (host_v4e_to_v5(raw.data(), raw.size(), &v5, &v5len,
+                               err, errlen) != 0) {
+                delete e;
+                return -1;
+            }
+
+            e->tune.reset(new (std::nothrow) SidTune(v5, (uint_least32_t)v5len));
+            free(v5);          /* SidTune 自己留了一份拷贝 */
+        } else {
+            e->tune.reset(new (std::nothrow) SidTune(path));
+        }
+    }
+
+    if (!e->tune) {
         if (err && errlen) snprintf(err, errlen, "out of memory");
         delete e;
         return -1;
@@ -176,6 +234,19 @@ extern "C" int host_engine_open(const char *path, int subsong, int rate,
 
     e->player->initMixer(true);     /* 立体声，和 demo / lsfpref 一样 */
 
+    /* 混回单声道时怎么取。
+     *
+     * 单芯片：SimpleMixer 走 stereo_OneChip，左右是**同一个**函数，
+     *   取左 = 取右，所以保持原样（和 lsfpref 逐字节一致）。
+     *
+     * 多芯片：libsidplayfp 会按声像把芯片分到左右。实测
+     *   `_SID Happens/Quad_Core_4SID.sid`（原生 v5，panning 左右交替）
+     *   右声道能量是左的 **66 倍** —— 只取左等于只听到最轻的那一块芯片。
+     *   2SID/3SID 的固定矩阵也一样（左 = C1 + 0.5*C2，右 = 0.5*C1 + C2）。
+     *   所以多芯片时取 (L+R)/2。
+     */
+    e->downmix = (e->player->installedSIDs() > 1) ? 1 : 0;
+
     int buf = e->player->getBufSize(e->cycles);
     if (buf <= 0) buf = e->rate / 100 * 2;
     e->work.assign((size_t)buf, 0);
@@ -193,57 +264,102 @@ extern "C" int host_engine_open(const char *path, int subsong, int rate,
     return 0;
 }
 
-extern "C" void host_engine_close(void)
+extern "C" void ls_engine_close(void)
 {
     delete g;
     g = NULL;
 }
 
-extern "C" size_t host_engine_fill(short *buf, size_t frames)
+/* 跑一轮 play()+mix()，把产出的**交织立体声**放进 pending[0..] 并重置
+ * 读位置。曲子跑完（或 play 报错）就不动 pending，让调用方看到空块。 */
+static void gen_block(Engine *e)
+{
+    while (!e->ended) {
+        int res = e->player->play(e->cycles);
+        if (res < 0) {
+            e->ended = 1;
+            return;
+        }
+        if (res == 0) continue;
+
+        unsigned mixed = e->player->mix(e->work.data(), (unsigned)res);
+        unsigned got   = mixed / 2;         /* 交织立体声 -> 帧 */
+        if (got == 0) continue;
+
+        e->pending.assign(e->work.begin(), e->work.begin() + mixed);
+        e->pend_pos = 0;
+
+        e->frames += (long long)got;
+        publish_regs(e);
+        return;
+    }
+}
+
+extern "C" size_t ls_engine_fill(short *buf, size_t frames)
 {
     if (!g || !buf || frames == 0) return 0;
 
     size_t done = 0;
 
-    while (done < frames && g->pend_pos < g->pending.size())
-        buf[done++] = g->pending[g->pend_pos++];
+    while (done < frames) {
+        if (g->pend_pos >= g->pending.size()) gen_block(g);
+        if (g->pend_pos >= g->pending.size()) break;      /* 结束 */
 
-    if (g->pend_pos >= g->pending.size()) {
-        g->pending.clear();
-        g->pend_pos = 0;
-    }
+        size_t avail = (g->pending.size() - g->pend_pos) / 2;
+        size_t n     = frames - done;
+        if (n > avail) n = avail;
 
-    while (done < frames && !g->ended) {
-        int res = g->player->play(g->cycles);
-        if (res < 0) {
-            g->ended = 1;
-            break;
-        }
-        if (res == 0) continue;
+        const short *src = g->pending.data() + g->pend_pos;
 
-        unsigned mixed = g->player->mix(g->work.data(), (unsigned)res);
-        unsigned got   = mixed / 2;         /* 交织立体声 -> 单声道 */
-        if (got == 0) continue;
+        if (g->downmix) {
+            size_t i;
 
-        size_t i = 0;
-        for (; i < got && done < frames; i++)
-            buf[done++] = g->work[i * 2];
+            for (i = 0; i < n; i++)
+                buf[done + i] = (short)(((int)src[i * 2] + (int)src[i * 2 + 1] + 1) / 2);
+        } else {
+            size_t i;
 
-        if (i < got) {
-            g->pending.resize(got - i);
-            for (size_t k = i; k < got; k++)
-                g->pending[k - i] = g->work[k * 2];
-            g->pend_pos = 0;
+            for (i = 0; i < n; i++)
+                buf[done + i] = src[i * 2];
         }
 
-        g->frames += (long long)got;
-        publish_regs(g);
+        g->pend_pos += n * 2;
+        done += n;
     }
 
     return done;
 }
 
-extern "C" double host_engine_elapsed(void)
+/* 立体声版本：返回**帧数**，写入 2*frames 个 short（L,R 交织）。
+ *
+ * core 本来就按 2SID/3SID 固定矩阵或 v5 panning 把芯片分到左右，这里
+ * 一个字节都不改地交给声卡。用户 2026-12-11 说"听不到 LR 分离"，
+ * 根因是宿主层（这里是 AUD_CH=1 的下混），不是仿真核心。 */
+extern "C" size_t ls_engine_fill_stereo(short *buf, size_t frames)
+{
+    if (!g || !buf || frames == 0) return 0;
+
+    size_t done = 0;
+
+    while (done < frames) {
+        if (g->pend_pos >= g->pending.size()) gen_block(g);
+        if (g->pend_pos >= g->pending.size()) break;
+
+        size_t avail = (g->pending.size() - g->pend_pos) / 2;
+        size_t n     = frames - done;
+        if (n > avail) n = avail;
+
+        memcpy(buf + done * 2, g->pending.data() + g->pend_pos,
+               n * 2 * sizeof(short));
+
+        g->pend_pos += n * 2;
+        done += n;
+    }
+
+    return done;
+}
+
+extern "C" double ls_engine_elapsed(void)
 {
     if (!g || g->rate <= 0) return 0.0;
     /* 已送去声卡的样本数 / 采样率 = 播放位置本身。 */
@@ -254,7 +370,7 @@ extern "C" double host_engine_elapsed(void)
  * 取 libsidplayfp 自己的 info()，不是我们传进去的参数 —— 这样"文件头
  * 声明的模型到底有没有被采纳"是可以直接读出来的，不用靠听。 */
 /* 本曲用了几块 SID（libsidplayfp 的 installedSIDs()）。 */
-extern "C" int host_engine_sid_chips(void)
+extern "C" int ls_engine_sid_chips(void)
 {
     if (!g || !g->player) return 0;
 
@@ -262,7 +378,7 @@ extern "C" int host_engine_sid_chips(void)
 }
 
 /* 第 chip 块芯片**实际选中**的模型：0 = 6581，1 = 8580，-1 = 未知。 */
-extern "C" int host_engine_chip_model(int chip)
+extern "C" int ls_engine_chip_model(int chip)
 {
     if (!g || !g->player || chip < 0) return -1;
 
@@ -274,7 +390,7 @@ extern "C" int host_engine_chip_model(int chip)
 }
 
 /* 第 chip 块芯片在**文件头**里声明的模型（-1 = 没写/两者皆可）。 */
-extern "C" int host_engine_chip_header_model(int chip)
+extern "C" int ls_engine_chip_header_model(int chip)
 {
     if (!g || !g->tune || chip < 0) return -1;
 
@@ -285,7 +401,7 @@ extern "C" int host_engine_chip_header_model(int chip)
     }
 }
 
-extern "C" int host_engine_model(void)
+extern "C" int ls_engine_model(void)
 {
     if (!g || !g->player) return -1;
 
@@ -296,7 +412,7 @@ extern "C" int host_engine_model(void)
     }
 }
 
-extern "C" int host_engine_header_model(void)
+extern "C" int ls_engine_header_model(void)
 {
     if (!g || !g->tune) return -1;
 
@@ -307,7 +423,7 @@ extern "C" int host_engine_header_model(void)
     }
 }
 
-extern "C" const char *host_engine_md5(void)
+extern "C" const char *ls_engine_md5(void)
 {
     static char md5[SidTune::MD5_LENGTH + 1];
 
@@ -320,6 +436,6 @@ extern "C" const char *host_engine_md5(void)
     return md5;
 }
 
-extern "C" int host_engine_ended(void)  { return g ? g->ended : 1; }
-extern "C" int host_engine_pal(void)    { return g ? g->pal : 1; }
-extern "C" double host_engine_frame_ms(void) { return g ? g->frame_ms : 19.96; }
+extern "C" int ls_engine_ended(void)  { return g ? g->ended : 1; }
+extern "C" int ls_engine_pal(void)    { return g ? g->pal : 1; }
+extern "C" double ls_engine_frame_ms(void) { return g ? g->frame_ms : 19.96; }

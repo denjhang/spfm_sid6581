@@ -56,7 +56,7 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (host_engine_open(argv[1], 0, 44100, 0, err, sizeof err) != 0) {
+    if (ls_engine_open(argv[1], 0, 44100, 0, err, sizeof err) != 0) {
         fprintf(stderr, "open: %s\n", err);
         return 1;
     }
@@ -68,7 +68,7 @@ int main(int argc, char **argv)
 
     want = (long long)(seconds * 44100.0);
     while (written < want) {
-        size_t n = host_engine_fill(buf, 4096);
+        size_t n = ls_engine_fill(buf, 4096);
         if (n == 0) break;
         if (written + (long long)n > want) n = (size_t)(want - written);
         fwrite(buf, 2, n, out);
@@ -82,7 +82,7 @@ int main(int argc, char **argv)
         if (fix) { wav_header(fix, 44100, (unsigned)written); fclose(fix); }
     }
 
-    host_engine_close();
+    ls_engine_close();
     printf("frames=%lld (%.3f s)\n", written, (double)written / 44100.0);
     return 0;
 }

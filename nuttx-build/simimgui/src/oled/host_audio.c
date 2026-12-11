@@ -26,12 +26,20 @@
 #include <dsound.h>
 
 #include "host_audio.h"
-#include "host_sidengine.h"
+#include "host_engine.h"
 
 #define AUD_RATE      44100
 #define AUD_USEC_BUF  10000       /* 10 ms 一块 */
 #define AUD_BUFS      8           /* 80 ms 总延迟 */
-#define AUD_CH        1           /* 单声道 */
+
+/* **立体声。** 这里一直是 1（单声道），是"3SID/4SID 听不出左右"的另一半
+ * 根因：两个核心都按文件头的声像把芯片分到左右（libsidplayfp 的 2/3 芯片
+ * 固定矩阵、v5 panning，WebSid 的 v4E _target_chan），算完进了
+ * host_engine_fill() 就被平均成一条声道，声卡这里又只有一条声道。
+ * 2026-12-11 起声卡开 2 声道，用 host_engine_fill_stereo()；单芯片时
+ * 两个核心的左右本来就相同（reSIDfp stereo_OneChip / copyMonoSignal），
+ * 听感和以前一样。 */
+#define AUD_CH        2
 
 static volatile int s_running;
 static int          s_backend = -1;
@@ -70,11 +78,11 @@ static DWORD WINAPI winmm_thread(LPVOID arg)
       if (h->dwFlags & WHDR_PREPARED)
         waveOutUnprepareHeader(d->hwo, h, sizeof(WAVEHDR));
 
-      got = host_engine_fill((short *)h->lpData, d->bufSamples);
+      got = host_engine_fill_stereo((short *)h->lpData, d->bufSamples);
       /* 引擎没给满（曲子结束）：剩下的补静音，不让设备读到旧数据 */
       if (got < d->bufSamples)
-        memset((short *)h->lpData + got, 0,
-               (d->bufSamples - got) * sizeof(short));
+        memset((short *)h->lpData + got * AUD_CH, 0,
+               (d->bufSamples - got) * AUD_CH * sizeof(short));
 
       h->dwBufferLength = d->bufBytes;
       h->dwFlags = 0;
@@ -111,7 +119,9 @@ static int winmm_open(void)
     return -1;
 
   s_mm.hdr   = (WAVEHDR *)calloc(s_mm.bufCount, sizeof(WAVEHDR));
-  s_mm.space = (short *)calloc((size_t)s_mm.bufCount * s_mm.bufSamples, sizeof(short));
+  /* bufSamples 是**帧**数；一块缓冲的 short 数是 bufSamples * AUD_CH */
+  s_mm.space = (short *)calloc((size_t)s_mm.bufCount * s_mm.bufSamples * AUD_CH,
+                               sizeof(short));
   if (!s_mm.hdr || !s_mm.space) {
     waveOutClose(s_mm.hwo); s_mm.hwo = NULL;
     return -1;
@@ -120,7 +130,7 @@ static int winmm_open(void)
   for (i = 0; i < s_mm.bufCount; i++) {
     WAVEHDR *h = &s_mm.hdr[i];
 
-    h->lpData         = (LPSTR)(s_mm.space + (size_t)i * s_mm.bufSamples);
+    h->lpData         = (LPSTR)(s_mm.space + (size_t)i * s_mm.bufSamples * AUD_CH);
     h->dwBufferLength = s_mm.bufBytes;
     h->dwFlags        = 0;
     waveOutPrepareHeader(s_mm.hwo, h, sizeof(WAVEHDR));
@@ -223,11 +233,13 @@ static DWORD WINAPI dsnd_thread(LPVOID arg)
     int did = 0;
 
     while (dsnd_free_bytes(d) >= d->segSize) {
-      size_t frames = d->segSize / sizeof(SHORT);
-      size_t got    = host_engine_fill(d->space, frames);
+      /* segSize 是**字节**数；一帧 = AUD_CH 个 short */
+      size_t frames = d->segSize / (sizeof(SHORT) * AUD_CH);
+      size_t got    = host_engine_fill_stereo(d->space, frames);
 
       if (got < frames)
-        memset(d->space + got, 0, (frames - got) * sizeof(SHORT));
+        memset(d->space + got * AUD_CH, 0,
+               (frames - got) * AUD_CH * sizeof(SHORT));
 
       if (dsnd_write(d, d->segSize, d->space) != 0) break;
       did++;
