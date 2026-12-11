@@ -43,6 +43,12 @@ void host_sidstate_set_song(const char *title, const char *dirname,
  * （型号按芯片分开存，见 host_sidstate_set_chips。） */
 void host_sidstate_set_tune_info(int format, int speed);
 
+/* digi 类型（WebSid 的 DigiDetector 分类，板端那一行 "FM digi" 用）：
+ *   -1 = 未知（没播 / 当前核心不是 WebSid）
+ *    0 NONE / 1 D418 / 2 M418 / 3 FM / 4 PWM / 5 PWMT
+ * rate 是 digi 采样率 Hz，0 = 未知。 */
+void host_sidstate_set_digi(int type, unsigned rate);
+
 /* 文件列表（同目录下所有 .sid 的名字，去掉扩展名）。 */
 void host_sidstate_set_file_list(const char *const *names, int n);
 

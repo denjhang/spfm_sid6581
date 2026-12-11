@@ -1370,14 +1370,26 @@ static const uint8_t pk_adsr_rank[16] =
   1, 11, 7, 4, 3, 14, 0, 12, 10, 8, 5, 6, 2, 9, 13, 15
 };
 
-/* 播放器页顶部那一行：型号 / 格式 / 中断源。
+/* 播放器页顶部那一行：型号 / 格式 / 中断源 / digi 类型。
  *
  *   0 号参数 model  ：0 = MOS6581，1 = MOS8580，其它 = "MOS ?"
  *   1 号参数 format ：0 = PSID，1 = RSID，其它 = 不显示
  *   2 号参数 speed  ：0 = VBI，1 = CIA，其它 = 不显示
+ *   3 号参数 digi   ：-1 = 未知；0..5 = WebSid 的 DigiDetector 分类
+ *
+ * digi 这一段是用户 2026-12-12 要的："FM digi 在那个中断类型后面要有
+ * 标注 digi 类型，用 FM digi 还是普通的 D418 digi。一共有几个数字类型
+ * 都可以做清楚。"
+ *
+ * WebSid 分得很细（digi.cpp 的 _typeDesc），这里一个不落地照搬：
+ *   0 NONE / 1 D418 / 2 M418 / 3 FM / 4 PWM / 5 PWMT
+ *
+ * 为什么值得显示：**libsidplayfp/reSIDfp 不做 FM 和 PWM 两类重建**，
+ * 这两类曲子用它会退化成噪声（用户报的 Vicious_SID_2-15638Hz 就是 FM）。
+ * 屏幕上写着 "FM digi" 就是"这首必须用 WebSid"的现场证据。
  *
  * 抽成函数是为了让自检钩子能用**同一份**拼装逻辑，不出现两份实现。 */
-static void pk_tune_line(int chips, int model, int format, int speed,
+static void pk_tune_line(int chips, int model, int format, int speed, int digi,
                          char *out, size_t cap)
 {
   const char *mdl = (model == 1) ? "MOS8580"
@@ -1406,6 +1418,15 @@ static void pk_tune_line(int chips, int model, int format, int speed,
     n += snprintf(out + n, cap - (size_t)n, " %s", fmt);
   if (spd[0] != ' ' && n < (int)cap)
     n += snprintf(out + n, cap - (size_t)n, " %s", spd);
+
+  /* digi 类型。NONE 和“未知”都不写 —— 那两种情况下这一行
+   * 已经满了，多一个 "no digi" 只是占地方。 */
+  {
+    static const char *dgi[6] = { "", "D418", "M418", "FM", "PWM", "PWMT" };
+
+    if (digi >= 0 && digi <= 5 && dgi[digi][0] != ' ' && n < (int)cap)
+      n += snprintf(out + n, cap - (size_t)n, " %s digi", dgi[digi]);
+  }
 }
 
 /* 算出四段的像素宽度：w[0]=attack w[1]=decay w[2]=sustain(电平,固定) w[3]=release。
@@ -1484,9 +1505,9 @@ static void pk_adsr(lm_gfx_t *g, int x, int y, uint8_t ad, uint8_t sr)
 #ifdef OLED_UI_TEST_HOOKS
 /* 自检钩子：顶部那行"型号 格式 中断源"的拼装。 */
 void oled_ui_test_tune_line(int chips, int model, int format, int speed,
-                            char *out, int cap)
+                            int digi, char *out, int cap)
 {
-  pk_tune_line(chips, model, format, speed, out, (size_t)cap);
+  pk_tune_line(chips, model, format, speed, digi, out, (size_t)cap);
 }
 
 void oled_ui_test_adsr(int ad, int sr, int wx[4], int *sus_y_out,
@@ -1729,7 +1750,7 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
   lm_font(g, LM_FONT_TINY);
   {
     char line[32];
-    int  ch = 1, m = -1, f = -1, sp = -1;
+    int  ch = 1, m = -1, f = -1, sp = -1, dg = -1;
 
 #ifdef HAVE_MIRROR_SHM
     if (s_mirror_shm != NULL)
@@ -1743,9 +1764,10 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
         m  = (int)s_mirror_shm->sid_chip_model[0];
         f  = (int)s_mirror_shm->tune_format;
         sp = (int)s_mirror_shm->tune_speed;
+        dg = (int)s_mirror_shm->tune_digi;
       }
 #endif
-    pk_tune_line(ch, m, f, sp, line, sizeof(line));
+    pk_tune_line(ch, m, f, sp, dg, line, sizeof(line));
     lm_text(g, PK_X0, 84, line);
   }
 

@@ -14,6 +14,26 @@
 static int s_core     = HOST_CORE_AUTO;   /* 用户选择 */
 static int s_active   = -1;               /* 本次实际用的 */
 
+/* digi 判定的单条路径缓存。
+ *
+ * AUTO 下判一首歌要不要走 WebSid，必须真的跑一小段 WebSid 的
+ * DigiDetector（实测 ≤257 ms）。切曲时跑一次可以接受，但同一首会被问
+ * 好几次（界面显示、重新 open、切回来），所以记住上一次的结论。
+ * 只留一条：播放是顺序的，命中率已经足够。 */
+static char s_digi_path[512];
+static int  s_digi_hit;
+
+static int digi_prefers_websid(const char *path)
+{
+    if (s_digi_path[0] != '\0' && strcmp(s_digi_path, path) == 0)
+        return s_digi_hit;
+
+    s_digi_hit = ws_engine_prefers_websid(path);
+    snprintf(s_digi_path, sizeof s_digi_path, "%s", path);
+
+    return s_digi_hit;
+}
+
 void host_engine_set_core(int core)
 {
     if (core < 0 || core >= HOST_CORE_N) core = HOST_CORE_AUTO;
@@ -53,9 +73,23 @@ int host_engine_resolve_core(int core, const char *path)
 
     parsed = (path != NULL) && (host_chips_parse_file(path, &hc) == 0);
 
-    /* AUTO：v4E 交给 WebSid（原生，不用改写），其它交给 libsidplayfp
-     * （音质基准，v4E 它也能靠内存改写播，但没必要拐一道）。 */
+    /* AUTO 三档：
+     *
+     *   1. v4E（0x4E）           -> WebSid，原生认，不用改写
+     *   2. FM / PWM 类 digi      -> WebSid（reSIDfp 不做这两类的重建，
+     *                               在它那里会退化成噪声）
+     *   3. 其余                   -> libsidplayfp（音质基准）
+     *
+     * 第 2 条是用户 2026-12-12 报的：
+     *   sid/wave/Vicious_SID_2-15638Hz.sid 在 WebSid 下明显更好，
+     *   但以前 AUTO 只看文件头，它是普通 RSID v2，被判给了 libsidplayfp。
+     *
+     * 判定要真跑一小段 WebSid（实测 ≤257 ms），所以结果按路径缓存 ——
+     * 同一首选第二次（比如切回来、或者界面反复问）不再跑。 */
     if (parsed && hc.is_v4e) return HOST_CORE_WEBSID;
+
+    if (path != NULL && !(parsed && hc.is_v5))
+        return digi_prefers_websid(path) ? HOST_CORE_WEBSID : HOST_CORE_LSFP;
 
     return HOST_CORE_LSFP;
 }

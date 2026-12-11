@@ -261,6 +261,10 @@ extern "C" int ls_engine_open(const char *path, int subsong, int rate,
     g = e;
     publish_regs(e);        /* init 阶段写进去的音量/门控，开机第一屏就该看到 */
 
+    /* 核心 A 不做 digi 分类 —— 它对 FM/PWM 那两类根本没有实现，
+     * 报个"未知"比报错的类型诚实。屏幕那一行也就不写 digi 段。 */
+    host_sidstate_set_digi(-1, 0);
+
     return 0;
 }
 

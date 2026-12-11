@@ -105,6 +105,10 @@ int mirror_shm_initialize(void)
   g_shm.magic   = MSHM_MAGIC;
   g_shm.version = MSHM_VERSION;
 
+  /* 0 表示"没有 digi"，但 memset 出来的 0 会被误读成 NONE。
+   * 还没收到主机信息时应该是"未知"（-1），屏幕那一行就不写 digi 段。 */
+  g_shm.tune_digi = -1;
+
   ret = register_driver("/dev/mirrorshm", &g_mshm_ops, 0666, NULL);
   if (ret < 0)
     {

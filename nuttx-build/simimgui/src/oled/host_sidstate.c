@@ -38,6 +38,10 @@ void host_sidstate_init(void)
     memset(&s_shm, 0, sizeof(s_shm));
     s_shm.magic   = MSHM_MAGIC;
     s_shm.version = MSHM_VERSION;
+
+    /* 0 是"没有 digi"，但 memset 出来的 0 在语义上等于"NONE"。
+     * 还没开播时应该显示"未知"，所以显式置 -1。 */
+    s_shm.tune_digi = -1;
 }
 
 struct mshm_s *host_sidstate_get(void)
@@ -130,6 +134,18 @@ void host_sidstate_set_tune_info(int format, int speed)
     s_shm.tune_format = (int8_t)format;
     s_shm.tune_speed  = (int8_t)speed;
     s_shm.info_seq++;
+}
+
+/* digi 类型 / 速率。WebSid 那边**每帧**调一次（类型可能中途变），
+ * 所以这里不碰 info_seq —— 那个序号是给"曲名/进度"那批低频字段用的，
+ * 每帧 +1 会让读方以为整批都换了。 */
+void host_sidstate_set_digi(int type, unsigned rate)
+{
+    if (type < -1 || type > 5) type = -1;
+    if (rate > 0xffffu) rate = 0xffffu;
+
+    s_shm.tune_digi      = (int8_t)type;
+    s_shm.tune_digi_rate = (uint16_t)rate;
 }
 
 /* 文件列表：同一个目录里扫出来的 .sid（去掉扩展名）。

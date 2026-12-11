@@ -292,7 +292,9 @@ void OledPanel::RenderOptions()
         }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("谁在跑 6502 / SID。\n"
-                              "自动：v4E 走 WebSid，其它走 libsidplayfp。");
+                              "自动：v4E 走 WebSid；FM/PWM 类 digi 也走 WebSid\n"
+                              "（reSIDfp 不做这两类的重建，会退化成噪声）；\n"
+                              "其余走 libsidplayfp。");
         }
 
         /* 说清"实际在用哪个"。选的是"自动"时才值得说 —— 用户自己

@@ -45,7 +45,7 @@
 #endif
 
 #define MSHM_MAGIC      0x4D53484Du     /* "MSHM" */
-#define MSHM_VERSION    9               /* 9 = SID 芯片上限 4 -> 10（PSID v5） */
+#define MSHM_VERSION    10              /* 10 = tune_digi / tune_digi_rate（digi 类型） */
 
 #define MSHM_FRAME_BYTES  2048          /* 128 x 16 页 */
 #define MSHM_PAYLOAD_MAX  44            /* 上行报告 20..63 */
@@ -190,6 +190,29 @@ struct mshm_s
    */
   volatile int8_t   tune_format;
   volatile int8_t   tune_speed;
+
+  /* digi 类型（WebSid 的 DigiDetector 分类，主机写、板端读）
+   *
+   * 用户 2026-12-12："FM digi 在那个中断类型后面要有标注 digi 类型，
+   * 用 FM digi 还是普通的 D418 digi。这个好像 WebSid 有明确区分这两类，
+   * 一共有几个数字类型都可以做清楚。"
+   *
+   * WebSid 分五类（digi.cpp 的 _typeDesc 表）：
+   *
+   *   0 NONE   没有 digi
+   *   1 D418   经典 4 位 $D418 音量调制
+   *   2 M418   Mahoney 的 6~7 位 $D418（比 4 位干净）
+   *   3 FM     8 位频率调制（Vicious SID 2、LMan Vortex…）
+   *   4 PWM    老的脉冲宽度调制
+   *   5 PWMT   测试位 PWM（上游非 DEBUG 版也显示成 PWM）
+   *
+   * **-1 = 未知**（还没开播，或者当前核心不是 WebSid —— 这是
+   * libsidplayfp/reSIDfp 的已知短板：它不做 FM/PWM 重建，这类曲子
+   * 在它那里会退化成噪声）。
+   *
+   * 写入顺序照旧：先写值，最后 info_seq++。 */
+  volatile int8_t   tune_digi;
+  volatile uint16_t tune_digi_rate;     /* digi 采样率 Hz；0 = 未知 */
 
   /* ---- 子曲名列表（主机写，板端读）----
    *

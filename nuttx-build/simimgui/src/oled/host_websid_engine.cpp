@@ -51,12 +51,19 @@ extern "C" {
 #include "loaders.h"
 
 /* 上游 exporter（sidplayer.cpp）。不链接 sidplayer.cpp 的 UI 部分，
- * 只声明这三个符号 —— 它们都带 `extern "C"`。 */
+ * 只声明这几个符号 —— 它们都带 `extern "C"`。 */
 extern "C" {
 uint32_t loadSidFile(uint32_t is_mus, void *in_buffer, uint32_t in_buf_size,
                      uint32_t sample_rate, char *filename, void *basic_ROM,
                      void *char_ROM, void *kernal_ROM);
 uint32_t playTune(uint32_t selected_track, uint32_t trace_sid);
+
+/* digi 分类（sidplayer.cpp:379-391）：DigiDetector 实时检测出来的类型。
+ * 这是 WebSid 相对 reSIDfp 的**核心优势** —— 它真的把 FM/PWM 类 digi
+ * 重建出来了，reSIDfp 不做这件事。 */
+uint8_t     getDigiType(void);
+const char *getDigiTypeDesc(void);
+uint16_t    getDigiRate(void);
 
 /* memory.c：$D000-$DFFF 的镜像区（OPT_USE_INLINE_ACCESS 下就是这块） */
 extern uint8_t *_io_area;
@@ -137,6 +144,11 @@ void publish_regs(WsEngine *e)
         for (r = 0; r < 32; r++)
             host_sidstate_write_chip((int)c, (uint8_t)r, _io_area[off + r]);
     }
+
+    /* digi 分类也要跟着刷新：WebSid 的 DigiDetector 是**边播边判**的
+     * （一首曲子里类型都可能变，见上游 digi.cpp 关于 Storebror.sid 的
+     * 注释），所以每帧一起发布，不只在 open 时取一次。 */
+    host_sidstate_set_digi((int)getDigiType(), (unsigned)getDigiRate());
 }
 
 bool slurp(const char *path, std::vector<uint8_t> &out)
@@ -439,4 +451,70 @@ extern "C" int ws_engine_can_open(const char *path)
      * 会被当成"第二块地址 = count 字节"，结果只装 1 块。 */
     if (hc.is_v5) return 0;
     return 1;
+}
+
+/* 「自动」选核心：这一首该不该优先交给 WebSid
+ *
+ * 用户 2026-12-12 报的就是这个：
+ *   `sid/wave/Vicious_SID_2-15638Hz.sid` 在 WebSid 下明显更好听，
+ *   但 AUTO 把它判给了 libsidplayfp，效果反而差。
+ *
+ * 原因是 AUTO 以前只看文件头（v4E -> WebSid，其它 -> libsidplayfp），
+ * 而这首是普通的 RSID v2 —— 头里没任何特殊标记。真差别在 **digi 的
+ * 实现方式**：
+ *
+ *   编写这类曲子的手法            libsidplayfp(reSIDfp)   WebSid
+ *   D418 音量调制 (DigiD418)      能（靠"进位穿透"）      能
+ *   Mahoney 6~7 位 (M418)         能                       能
+ *   FM 频率调制 (DigiFM)          **不能**（退化成噪声）    能
+ *   PWM 脉冲宽度 (DigiPWM/PWMT)   **不能**（退化成噪声）    能
+ *
+ * 所以判据不应该是"文件头长什么样"，而是"这首会不会用到 reSIDfp 不做
+ * 的那两类 digi"。
+ *
+ * ## 怎么判：跑一小段，问 WebSid 自己
+ *
+ * DigiDetector 是**边播边判**的（最快 2 帧就出结果，实测这批曲子在 0.3 s
+ * 内都定下来了）。这里的做法是：临时开一个 WebSid 实例，喂到它报出
+ * 类型为止，然后把实例整个扔掉。
+ *
+ * 代价（实测 /tmp/classifytime）：open 1~3 ms，判 5 帧 29 ms、最长
+ * 60 帧 257 ms。低于 300 ms 的静默窗口，换曲时不会让人感觉卡。
+ *
+ * 判出 FM / PWM / PWMT 就返回 1（该交给 WebSid）；其余返回 0。
+ * WebSid 打不开的文件（官方 v5）也返回 0 —— 那时 AUTO 本来就该用 A。
+ */
+extern "C" int ws_engine_detect_digi(const char *path, int *rate)
+{
+    static short   buf[4096 * 2];
+    char           err[256] = { 0 };
+    int            type = 0, f;
+
+    if (rate) *rate = 0;
+    if (path == NULL) return -1;
+    if (!ws_engine_can_open(path)) return -1;
+
+    if (ws_engine_open(path, 0, (int)WS_RATE, -1, err, sizeof err) != 0)
+        return -1;
+
+    for (f = 0; f < 60; f++) {
+        if (ws_engine_fill_stereo(buf, 4096) == 0) break;
+
+        type = (int)getDigiType();
+        if (type != 0) break;
+    }
+
+    if (rate) *rate = (int)getDigiRate();
+
+    ws_engine_close();
+    return type;
+}
+
+extern "C" int ws_engine_prefers_websid(const char *path)
+{
+    int type = ws_engine_detect_digi(path, NULL);
+
+    /* FM(3) / PWM(4) / PWMT(5) —— reSIDfp 不做这三类的重建。
+     * NONE / D418 / M418 它在自己的模拟里就能还原，交给 A 音色更好。 */
+    return (type == 3 || type == 4 || type == 5) ? 1 : 0;
 }
