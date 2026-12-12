@@ -119,8 +119,11 @@ static inline void pio_bus_put(PIO pio, uint sm, uint32_t val) {
  * is the same order as the 20 us the old busy_wait version spent - and that
  * version's drums were perfect.
  *
- * Total cost: 3 address words + `hold` + 2 data words + idle. At hold=12 that is
- * 17 words = ~17 us per register write, against 140 us before. */
+ * Total cost: 3 address words + 1 data-setup + `hold` + 1 release + 1 idle
+ * = 6 + hold words. Each word costs exactly one PHI2 period (wait 0 then
+ * wait 1 always straddle one full cycle), so hold=12 is 18 words = 18.3 us
+ * at PAL (1.015 us), which matches the measured ~18 us. Minimum is hold=1:
+ * 7 words = 7.1 us. */
 static inline void sid_pio_write_reg(PIO pio, uint sm, uint8_t addr, uint8_t data,
                                      uint hold) {
     uint8_t a = (uint8_t)(addr & 0x1F);
