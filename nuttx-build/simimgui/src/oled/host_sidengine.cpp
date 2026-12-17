@@ -1,4 +1,5 @@
-/* host_sidengine.cpp - 音频核心 A：原版 libsidplayfp（reSIDfp），只用公开 API
+/* host_sidengine.cpp - PC EMU 用 libsidplayfp 的音频 API。
+ * Hardware 改用 CaptureBuilder 记录单 SID 写入，由板端 DMA 的空位驱动生成。
  *
  * ## 播放就是原版，一个字没改
  *
@@ -29,6 +30,8 @@
 #include <string.h>
 
 #include <memory>
+#include <atomic>
+#include "sid_capture.hpp"
 #include <vector>
 
 #include <sidplayfp/sidplayfp.h>
@@ -69,9 +72,14 @@ bool slurp(const char *path, std::vector<uint8_t> &out)
 
 struct Engine
 {
-    std::unique_ptr<sidplayfp>      player;
+    capture_t cap{};
+    size_t index = 0;
+    long long generated = 0, cursor = 0;
+    bool first = true;
+    std::unique_ptr<sidbuilder>     builder;
     std::unique_ptr<SidTune>        tune;
-    std::unique_ptr<ReSIDfpBuilder> builder;
+    std::unique_ptr<sidplayfp>      player;
+    ~Engine() { player.reset(); builder.reset(); free(cap.ev); free(cap.cyc); }
 
     /* play() 一次产出的样本可能比调用方要的多，剩下的留在这里；
      * 丢掉一个样本等于把整首曲子往前挪。和 demo/lsfpref 一样。
@@ -86,11 +94,11 @@ struct Engine
 
     unsigned  cycles;      /* 每轮跑的 6502 周期数，和 demo 的 5000 一致 */
     int       rate;
-    int       ended;
+    std::atomic<int> ended;
     int       pal;
     int       downmix;     /* 多芯片时把 L/R 平均成单声道，见 open 里的说明 */
     double    frame_ms;
-    long long frames;      /* 已交给声卡的样本数 = 播放位置 */
+    std::atomic<long long> frames;
 
     Engine()
         : pend_pos(0), cycles(5000), rate(44100), ended(0), pal(1), downmix(0),
@@ -98,6 +106,7 @@ struct Engine
 };
 
 Engine *g;
+bool hardware;
 
 /* 原版公开接口：$D400..$D41F 的最后写入值。屏幕只看 0x00..0x18。
  *
@@ -125,6 +134,9 @@ void publish_regs(Engine *e)
 
 } /* namespace */
 
+extern "C" void ls_engine_output(int hw) { hardware = hw != 0; }
+extern "C" int ls_engine_hardware(void) { return hardware; }
+
 extern "C" int ls_engine_open(const char *path, int subsong, int rate,
                                 int model, char *err, size_t errlen)
 {
@@ -140,7 +152,8 @@ extern "C" int ls_engine_open(const char *path, int subsong, int rate,
 
     e->rate = rate > 0 ? rate : 44100;
     e->player.reset(new (std::nothrow) sidplayfp());
-    e->builder.reset(new (std::nothrow) ReSIDfpBuilder("residfp"));
+    if (hardware) e->builder.reset(new (std::nothrow) CaptureBuilder(&e->cap));
+    else e->builder.reset(new (std::nothrow) ReSIDfpBuilder("residfp"));
     if (!e->player || !e->builder) {
         if (err && errlen) snprintf(err, errlen, "out of memory");
         delete e;
@@ -184,6 +197,11 @@ extern "C" int ls_engine_open(const char *path, int subsong, int rate,
 
     /* 0 = 文件自己的默认子曲。这一步不能省，跳过会让开头几个样本不同。 */
     e->tune->selectSong(subsong < 0 ? 0u : (unsigned)subsong + 1u);
+    if (hardware && e->tune->getInfo()->sidChips() != 1) {
+        if (err && errlen) snprintf(err, errlen, "Hardware requires 1 SID");
+        delete e;
+        return -1;
+    }
 
     SidConfig cfg;
     cfg.frequency       = (uint_least32_t)e->rate;
@@ -232,7 +250,7 @@ extern "C" int ls_engine_open(const char *path, int subsong, int rate,
         return -1;
     }
 
-    e->player->initMixer(true);     /* 立体声，和 demo / lsfpref 一样 */
+    if (!hardware) e->player->initMixer(true);
 
     /* 混回单声道时怎么取。
      *
@@ -272,6 +290,46 @@ extern "C" void ls_engine_close(void)
 {
     delete g;
     g = NULL;
+}
+
+// One word per write. Delay counts falling PHI2 edges before the address.
+// reg+1 == 0 is a delay without a write. Preserve order even when adjacent
+// writes are closer than the slot's 18-cycle minimum, then catch up on gaps.
+extern "C" int ls_engine_packet(unsigned char *dst, int capacity, int *command)
+{
+    Engine *e = g;
+    if (!hardware || !e || e->ended || capacity < 4) return 0;
+    *command = e->first ? (e->pal ? 1 : 2) : 3;
+    e->first = false;
+    const int hz = e->pal ? 985248 : 1022730;
+    const long long end = e->cursor + hz / 5;
+    int n = 0;
+    while (n + 4 <= capacity && e->cursor < end) {
+        auto &c = e->cap;
+        while (e->index == c.n && e->generated < end) {
+            c.n = e->index = 0;
+            if (e->player->play(5000) < 0 || c.oom) {
+                e->ended = 1;
+                return 0;
+            }
+            e->generated += 5000;
+        }
+        long long target = e->index < c.n ? (long long)c.cyc[e->index] : end;
+        bool write = e->index < c.n && target <= end && target - e->cursor < 65536;
+        if (target > end) target = end;
+        int delay = (int)std::min(65535LL, std::max(0LL, target - e->cursor));
+        dst[n++] = (unsigned char)delay;
+        dst[n++] = (unsigned char)(delay >> 8);
+        dst[n++] = write ? c.ev[e->index].reg + 1 : 0;
+        dst[n++] = write ? c.ev[e->index].val : 0;
+        if (write) {
+            auto &ev = c.ev[e->index++];
+            host_sidstate_write_chip(0, ev.reg, ev.val);
+        }
+        e->cursor += delay + (write ? 18 : 1);
+    }
+    e->frames = e->cursor * e->rate / hz;
+    return n;
 }
 
 /* 跑一轮 play()+mix()，把产出的**交织立体声**放进 pending[0..] 并重置
@@ -440,6 +498,6 @@ extern "C" const char *ls_engine_md5(void)
     return md5;
 }
 
-extern "C" int ls_engine_ended(void)  { return g ? g->ended : 1; }
+extern "C" int ls_engine_ended(void)  { return g ? g->ended.load() : 1; }
 extern "C" int ls_engine_pal(void)    { return g ? g->pal : 1; }
 extern "C" double ls_engine_frame_ms(void) { return g ? g->frame_ms : 19.96; }

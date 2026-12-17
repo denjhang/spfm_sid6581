@@ -19,6 +19,7 @@
 #include "debug_panels.h"
 #include "mirror/mirror_client.h"
 #include "mirror/mirror_hid.h"
+#include "mirror/mpy_link.h"
 #include "core/png_write.h"
 #include "core/log_panel.h"
 
@@ -42,18 +43,10 @@ const ImU32 kOn   = IM_COL32(0xD0, 0xEE, 0xFF, 0xFF);
 const ImU32 kOff  = IM_COL32(0x08, 0x0E, 0x14, 0xFF);
 const ImU32 kGrid = IM_COL32(0x1E, 0x2A, 0x36, 0xFF);
 
-int fitScale(float availW, float availH)
+float fitScale(float availW, float availH)
 {
-    /* 屏幕上下已经不放任何文字了，留白只要够描边和格线，2 px 就够。
-     * 上限从 8 提到 10：1920 宽的主窗右侧能到 9~10 倍。 */
-    float side = availW < availH ? availW : availH;
-    side -= 2.0f;
-    if (side < 32.0f) side = 32.0f;
-
-    int s = (int)(side / 128.0f);
-    if (s < 1) s = 1;
-    if (s > 10) s = 10;
-    return s;
+    const float side = availW < availH ? availW : availH;
+    return (side > 1 ? (int)side : 1) / 128.0f;
 }
 
 /* 屏幕矩形（定义在文件后面，匿名命名空间之外 —— 它是 OledPanel 的公开
@@ -64,17 +57,16 @@ static ImVec2 s_lastMax;
 // 画一块 128x128 点阵。get_pixel(x,y) 返回 0/1。
 // 如果传了 marks，就在对应格子上叠红点（h5 的 renderDiffMarks）。
 template <typename Fn>
-void DrawPanel(int scale, Fn get_pixel,
+void DrawPanel(float scale, Fn get_pixel,
                const int marks[][2] = nullptr, int markCount = 0)
 {
-    const int px = 128 * scale;
-
-    ImVec2 avail = ImGui::GetContentRegionAvail();
-    float offX = (avail.x - px) * 0.5f;
-    if (offX < 0) offX = 0;
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + offX);
-
+    const float px = 128 * scale;
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (int)((avail.x - px) * 0.5f));
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (int)((avail.y - px) * 0.5f));
     ImVec2 origin = ImGui::GetCursorScreenPos();
+    // Snap every shared edge once so adjacent dots have no gaps at fractional zoom.
+    auto edge = [scale](int i) { return (float)(int)(i * scale + 0.5f); };
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
     /* 记下这块屏的实际屏幕矩形：ScreenInput 用它判"鼠标在不在屏上"。
@@ -94,15 +86,15 @@ void DrawPanel(int scale, Fn get_pixel,
             while (x < 128 && get_pixel(x, y)) x++;
 
             dl->AddRectFilled(
-                ImVec2(origin.x + start * scale, origin.y + y * scale),
-                ImVec2(origin.x + x     * scale, origin.y + (y + 1) * scale),
+                ImVec2(origin.x + edge(start), origin.y + edge(y)),
+                ImVec2(origin.x + edge(x), origin.y + edge((y + 1))),
                 kOn);
         }
     }
 
     if (scale >= 4) {
         for (int i = 0; i <= 128; i++) {
-            float p = (float)i * scale;
+            float p = edge(i);
             dl->AddLine(ImVec2(origin.x + p, origin.y),
                         ImVec2(origin.x + p, origin.y + px), kGrid);
             dl->AddLine(ImVec2(origin.x, origin.y + p),
@@ -119,8 +111,8 @@ void DrawPanel(int scale, Fn get_pixel,
             int my = marks[i][1];
             if (mx < 0 || mx >= 128 || my < 0 || my >= 128) continue;
             dl->AddRectFilled(
-                ImVec2(origin.x + mx * scale, origin.y + my * scale),
-                ImVec2(origin.x + (mx + 1) * scale, origin.y + (my + 1) * scale),
+                ImVec2(origin.x + edge(mx), origin.y + edge(my)),
+                ImVec2(origin.x + edge((mx + 1)), origin.y + edge((my + 1))),
                 IM_COL32(0xFF, 0x3C, 0x3C, 0xD9));
         }
     }
@@ -397,7 +389,7 @@ void OledPanel::Render()
         static unsigned char fb2048[2048];
         if (MirrorHid::Snapshot(fb2048)) {
             WaitReset();                   /* 收到画面 = 这一轮"等待"结束 */
-            const int scale = fitScale(ImGui::GetContentRegionAvail().x,
+            const float scale = fitScale(ImGui::GetContentRegionAvail().x,
                                        ImGui::GetContentRegionAvail().y);
             DrawPanel(scale, [&](int x, int y) {
                 return (fb2048[(y >> 3) * 128 + x] >> (y & 7)) & 1;
@@ -421,7 +413,7 @@ void OledPanel::Render()
         DWORD waited = GetTickCount() - g_waitT0;
 
         SourceBanner("投屏模式 / 接收中", ImVec4(1.0f, 0.85f, 0.4f, 1.0f),
-                     "HID 已连上");
+                     MpyLink::Active() ? "MicroPython 已连上" : "HID 已连上");
 
         if (MirrorHid::Recovering()) {
             ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f),
@@ -462,7 +454,7 @@ void OledPanel::Render()
     /* 串口那条（兜底传输）也只在投屏模式下显示：模拟模式里屏幕必须
      * 老老实实是本机那份 oled_ui 的画，否则"我在模拟模式"这句话就不成立。 */
     if (AppMode::IsMirror() && MirrorClient::IsOpen() && MirrorClient::HaveFrame()) {
-        const int scale = fitScale(ImGui::GetContentRegionAvail().x,
+        const float scale = fitScale(ImGui::GetContentRegionAvail().x,
                                    ImGui::GetContentRegionAvail().y);
         DrawPanel(scale, [](int x, int y) { return MirrorClient::Pixel(x, y); });
         return;
@@ -470,7 +462,7 @@ void OledPanel::Render()
 
     // 回放模式
     if (PanelReplay::IsLoaded()) {
-        const int scale = fitScale(ImGui::GetContentRegionAvail().x,
+        const float scale = fitScale(ImGui::GetContentRegionAvail().x,
                                    ImGui::GetContentRegionAvail().y);
 
         // 有对拍结果就把差异点叠上去（h5 的 DIFF ✗ 红点）
@@ -494,7 +486,7 @@ void OledPanel::Render()
         return;
     }
 
-    const int scale = fitScale(ImGui::GetContentRegionAvail().x,
+    const float scale = fitScale(ImGui::GetContentRegionAvail().x,
                                ImGui::GetContentRegionAvail().y);
 
     // live 模式：按页取数据（旋转已在 host_panel_page 里做过）

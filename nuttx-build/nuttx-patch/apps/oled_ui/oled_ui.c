@@ -42,7 +42,9 @@
  */
 #if defined(__has_include)
 #  if __has_include("mirror_shm.h")
-#    include <sys/ioctl.h>
+#    ifndef SPFM_MPY
+#      include <sys/ioctl.h>
+#    endif
 #    include "mirror_shm.h"
 #    define HAVE_MIRROR_SHM 1
 #  endif
@@ -84,6 +86,7 @@ enum
 {
   S_SOUND = LM_S_USER,
   S_ROTATION,
+  S_OUTPUT,
   S_COUNT
 };
 
@@ -96,6 +99,7 @@ static const int32_t g_defaults[S_COUNT] =
   [LM_S_VIBRATE]    = 0,
   [S_SOUND]         = 1,
   [S_ROTATION]      = 0,
+  [S_OUTPUT]        = 0,
 };
 
 /* 当前面板旋转角度。菜单改动它，flush 和编码器方向各自去读。
@@ -145,25 +149,20 @@ static void app_setting_changed(void *ctx, int id, int32_t old_v, int32_t new_v)
  * 状态栏
  ****************************************************************************/
 
-/* ---- 时间：从共享内存拿，没有就退回 LUMEN 自己的 clock_base 递推 ----
- *
- * 板上没有 RTC 芯片，固件也没开 CONFIG_RTC_DATETIME，所以 `nsh> date`
- * 一直是 1970。时间是**上位机给的**：播放器开播时下发一次，之后每 10 s
- * 校一次（CMD_UI_INFO 0x3A -> rpfm_rxreport -> shm->unix_time）。
- *
- * 精确到秒足够：lm_now() 拿到秒之后仍然用 ui->ms 补足秒内的时间，所以
- * 画面上秒不会跳。这里**不要在中断里累加时间**，读一次就用。
- */
+/* No invented date at boot. Continue from the last PC sync when unplugged. */
+static unsigned s_vsys_mv;
+static bool s_usb_power;
+static bool s_usb_link;
+
 static bool port_rtc_get(void *ctx, lm_datetime_t *dt)
 {
 #ifdef HAVE_MIRROR_SHM
+  static uint32_t anchor, anchor_ms;
   uint32_t sec;
   int32_t  off;
   int64_t  t;
   int      days;
   int      wday;
-  static const uint8_t mdays[12] =
-    { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
 
   (void)ctx;
 
@@ -175,9 +174,16 @@ static bool port_rtc_get(void *ctx, lm_datetime_t *dt)
   sec = s_mirror_shm->unix_time;
   if (sec == 0)
     {
-      return false;               /* 还没收到过，让 LUMEN 用 clock_base */
+      return false;
     }
 
+  if (anchor != sec)
+    {
+      anchor = sec;
+      anchor_ms = s_ui.ms;
+    }
+  uint32_t elapsed = s_ui.ms - anchor_ms;
+  sec += elapsed / 1000u;
   off = s_mirror_shm->tz_off_min;
   t   = (int64_t)sec + (int64_t)off * 60;
 
@@ -192,7 +198,7 @@ static bool port_rtc_get(void *ctx, lm_datetime_t *dt)
   dt->hour = (uint8_t)(t / 3600);
   dt->min  = (uint8_t)(t / 60 % 60);
   dt->sec  = (uint8_t)(t % 60);
-  dt->ms   = 0;
+  dt->ms   = (uint16_t)(elapsed % 1000u);
 
   /* 1970-01-01 是星期四。LUMEN 的 wday 0 = Monday。 */
   wday = (days + 3) % 7;          /* 0 = Monday */
@@ -213,7 +219,6 @@ static bool port_rtc_get(void *ctx, lm_datetime_t *dt)
     dt->year  = (uint16_t)(y + (dt->month <= 2 ? 1 : 0));
   }
 
-  (void)mdays;
   return true;
 #else
   (void)ctx;
@@ -222,19 +227,39 @@ static bool port_rtc_get(void *ctx, lm_datetime_t *dt)
 #endif
 }
 
+static void draw_usb(lm_gfx_t *g, float x, float y)
+{
+  /* USB trident. VBUS alone has a hollow root, a live session fills it. */
+  lm_frame(g, x, y + 3, 3, 3);
+  if (s_usb_link) lm_pixel(g, x + 1, y + 4);
+  lm_hline(g, x + 3, y + 4, 12);
+  lm_line(g, x + 4, y + 4, x + 7, y + 1);
+  lm_hline(g, x + 7, y + 1, 3);
+  lm_box(g, x + 9, y, 2, 2);
+  lm_line(g, x + 6, y + 4, x + 8, y + 6);
+  lm_box(g, x + 9, y + 6, 2, 2);
+  lm_line(g, x + 12, y + 2, x + 14, y + 4);
+  lm_line(g, x + 12, y + 6, x + 14, y + 4);
+}
+
 static void status_bar(lm_ui_t *ui, lm_gfx_t *g, float y)
 {
   lm_datetime_t now;
-  char t[8];
+  char t[16];
 
-  lm_now(ui, &now);
-  snprintf(t, sizeof(t), "%02u:%02u", now.hour, now.min);
+  (void)ui;
+  bool synced = port_rtc_get(NULL, &now);
+  if (synced) snprintf(t, sizeof(t), "%02u:%02u", now.hour, now.min);
 
   lm_font(g, LM_FONT_TINY);
-  lm_text(g, 2, y + 1, t);
-
-  lm_draw_battery(g, LM_W - 15, y + 1, 0.72f);
-  lm_draw_wifi(g, LM_W - 27, y + 3, 1);
+  lm_text(g, 2, y + 1, synced ? t : "--:--");
+  if (s_usb_power || s_usb_link) draw_usb(g, LM_W - 62, y);
+  if (s_vsys_mv)
+    {
+      unsigned cv = (s_vsys_mv + 5) / 10;
+      snprintf(t, sizeof(t), "VSYS %u.%02uV", cv / 100, cv % 100);
+    }
+  lm_text_right(g, LM_W - 2, y + 1, s_vsys_mv ? t : "VSYS --.--V");
 }
 
 /****************************************************************************
@@ -617,7 +642,7 @@ static lm_page_t term_page = { &term_ops, "Console", NULL, 0 };
  *   sid_reg[32]             $D400..$D41F 影子寄存器 -> 钢琴 + 音量条
  *   subsong_cur/n, file_cur/n
  *
- * **没有共享内存时（PC 模拟器或老固件）整页退化**：时间退回 clock_base、
+ * **没有共享内存时（PC 模拟器或老固件）整页退化**：时间显示 --:--、
  * 钢琴画成全部未按下、曲名显示固定串。绝不因为缺数据而崩。
  ****************************************************************************/
 
@@ -1058,7 +1083,7 @@ static void st_enter(lm_page_t *p)
     for (i = 0; i < ST_SUB_ROWS; i++)
       {
         s->fq_idx[i]   = -1;
-        s->fq_txt[i][0] = ' ';
+        s->fq_txt[i][0] = '\0';
       }
   }
 
@@ -1414,9 +1439,9 @@ static void pk_tune_line(int chips, int model, int format, int speed, int digi,
       n += snprintf(out + n, cap - (size_t)n, "%s", mdl);
     }
 
-  if (fmt[0] != ' ' && n < (int)cap)
+  if (fmt[0] != '\0' && n < (int)cap)
     n += snprintf(out + n, cap - (size_t)n, " %s", fmt);
-  if (spd[0] != ' ' && n < (int)cap)
+  if (spd[0] != '\0' && n < (int)cap)
     n += snprintf(out + n, cap - (size_t)n, " %s", spd);
 
   /* digi 类型。NONE 和“未知”都不写 —— 那两种情况下这一行
@@ -1424,7 +1449,7 @@ static void pk_tune_line(int chips, int model, int format, int speed, int digi,
   {
     static const char *dgi[6] = { "", "D418", "M418", "FM", "PWM", "PWMT" };
 
-    if (digi >= 0 && digi <= 5 && dgi[digi][0] != ' ' && n < (int)cap)
+    if (digi >= 0 && digi <= 5 && dgi[digi][0] != '\0' && n < (int)cap)
       n += snprintf(out + n, cap - (size_t)n, " %s digi", dgi[digi]);
   }
 }
@@ -1875,7 +1900,7 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
               lm_text(g, 7, y, num);
               name_x += lm_text_w(g, num);
 
-              dur[0] = ' ';
+              dur[0] = '\0';
               if (!file_mode && s_mirror_shm->sub_len_s[idx] > 0)
                 {
                   snprintf(dur, sizeof(dur), "%d:%02d",
@@ -1888,7 +1913,7 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
               name_w = (LM_W - 2 - dur_w) - name_x;
               if (name_w < 8) name_w = 8;
 
-              if (nm[0] != ' ')
+              if (nm[0] != '\0')
                 {
                   /* 文字变了才重设（lm_marquee_set 会把 t 归零，每帧调
                    * 一次就永远不滚）。**必须比内容，不能只比行号** ——
@@ -1905,7 +1930,7 @@ static void st_render(lm_page_t *p, lm_gfx_t *g)
                   lm_font(g, LM_FONT_TINY);   /* marquee 会改字体，复位 */
                 }
 
-              if (dur[0] != ' ')
+              if (dur[0] != '\0')
                 {
                   lm_text_right(g, LM_W - 2, y, dur);
                 }
@@ -1993,6 +2018,10 @@ static bool st_key(lm_page_t *p, lm_event_t e)
   if (e.key == LM_KEY_BACK && e.kind == LM_PRESS)
     {
       s->list_mode = !s->list_mode;
+      /* The rows share marquee objects. Rebind text even if the returning
+       * list still has exactly the same indices and labels as before. */
+      for (unsigned i = 0; i < sizeof(s->sub_mq) / sizeof(s->sub_mq[0]); ++i)
+        s->sub_mq_idx[i] = s->fq_idx[i] = -1;
       return true;
     }
 
@@ -2105,9 +2134,15 @@ static const lm_menu_item_t display_items[] =
 
 LM_MENU_DEFINE(display_menu, "Display", display_items);
 
+static const lm_option_t output_opts[] =
+{
+  { 0, "PC EMU" }, { 1, "Hardware" },
+};
+
 static const lm_menu_item_t settings_items[] =
 {
   LM_ITEM_SUBMENU("Display",        &display_menu.base),
+  LM_ITEM_OPTION ("Output",         S_OUTPUT, output_opts),
   LM_ITEM_ACTION ("Toast",          toast_hello),
   LM_ITEM_ACTION ("Reset defaults", open_reset),
 };
@@ -2505,19 +2540,24 @@ static void boot_render(lm_page_t *p, lm_gfx_t *g)
       return;
     }
 
-  lm_font(g, LM_FONT_MID);
-  lm_text_center(g, LM_W / 2.f, 40 - 6 * (1 - e), "SPFM");
+  lm_font(g, LM_FONT_LOGO);
+  lm_text_center(g, LM_W / 2.f, 34 - 6 * (1 - e), "RPFM");
 
-  lm_font(g, LM_FONT_TINY);
+  lm_font(g, LM_FONT_UI);
   if (t > 0.45f)
     {
-      lm_text_center(g, LM_W / 2.f, 66, "SID 6581 CONTROLLER");
+      lm_text_center(g, LM_W / 2.f, 66, "Raspberry Pi Pico 2 FM");
+    }
+
+  if (t > 0.60f)
+    {
+      lm_text_center(g, LM_W / 2.f, 79, "RSID Hardware Player");
     }
 
   if (t > 0.75f)
     {
       float d = lm_curve(LM_CURVE_DECEL, lm_clamp01((t - 0.75f) / 0.5f));
-      lm_hline(g, LM_W / 2.f - 40 * d, 78, 80 * d);
+      lm_hline(g, LM_W / 2.f - 40 * d, 94, 80 * d);
     }
 }
 
@@ -2532,12 +2572,16 @@ static const lm_page_ops_t boot_ops =
 
 static uint32_t port_millis(void *ctx)
 {
+#ifdef SPFM_MPY
+  return mpy_ms;
+#else
   struct timespec ts;
 
   (void)ctx;
 
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+#endif
 }
 
 /**************************************************************************** * 自动化走查（--walk）
@@ -3249,16 +3293,13 @@ static void pump_encoder(void)
       lm_ui_post(&s_ui, step > 0 ? LM_KEY_NEXT : LM_KEY_PREV, LM_PRESS);
     }
 
-  /* 松手后把提示关掉：page 只在 pump_encoder 里更新这个标志，
-   * 所以这里补一刀，免得松开后还留着 "[file mode]"。 */
-  if (on_player && s_status.lock_file &&
-      (port_keys(NULL) & LM_KEYBIT(LM_KEY_ENTER)) == 0)
+  /* 按住转轮的第一格可能早于按键消抖完成。在松手被扫描前仍要
+   * 屏蔽确认，enter3 会在下一次稳定按下时自动清掉标记。 */
+  if (on_player && s_status.lock_file)
     {
-      s_status.lock_file = 0;
-
-      /* 松手：把刚才为了"按住转轮"压掉的长按标记清掉，让下一次短按
-       * 能正常发出 OK PRESS（否则这个键就永久哑了）。 */
-      s_ui.keys.long_fired &= (uint8_t)~LM_KEYBIT(LM_KEY_ENTER);
+      s_ui.keys.long_fired |= (uint8_t)LM_KEYBIT(LM_KEY_ENTER);
+      if ((port_keys(NULL) & LM_KEYBIT(LM_KEY_ENTER)) == 0)
+        s_status.lock_file = 0;
     }
 }
 
@@ -3551,6 +3592,9 @@ static void mirror_reset(void)
 
 static void mirror_publish(const uint8_t *fb, int rot)
 {
+#ifdef SPFM_MPY
+  s_mirror_shm = &mpy_mirror;
+#else
   if (s_mirror_off)
     {
       return;
@@ -3576,6 +3620,7 @@ static void mirror_publish(const uint8_t *fb, int rot)
         }
     }
 
+#endif
   memcpy(s_mirror_shm->frame, fb, MSHM_FRAME_BYTES);
   s_mirror_shm->rot        = (uint8_t)rot;
   s_mirror_shm->display_on = 1;
@@ -3851,6 +3896,7 @@ int main(int argc, char **argv)
         }
     }
 
+#ifndef SPFM_MPY
   signal(SIGINT, on_signal);
   signal(SIGTERM, on_signal);
 
@@ -3889,6 +3935,7 @@ int main(int argc, char **argv)
       printf("oled_ui: encoder ready (sampled during I2C)\n");
     }
 
+#endif
   memset(&port, 0, sizeof(port));
   port.millis       = port_millis;
   port.read_keys    = port_keys;
@@ -3909,6 +3956,10 @@ int main(int argc, char **argv)
     }
 
   lm_ui_start(&s_ui, &s_boot.base);
+#ifdef SPFM_MPY
+  s_mirror_shm = &mpy_mirror;
+  return 0;
+#else
   /* 开机就把 /dev/conmon 打开，主循环每轮抽干进 2 KB 环形缓冲。
    * 这样 Console 页任何时候进去都有历史可看 —— 不是进页面时才去抢一次。
    * （s_monfd 的打开失败只影响 Console 页，不影响其它一切。） */
@@ -4002,4 +4053,5 @@ int main(int argc, char **argv)
   sh1107_close();
   printf("oled_ui: exit\n");
   return 0;
+#endif
 }

@@ -87,6 +87,7 @@ const uint32_t WS_RATE = 44100;
 
 struct WsEngine
 {
+    bool analyzing = false;
     /* 交织立体声（L,R,L,R…）。以前这里只留 mono，等于把 WebSid 给
      * v4E 扩展格式算出的声像（_target_chan）在出门前就抹掉了 —— 用户
      * 2026-12-11 报的 4SID 以上没有 LR 分离，宿主这一层就是元凶。
@@ -130,7 +131,7 @@ void publish_regs(WsEngine *e)
     unsigned c, r;
     unsigned n;
 
-    if (_io_area == NULL) return;
+    if (e->analyzing || _io_area == NULL) return;
 
     /* 只扫 WebSid 真正装上的块数。强制喂官方 v5 时它只装 1 块，
      * 按文件头的 4 去读 D440/D460 只会读到 0（不是错，但是假数据）。 */
@@ -197,8 +198,8 @@ void reset_chip_config()
 
 } /* namespace */
 
-extern "C" int ws_engine_open(const char *path, int subsong, int rate, int model,
-                              char *err, size_t errlen)
+static int open_engine(const char *path, int subsong, int rate, int model,
+                       char *err, size_t errlen, bool analyzing)
 {
     ws_engine_close();
     if (err && errlen) err[0] = 0;
@@ -207,6 +208,7 @@ extern "C" int ws_engine_open(const char *path, int subsong, int rate, int model
 
     WsEngine *e = new (std::nothrow) WsEngine();
     if (!e) { if (err && errlen) snprintf(err, errlen, "out of memory"); return -1; }
+    e->analyzing = analyzing;
     e->rate  = (unsigned)rate;
     e->model = model;
 
@@ -302,6 +304,12 @@ extern "C" int ws_engine_open(const char *path, int subsong, int rate, int model
     g = e;
     publish_regs(e);
     return 0;
+}
+
+extern "C" int ws_engine_open(const char *path, int subsong, int rate, int model,
+                              char *err, size_t errlen)
+{
+    return open_engine(path, subsong, rate, model, err, errlen, false);
 }
 
 extern "C" void ws_engine_close(void)
@@ -494,7 +502,7 @@ extern "C" int ws_engine_detect_digi(const char *path, int *rate)
     if (path == NULL) return -1;
     if (!ws_engine_can_open(path)) return -1;
 
-    if (ws_engine_open(path, 0, (int)WS_RATE, -1, err, sizeof err) != 0)
+    if (open_engine(path, 0, (int)WS_RATE, -1, err, sizeof err, true) != 0)
         return -1;
 
     for (f = 0; f < 60; f++) {

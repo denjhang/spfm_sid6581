@@ -15,6 +15,7 @@
 // 按 frame_seq 归组，收满 chunk_total 才认。半帧直接丢，不尝试
 // "后半帧 + 下一帧前半帧" —— 那样会显示一张不存在的画面。
 #include "mirror_hid.h"
+#include "mpy_link.h"
 #include "mirror_hid_proto.h"
 #include "../core/log_file.h"
 
@@ -866,6 +867,10 @@ bool Open(std::string *err)
 {
     Close();
     ensure_lock();
+    if (MpyLink::Selected()) {
+        Reset();
+        return MpyLink::Open(err);
+    }
 
     /* **把系统定时器精度提到 1 ms。**
      *
@@ -986,6 +991,11 @@ bool Open(std::string *err)
 
 void Close()
 {
+    if (MpyLink::Active()) {
+        MpyLink::Close();
+        Reset();
+        return;
+    }
     DWORD closeT0 = GetTickCount();
     DWORD tFlag = 0, tCancel = 0, tLock = 0;
 
@@ -1123,7 +1133,7 @@ void Close()
     timeEndPeriod(1);
 }
 
-bool IsOpen() { return s_handle != INVALID_HANDLE_VALUE; }
+bool IsOpen() { return MpyLink::Active() || s_handle != INVALID_HANDLE_VALUE; }
 
 void SetGetsPerPoll(int n)
 {
@@ -1138,6 +1148,21 @@ int GetsPerPoll() { return s_getsPerPoll; }
  * 返回值恒 0 —— 收帧数看 Frames()。 */
 int Poll(int)
 {
+    if (MpyLink::Active()) {
+        unsigned char pixels[2048];
+        int result = MpyLink::Poll(pixels);
+        if (result > 0) {
+            EnterCriticalSection(&s_lock);
+            memcpy(s_fb, pixels, sizeof(pixels));
+            s_have = true;
+            ++s_frames;
+            LeaveCriticalSection(&s_lock);
+        } else if (result < 0) {
+            ++s_fails;
+            MpyLink::Close();
+        }
+        return result;
+    }
     return 0;
 }
 
@@ -1249,6 +1274,11 @@ void Reset()
  */
 bool SendKey(int key, int kind)
 {
+    if (MpyLink::Active()) {
+        if (!MpyLink::Key(key)) return false;
+        ++s_keysSent;
+        return true;
+    }
     if (s_handle == INVALID_HANDLE_VALUE) return false;
     if (key < 0 || key > 3) return false;
     if (kind != 0 && kind != 1) kind = 0;
@@ -1276,6 +1306,10 @@ unsigned SwSent()
 
 bool SendSw(int level)
 {
+    if (MpyLink::Active()) {
+        ++s_swSent;
+        return MpyLink::Switch(level != 0);
+    }
     if (s_handle == INVALID_HANDLE_VALUE) return false;
 
     LONG want = level ? 1 : 0;

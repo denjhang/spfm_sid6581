@@ -13,6 +13,8 @@ extern "C" {
 /* 打开并开始播放（独立线程）。subsong 0 基。返回 0 成功。 */
 int  host_player_open(const char *path, int subsong);
 void host_player_stop(void);
+void host_player_output(int hardware);
+int host_player_packet(unsigned char *dst, int capacity, int *command);
 
 int  host_player_is_playing(void);
 int  host_player_subsong(void);

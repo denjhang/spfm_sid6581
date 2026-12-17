@@ -6,6 +6,7 @@
 #include "core/app_mode.h"
 #include "core/log_panel.h"
 #include "mirror/mirror_hid.h"
+#include "mirror/mpy_link.h"
 #include "panels/input_panel.h"
 
 #include "imgui/imgui.h"
@@ -52,7 +53,7 @@ bool SwitchTo(Mode m)
              * 中间态：屏幕上是本机画面，按键却发不出去，用户没法判断
              * 到底通没通。 */
             char buf[256];
-            snprintf(buf, sizeof(buf), "连不上板子（2E8A:1090）：%s", err.c_str());
+            snprintf(buf, sizeof(buf), "连不上板子：%s", err.c_str());
             set_err(buf);
             LogPanel::Add("mode: 投屏失败 - %s", err.c_str());
             return false;
@@ -94,58 +95,40 @@ bool RenderBar()
     bool changed = false;
     Mode cur = s_mode;
 
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("模式");
+    const bool mirror = cur == MODE_MIRROR;
+    const float half = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+    for (int i = 0; i < 2; ++i) {
+        if (i) ImGui::SameLine();
+        const bool active = (i == 1) == mirror;
+        if (active) ImGui::PushStyleColor(ImGuiCol_Button,
+            mirror ? ImVec4(0.15f, 0.55f, 0.35f, 1) : ImVec4(0.20f, 0.45f, 0.75f, 1));
+        if (ImGui::Button(i ? "投屏" : "本机模拟", ImVec2(half, 30)) && !active)
+            changed = SwitchTo(i ? MODE_MIRROR : MODE_SIM);
+        if (active) ImGui::PopStyleColor();
+    }
+    ImGui::BeginDisabled(IsMirror());
+    int com = MpyLink::Selected();
+    static int savedCom = 10;
+    if (ImGui::RadioButton("HID", !com)) com = 0;
     ImGui::SameLine();
-
-    ImGui::PushID("mode-sim");
-    bool simSel = (cur == MODE_SIM);
-    if (simSel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.45f, 0.75f, 1.0f));
-    if (ImGui::Button("模拟（本机）", ImVec2(150, 30))) {
-        if (!simSel) changed = SwitchTo(MODE_SIM);
-    }
-    if (simSel) ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("本机跑同一份 oled_ui.c + LUMEN。\n"
-                          "屏幕 = 本机帧缓冲，按键 = 本机编码器替身。\n"
-                          "不碰板子，断线也不影响。");
-    }
-    ImGui::PopID();
-
-    ImGui::SameLine();
-
-    ImGui::PushID("mode-mirror");
-    bool mirSel = (cur == MODE_MIRROR);
-    if (mirSel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.15f, 0.55f, 0.35f, 1.0f));
-    if (ImGui::Button("投屏（连板子）", ImVec2(170, 30))) {
-        if (!mirSel) changed = SwitchTo(MODE_MIRROR);
-    }
-    if (mirSel) ImGui::PopStyleColor();
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("连 2E8A:1090，屏幕显示板子的实时画面，\n"
-                          "旋钮 / SW / 方向键 / 回车都通过 HID 发到板上。\n"
-                          "连不上就留在模拟模式，下面会写原因。");
-    }
-    ImGui::PopID();
-
-    ImGui::SameLine();
-    ImGui::Spacing();
-    ImGui::SameLine();
-
-    if (cur == MODE_SIM) {
-        ImGui::TextColored(ImVec4(0.55f, 0.80f, 1.0f, 1.0f),
-                           "当前：模拟 —— 屏幕和按键都在本机");
-    } else {
-        ImGui::TextColored(ImVec4(0.45f, 1.0f, 0.65f, 1.0f),
-                           "当前：投屏 —— 屏幕和按键都走板子");
-    }
-
-    if (s_err[0]) {
+    if (ImGui::RadioButton("MPY", com > 0)) com = savedCom;
+    if (com > 0) {
         ImGui::SameLine();
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.40f, 1.0f), "  ⚠ %s", s_err);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("COM");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputInt("##port", &com, 0, 0);
+        if (com < 1 || com > 9999) com = savedCom;
+        savedCom = com;
     }
-
-    ImGui::Separator();
+    MpyLink::Select(com);
+    ImGui::EndDisabled();
+    if (s_err[0]) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.48f, 0.4f, 1));
+        ImGui::TextWrapped("%s", s_err);
+        ImGui::PopStyleColor();
+    }
     return changed;
 }
 

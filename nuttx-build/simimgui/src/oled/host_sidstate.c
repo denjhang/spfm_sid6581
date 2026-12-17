@@ -16,7 +16,7 @@
  *
  *   host_sidstate_write(reg, val)     每一条 $D400..$D41F 写
  *   host_sidstate_set_song(...)       曲名 / 目录 / 子曲 / 文件序号
- *   host_sidstate_set_time(unix, tz)  时间（模拟器里就用 PC 的当前时间）
+ *   host_sidstate_sync_time()         时间由上位机定期更新
  *
  * ## 为什么结构体定义不能复制一份
  *
@@ -42,6 +42,7 @@ void host_sidstate_init(void)
     /* 0 是"没有 digi"，但 memset 出来的 0 在语义上等于"NONE"。
      * 还没开播时应该显示"未知"，所以显式置 -1。 */
     s_shm.tune_digi = -1;
+    host_sidstate_sync_time();
 }
 
 struct mshm_s *host_sidstate_get(void)
@@ -194,11 +195,16 @@ void host_sidstate_set_subsongs(const char *const *names,
     s_shm.sub_seq++;
 }
 
-void host_sidstate_set_time(int32_t tz_off_min)
+void host_sidstate_sync_time(void)
 {
-    s_shm.unix_time  = (uint32_t)time(NULL);
-    s_shm.tz_off_min = tz_off_min;
-    s_shm.info_seq++;
+    time_t now = time(NULL);
+    struct tm local;
+    if (now <= 0 || (uint32_t)now == s_shm.unix_time) return;
+    if (localtime_s(&local, &now) != 0) return;
+    time_t wall = _mkgmtime(&local);
+    if (wall == (time_t)-1) return;
+    s_shm.tz_off_min = (int32_t)((wall - now) / 60);
+    s_shm.unix_time = (uint32_t)now;
 }
 
 void host_sidstate_request_player(void)

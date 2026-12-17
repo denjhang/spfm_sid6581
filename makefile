@@ -128,7 +128,7 @@ $(BUILD)/websid/%.o: $(WS_DIR)/src/%.c | $(BUILD)/websid
 $(BUILD)/websid/%.o: $(WS_DIR)/src/%.cpp | $(BUILD)/websid
 	$(CXX) $(WS_CXXFLAGS) -c -o $@ $<
 
-$(BUILD)/sid_lsfp.o: src/sid_lsfp.cpp | $(BUILD)
+$(BUILD)/sid_lsfp.o: src/sid_lsfp.cpp src/sid_capture.hpp | $(BUILD)
 	$(CXX) $(LS_CXXFLAGS) -c -o $@ $<
 
 $(BUILD)/websid/sid_websid.o: src/sid_websid.cpp | $(BUILD)/websid

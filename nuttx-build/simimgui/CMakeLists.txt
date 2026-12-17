@@ -173,6 +173,7 @@ set(APP_SOURCES
     src/panels/mirror_panel.cpp
     src/mirror/mirror_client.cpp
     src/mirror/mirror_hid.cpp
+    src/mirror/mpy_link.cpp
     src/core/host_dropfiles.cpp
     src/core/png_write.c
 )
@@ -313,6 +314,7 @@ target_compile_options(OledSimulator PRIVATE -Wall -Wextra -O2)
 target_link_options(OledSimulator PRIVATE -static)
 
 target_link_libraries(OledSimulator PRIVATE
+    crypt32
     imgui_lib
     oled_ui_lib
     sid_lsfp_lib
@@ -335,3 +337,23 @@ target_link_libraries(OledSimulator PRIVATE
     dbghelp
     dsound
 )
+
+# Opt-in CDC test with real board and PC audio. Keep normal UI builds unchanged.
+add_executable(MpyNavigation EXCLUDE_FROM_ALL
+    tools/mpy_navigation.cpp src/mirror/mpy_link.cpp ${META_OBJS})
+target_include_directories(MpyNavigation PRIVATE ${COMMON_INCLUDES})
+target_link_options(MpyNavigation PRIVATE -static)
+target_link_libraries(MpyNavigation PRIVATE
+    oled_ui_lib sid_lsfp_lib websid_lib
+    ${LS_DIR}/lib/libsidplayfp.a ${LS_DIR}/lib/libresidfp.a
+    crypt32 winmm ole32 uuid dsound)
+
+# Exercise the desktop player and Windows audio without opening any USB port.
+add_executable(PcPlayback EXCLUDE_FROM_ALL tools/pc_playback.cpp ${META_OBJS})
+target_include_directories(PcPlayback PRIVATE ${COMMON_INCLUDES})
+target_link_options(PcPlayback PRIVATE -static
+    -Wl,--wrap=host_audio_open,--wrap=host_engine_fill_stereo)
+target_link_libraries(PcPlayback PRIVATE
+    oled_ui_lib sid_lsfp_lib websid_lib
+    ${LS_DIR}/lib/libsidplayfp.a ${LS_DIR}/lib/libresidfp.a
+    winmm ole32 uuid dsound)

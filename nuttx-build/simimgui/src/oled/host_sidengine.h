@@ -39,6 +39,9 @@ int ls_engine_open(const char *path, int subsong, int rate, int model,
                    char *err, size_t errlen);
 
 void ls_engine_close(void);
+void ls_engine_output(int hardware);
+int ls_engine_hardware(void);
+int ls_engine_packet(unsigned char *dst, int capacity, int *command);
 
 /* 需要多少帧就生成多少帧（设备线程调用）。返回实际写入的帧数，
  * 曲子结束或出错时可能小于请求值。

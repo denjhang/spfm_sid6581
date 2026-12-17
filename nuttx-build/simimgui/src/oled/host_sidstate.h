@@ -56,8 +56,8 @@ void host_sidstate_set_file_list(const char *const *names, int n);
 void host_sidstate_set_subsongs(const char *const *names,
                                 const uint16_t *len_s, int n);
 
-/* 时间：模拟器里 tz_off_min 由播放面板给，秒数取 PC 当前时间 */
-void host_sidstate_set_time(int32_t tz_off_min);
+/* 同步 Windows 当前时间与本地 UTC 偏移，包括夏令时。 */
+void host_sidstate_sync_time(void);
 
 /* 进度条：已放 elapsed_s 秒 / 目标 len_s 秒。 */
 void host_sidstate_set_progress(int elapsed_s, int len_s);

@@ -97,7 +97,7 @@ int host_engine_resolve_core(int core, const char *path)
 int host_engine_open(const char *path, int subsong, int rate, int model,
                      char *err, size_t errlen)
 {
-    int core = host_engine_resolve_core(s_core, path);
+    int core = ls_engine_hardware() ? HOST_CORE_LSFP : host_engine_resolve_core(s_core, path);
     int r;
 
     if (err && errlen) err[0] = 0;

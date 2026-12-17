@@ -11,6 +11,7 @@
 #include "debug_panels.h"
 #include "panel_replay.h"
 #include "mirror/mirror_hid.h"
+#include "mirror/mpy_link.h"
 
 #include "imgui/imgui.h"
 #include "core/log_panel.h"
@@ -214,7 +215,14 @@ static void RenderMirrorInfo()
     ImGui::Text("投屏接收");
     ImGui::Separator();
 
-    ImGui::Text("链路     HID 2E8A:1090");
+    if (MpyLink::Active()) {
+        ImGui::Text("链路     MPY CDC / COM%d", MpyLink::Selected());
+        ImGui::Text("输出     %s", MpyLink::OutputStatus());
+        ImGui::Text("投屏     %.1f fps", MpyLink::MirrorRate());
+        if (MpyLink::DisplayRate() >= 0)
+            ImGui::Text("屏幕更新 %.1f /s", MpyLink::DisplayRate());
+    }
+    else ImGui::Text("链路     HID 2E8A:1090");
     ImGui::Spacing();
     ImGui::Text("帧数     %u", MirrorHid::Frames());
     ImGui::Text("坏包     %u", MirrorHid::BadChunks());

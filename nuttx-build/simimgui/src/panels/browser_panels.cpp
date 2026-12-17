@@ -25,6 +25,7 @@
 #include "panels/panel_replay.h"
 #include "oled/host_player.h"
 #include "oled/host_sidstate.h"
+#include "mirror/mpy_link.h"
 
 #include "imgui/imgui.h"
 
@@ -61,14 +62,15 @@ static void OnFileSelected(const char *path)
     /* .sid / .psid / .rsid：直接开播，然后请求界面**按操作逻辑**走到
      * 播放器页（退页 -> 转轮播 -> 按 OK，全套动画）。
      *
-     * 单击就播，是桌面播放器的习惯，也和板上"转一格就切曲"一致。
-     * 先 stop() 再 open()，避免两条流同时往共享内存灌寄存器。 */
+     * 单击播放，双击的第二次按下不重复启动同一文件。 */
     if (EndsWithNoCase(path, "sid")) {
-        host_player_stop();
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+            strcmp(host_player_current_path(), path) == 0) return;
 
         if (host_player_open(path, 0) == 0) {
             LogPanel::Add("play: %s", path);
             host_sidstate_request_player();
+            MpyLink::RequestPlayer();
         } else {
             LogPanel::Add("play failed: %s", path);
         }
@@ -99,10 +101,6 @@ static void OnFileSelected(const char *path)
 // 原 RenderMIDIPlayer() 的「File Browser」段，逐行照搬。
 
 void RenderFileBrowserPanel() {
-    // File browser
-    ImGui::Text("File Browser");
-    ImGui::Separator();
-
     if (ImGui::Button("<", ImVec2(25, 0))) FileBrowser::NavigateBack();
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Back");
     ImGui::SameLine();
@@ -360,56 +358,44 @@ void RenderFileBrowserPanel() {
 // 原 RenderLog() 逐行照搬，只把日志源换成 LogPanel。
 
 void RenderLogPanel() {
-    static bool g_logExpanded = false;
-
-    if (ImGui::CollapsingHeader("Log", g_logExpanded ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
-        g_logExpanded = true;
-        ImGui::SameLine();
-        ImGui::Checkbox("Auto-scroll", &g_autoScroll);
-        ImGui::SameLine();
-        if (ImGui::Button("Clear##Log")) {
-            LogPanel::Clear();
-            g_logDisplayBuffer[0] = '\0';
-            g_lastLogSize = 0;
-        }
-
-        const std::string& logBuf = LogPanel::Get();
-        size_t copyLen = (logBuf.length() < sizeof(g_logDisplayBuffer) - 1) ?
-                         logBuf.length() : sizeof(g_logDisplayBuffer) - 1;
-        memcpy(g_logDisplayBuffer, logBuf.c_str(), copyLen);
-        g_logDisplayBuffer[copyLen] = '\0';
-
-        bool log_changed = (logBuf.length() != g_lastLogSize);
-        g_lastLogSize = logBuf.length();
-        if (g_autoScroll && log_changed) g_logScrollToBottom = true;
-
-        float logHeight = 150;
-        ImGui::BeginChild("LogScrollRegion", ImVec2(0, logHeight), true, ImGuiWindowFlags_HorizontalScrollbar);
-        ImVec2 text_size = ImGui::CalcTextSize(g_logDisplayBuffer, NULL, false, -1.0f);
-        float line_height = ImGui::GetTextLineHeightWithSpacing();
-        float min_visible_height = ImGui::GetContentRegionAvail().y;
-        float input_height = (text_size.y > min_visible_height) ? text_size.y + line_height * 2 : min_visible_height;
-        ImGui::InputTextMultiline("##LogText", g_logDisplayBuffer, sizeof(g_logDisplayBuffer),
-            ImVec2(-1, input_height), ImGuiInputTextFlags_ReadOnly);
-        if (g_logScrollToBottom) {
-            ImGui::SetScrollY(ImGui::GetScrollMaxY());
-            g_logScrollToBottom = false;
-        }
-        ImGui::EndChild();
-    } else {
-        g_logExpanded = false;
+    ImGui::Checkbox("自动滚动", &g_autoScroll);
+    ImGui::SameLine();
+    if (ImGui::Button("清空##Log")) {
+        LogPanel::Clear();
+        g_logDisplayBuffer[0] = '\0';
+        g_lastLogSize = 0;
     }
 
-    ImGui::Spacing();
+    const std::string& logBuf = LogPanel::Get();
+    size_t copyLen = (logBuf.length() < sizeof(g_logDisplayBuffer) - 1) ?
+                     logBuf.length() : sizeof(g_logDisplayBuffer) - 1;
+    memcpy(g_logDisplayBuffer, logBuf.c_str(), copyLen);
+    g_logDisplayBuffer[copyLen] = '\0';
+
+    bool log_changed = (logBuf.length() != g_lastLogSize);
+    g_lastLogSize = logBuf.length();
+    if (g_autoScroll && log_changed) g_logScrollToBottom = true;
+
+    float logHeight = ImGui::GetContentRegionAvail().y;
+    ImGui::BeginChild("LogScrollRegion", ImVec2(0, logHeight), true, ImGuiWindowFlags_HorizontalScrollbar);
+    ImVec2 text_size = ImGui::CalcTextSize(g_logDisplayBuffer, NULL, false, -1.0f);
+    float line_height = ImGui::GetTextLineHeightWithSpacing();
+    float min_visible_height = ImGui::GetContentRegionAvail().y;
+    float input_height = (text_size.y > min_visible_height) ? text_size.y + line_height * 2 : min_visible_height;
+    ImGui::InputTextMultiline("##LogText", g_logDisplayBuffer, sizeof(g_logDisplayBuffer),
+        ImVec2(-1, input_height), ImGuiInputTextFlags_ReadOnly);
+    if (g_logScrollToBottom) {
+        ImGui::SetScrollY(ImGui::GetScrollMaxY());
+        g_logScrollToBottom = false;
+    }
+    ImGui::EndChild();
 }
 
 // ===== RenderFolderHistoryPanel =====
 // 原 RenderMIDIFolderHistory() 逐行照搬。
 
 void RenderFolderHistoryPanel() {
-    ImGui::Text("Folder History");
-    ImGui::SameLine();
-    if (ImGui::Button("Clear All##History"))
+    if (ImGui::Button("清空历史##History"))
         FileBrowser::ClearFolderHistory();
     ImGui::Separator();
 
@@ -417,8 +403,8 @@ void RenderFolderHistoryPanel() {
     ImGui::BeginChild("HistoryRegion", ImVec2(0, historyHeight), true, ImGuiWindowFlags_HorizontalScrollbar);
 
     if (FileBrowser::g_folderHistory.empty()) {
-        ImGui::TextDisabled("No folder history yet...");
-        ImGui::TextDisabled("Navigate to folders to build history.");
+        ImGui::TextDisabled("还没有访问记录");
+
     } else {
         for (int i = 0; i < (int)FileBrowser::g_folderHistory.size(); i++) {
             const std::string& path = FileBrowser::g_folderHistory[i];

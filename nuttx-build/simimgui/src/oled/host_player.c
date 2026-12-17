@@ -22,6 +22,7 @@
 #include "host_sidstate.h"
 #include "host_audio.h"
 #include "host_engine.h"
+#include "host_sidengine.h"
 #include "host_meta.h"
 
 #include "sid_rsid.h"
@@ -108,8 +109,8 @@ static void publish_subsong_list(const char *path)
 }
 
 static volatile int      s_run;
-static volatile int      s_pending_subsong;   /* -1 = 无 */
-static volatile int      s_file_reload;       /* 1 = 换文件（路径已改好） */
+/* 每次请求只发布一个子曲号。换文件时先改路径，再发布第 0 首。 */
+static volatile LONG     s_pending_subsong = -1;
 static char              s_path[512];
 static HANDLE            s_thread;
 
@@ -350,7 +351,7 @@ static void publish_tune_info(const char *path, int subsong)
     host_sidstate_set_chips(chips, models);
 }
 
-/* 文件列表：和当前这首同一个目录下的全部 .sid（去掉扩展名）。 */
+/* 保留真实文件名和扩展名，使数字命名的文件也能和子曲序号区分。 */
 static void publish_file_list(void)
 {
     static char  paths[256][512];
@@ -364,14 +365,7 @@ static void publish_file_list(void)
 
     for (i = 0; i < n; i++)
     {
-        char  base[64];
-        char *dot;
-
-        path_basename(paths[i], base, sizeof(base));
-        dot = strrchr(base, '.');
-        if (dot != NULL) *dot = 0;
-
-        snprintf(names[i], MSHM_SUB_NAME, "%s", base);
+        path_basename(paths[i], names[i], sizeof(names[i]));
         ptrs[i] = names[i];
     }
 
@@ -407,7 +401,6 @@ static void publish_song_info(const char *path, int subsong)
     host_sidstate_set_song(title, dir,
                            subsong + 1, (int)s_subsong_n,
                            dir_index_of(path), dir_count());
-    host_sidstate_set_time(8 * 60);    /* 东八区；模拟器里直接取 PC 时间 */
 }
 
 /* ---- 5 分钟到点后的换曲 --------------------------------------------
@@ -471,31 +464,43 @@ static void player_advance_track(void)
 }
 
 /* 打开一首并开始出声。子曲变化时整首重开（比 selectSong 干净）。 */
+static volatile LONG hardware_output;
+static SRWLOCK output_lock = SRWLOCK_INIT;
+static int stream_ready;
+
+void host_player_output(int hardware)
+{
+    if (InterlockedExchange(&hardware_output, hardware) != hardware)
+        host_player_reload();
+}
+
+int host_player_packet(unsigned char *dst, int capacity, int *command)
+{
+    int n = 0;
+    *command = 0;
+    AcquireSRWLockExclusive(&output_lock);
+    if (stream_ready && hardware_output && s_run && s_pending_subsong < 0)
+        n = ls_engine_packet(dst, capacity, command);
+    ReleaseSRWLockExclusive(&output_lock);
+    return n;
+}
+
 static void play_loop(void)
 {
-    int subsong = (s_pending_subsong >= 0) ? s_pending_subsong : 0;
-
-    /* **必须立刻消费掉。** host_player_open() 用 s_pending_subsong 把
-     * "从第几首开始"传进来；这里读完不清，下面 100 ms 的轮询
-     * （见 while (s_run) 里的 s_pending_subsong >= 0 分支）就会把它当成
-     * "用户刚要求换子曲"，把刚打开的这首关掉重开一次 ——
-     * 用户看到的现象就是"点一次要播两遍，第一遍只有 0.2 秒"。 */
-    s_pending_subsong = -1;
+    int subsong = (int)InterlockedExchange(&s_pending_subsong, -1);
+    if (subsong < 0) subsong = 0;
 
     for (; s_run; ) {
         char err[256] = { 0 };
         int  adv_file = 0;          /* 1 = 走完最后一个子曲，换文件 */
-        int  reload   = 0;
         int  want_subsong = -1;
 
-        if (s_file_reload) {
-            s_file_reload = 0;
-            subsong = 0;
-        }
-
+        int hardware = (int)hardware_output;
+        ls_engine_output(hardware);
         if (host_engine_open(s_path, subsong, 44100, s_model,
                              err, sizeof err) != 0) {
-            host_sidstate_set_song("(open failed)", err, 1, 1, 1, 1);
+            host_sidstate_set_song(hardware && strstr(err, "1 SID") ? "Hardware: 1 SID only" :
+                                   "(open failed)", err, 1, 1, 1, 1);
             s_playing = 0;
             s_run = 0;
             break;
@@ -518,7 +523,10 @@ static void play_loop(void)
         publish_file_list();
         s_playing = 1;
 
-        if (host_audio_open(s_backend, s_hwnd) != 0)
+        AcquireSRWLockExclusive(&output_lock);
+        stream_ready = hardware;
+        ReleaseSRWLockExclusive(&output_lock);
+        if (!hardware && host_audio_open(s_backend, s_hwnd) != 0)
             fprintf(stderr, "host_audio: backend %d failed, silent\n", s_backend);
 
         host_sidstate_set_progress(0, s_track_len > 0 ? s_track_len
@@ -542,17 +550,8 @@ static void play_loop(void)
 
                 Sleep(100);
 
-                if (s_file_reload) {
-                    s_file_reload = 0;
-                    reload = 1;
-                    break;
-                }
-
-                if (s_pending_subsong >= 0) {
-                    want_subsong = s_pending_subsong;
-                    s_pending_subsong = -1;
-                    break;
-                }
+                want_subsong = (int)InterlockedExchange(&s_pending_subsong, -1);
+                if (want_subsong >= 0) break;
 
                 {
                     /* 判定用毫秒（数据库精度就是毫秒），并且加 0.5 s 尾巴：
@@ -609,6 +608,9 @@ static void play_loop(void)
             }
         }
 
+        AcquireSRWLockExclusive(&output_lock);
+        stream_ready = 0;
+        ReleaseSRWLockExclusive(&output_lock);
         /* 顺序不能反：先停驱动线程，再销毁引擎。 */
         host_audio_close();
 
@@ -631,12 +633,6 @@ static void play_loop(void)
         /* 播完一首 -> 下一个子曲（和手动切子曲走同一条重开路径） */
         if (want_subsong >= 0) {
             subsong = want_subsong;
-            continue;
-        }
-
-        /* 换文件：路径已由 host_player_skip_file() 改好，重开就行 */
-        if (reload) {
-            subsong = 0;
             continue;
         }
 
@@ -684,7 +680,7 @@ int host_player_open(const char *path, int subsong)
 
         if (p && nm && strcmp(p, nm) == 0) { s_builtin_idx = i; break; }
     }
-    s_pending_subsong = subsong;
+    InterlockedExchange(&s_pending_subsong, subsong);
     s_run = 1;
 
     s_thread = (HANDLE)_beginthreadex(NULL, 0, player_thread, NULL, 0, NULL);
@@ -711,7 +707,7 @@ void host_player_next_subsong(int delta)
     if (want < 0) want = s_subsong_n - 1;
     if (want >= s_subsong_n) want = 0;
 
-    s_pending_subsong = want;
+    InterlockedExchange(&s_pending_subsong, want);
 }
 
 /* 板端 nav 环 -> 播放器动作。模拟器里由主循环每帧调一次。 */
@@ -728,9 +724,7 @@ void host_player_reload(void)
 {
     if (!s_run) return;
 
-    /* 只置子曲请求就够了：内层轮询看到它就 break，外层重开一遍。
-     * **不要**动 s_file_reload —— 那条路会把 subsong 强制归零。 */
-    s_pending_subsong = (s_subsong >= 0) ? s_subsong : 0;
+    InterlockedExchange(&s_pending_subsong, s_subsong >= 0 ? s_subsong : 0);
 }
 
 void host_player_skip_file(int delta)
@@ -749,13 +743,8 @@ void host_player_skip_file(int delta)
 
     snprintf(s_path, sizeof(s_path), "%s", paths[i]);
     s_builtin_idx    = -1;
-    s_pending_subsong = 0;
     s_dir_n = n;
-
-    /* 让 play_loop 重开：置一个"换文件"请求。复用 s_pending_subsong
-     * 不够 —— 它只换子曲；这里直接把 s_run 之外的路径改掉，
-     * play_loop 下一轮会重新 open（见下面的 flag）。 */
-    s_file_reload = 1;
+    InterlockedExchange(&s_pending_subsong, 0);
 }
 
 /* 文件列表里按 SW：直接跳到第 idx 首（0 基，按目录扫描顺序）。 */
@@ -771,15 +760,14 @@ void host_player_play_file_at(int idx)
 
     snprintf(s_path, sizeof(s_path), "%s", paths[idx]);
     s_builtin_idx     = -1;
-    s_pending_subsong = 0;
     s_dir_n           = n;
-    s_file_reload     = 1;
+    InterlockedExchange(&s_pending_subsong, 0);
 }
 
 void host_player_play_subsong(int subsong)
 {
     if (subsong < 0) subsong = 0;
-    s_pending_subsong = subsong;
+    InterlockedExchange(&s_pending_subsong, subsong);
 }
 
 void host_player_pump_nav(void)

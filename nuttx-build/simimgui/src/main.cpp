@@ -56,44 +56,59 @@ extern "C" void oled_ui_set_piano_style(int style);
 
 // ===== OLED 面板窗口 =====
 
+#include "mirror/mpy_link.h"
 static bool s_dockLayoutInit = false;
 
-// 窗口内部布局照 chip_window_ym2163.cpp:78-118 的三层结构：
-//   LeftPane(300,0,border) | RightPane
-//     RightPane 上半：Group[ StageArea ] SameLine StatusArea
-//     RightPane 下半：BottomLeft(文件浏览器) | BottomRight(日志 + 历史)
-//
-// LeftPane 是**三块常驻**，不是三选一：
-//   ① Live Mirror  板子的实时画面（HID / 串口）
-//   ② Input / Demo 板上 oled_ui 的输入（旋钮、SW、自走演示开关）
-//   ③ Replay       本地 .bin 事务流回放 + 对拍
-// 之前写成互斥的，结果没连 HID 的时候 MirrorPanel 整个不渲染，
-// Connect 按钮根本点不到 —— 用户反馈"看不到按钮"，就是这个原因。
+// Keep each tool independently collapsible and distribute freed space by weight.
+static void RenderTools() {
+    struct Tool { const char *title; void (*draw)(); int weight; bool open; };
+    static Tool tools[] = {
+        {"文件浏览器", RenderFileBrowserPanel, 5, true},
+        {"历史文件夹", RenderFolderHistoryPanel, 2, true},
+        {"日志", RenderLogPanel, 3, true},
+        {"面板状态", DebugPanels::Render, 3, false},
+    };
+    const float gap = ImGui::GetStyle().ItemSpacing.y;
+    float freeHeight = ImGui::GetContentRegionAvail().y + gap;
+    int weight = 0;
+    for (const auto &tool : tools) {
+        freeHeight -= ImGui::GetFrameHeight() + gap;
+        if (tool.open) {
+            freeHeight -= gap;
+            weight += tool.weight;
+        }
+    }
+    for (auto &tool : tools) {
+        ImGui::SetNextItemOpen(tool.open, ImGuiCond_Always);
+        tool.open = ImGui::CollapsingHeader(tool.title);
+        if (!tool.open) continue;
+        float h = weight ? freeHeight * tool.weight / weight : freeHeight;
+        const float minimum = 4 * ImGui::GetFrameHeight();
+        if (h < minimum) h = minimum;
+        ImGui::BeginChild(tool.title, ImVec2(0, (float)(int)h), false);
+        tool.draw();
+        ImGui::EndChild();
+    }
+}
+
 static void RenderOledWindow() {
     ImGui::SetNextWindowSize(ImVec2(900, 620), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowDockID(ImGui::GetID("MainDockSpace"), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("OLED Simulator")) { ImGui::End(); return; }
 
-    /* ===== 模式条：窗口最顶上，两个按钮二选一 =====
-     *
-     * 这是唯一的模式入口。屏幕上显示谁、按键发给谁，全由这一排决定
-     * （core/app_mode.h）。左栏那些折叠块只负责"模式内的操作"。 */
-    AppMode::RenderBar();
-
-    ImGui::BeginChild("LeftPane", ImVec2(320, 0), true);
-
-    /* 左栏顺序按"多久用一次"排，不按功能编号。
-     *
-     * 原来四块是 (1)投屏 (2)按键 (3)显示/音频 (4)Replay —— 投屏排第一，
-     * 可模拟模式下它只有一句"不碰板子"，占着最显眼的位置。用户 2026-12-11：
-     * "左侧边栏要整理一下，有的选项比较乱，而且没什么用。"
-     *
-     * 现在：
-     *   音频 / 显示   选核心、选芯片、选钢琴 —— 每次听都要用，排第一
-     *   按键          旋钮 / SW
-     *   回放          只有载入 .bin 才默认展开
-     *   投屏状态      只有投屏模式才默认展开
-     */
+    const ImVec2 room = ImGui::GetContentRegionAvail();
+    const float usable = room.x - 2 * ImGui::GetStyle().ItemSpacing.x;
+    // Spend extra space on the sidebars only after the square display fits.
+    float rails = usable - room.y;
+    if (rails < 680) rails = 680;
+    if (rails > 980) rails = 980;
+    if (rails > usable * 0.61f) rails = usable * 0.61f;
+    const float left = (float)(int)(rails * 0.45f);
+    const float center = (float)(int)(usable - rails);
+    ImGui::BeginChild("LeftPane", ImVec2(left, 0), true);
+    if (ImGui::CollapsingHeader("连接模式", ImGuiTreeNodeFlags_DefaultOpen))
+        AppMode::RenderBar();
+    ImGui::Spacing();
     if (ImGui::CollapsingHeader("音频 / 显示", ImGuiTreeNodeFlags_DefaultOpen)) {
         OledPanel::RenderOptions();
     }
@@ -109,7 +124,7 @@ static void RenderOledWindow() {
             ReplayPanel::Render();
         } else {
             ImGui::TextDisabled("没有载入 .bin。");
-            ImGui::TextWrapped("右下文件浏览器里点一个 .bin，"
+            ImGui::TextWrapped("右侧文件浏览器里点一个 .bin，"
                                "或者把它拖到这个窗口上。");
             ImGui::Spacing();
             if (ImGui::Button("载入内置 DEMO.BIN", ImVec2(-1, 0))) {
@@ -129,56 +144,10 @@ static void RenderOledWindow() {
 
     ImGui::SameLine();
 
-    // ---- Right pane ----
-    ImGui::BeginChild("RightPane", ImVec2(0, 0), false);
-
-    /* 舞台尺寸。
-     *
-     * 两条硬约束，按用户要求：
-     *   1. **舞台宽度必须撑满** —— 它下面的文件浏览器 / Log 和它左边缘
-     *      对齐，宽度一收，右栏下半截就错开了。
-     *   2. **画面下面不能留空** —— 容器高度必须是 128*整数倍 + 内边距。
-     *
-     * 所以高度按"宽度允许的整数倍"来定，而不是反过来。宽度给了几倍，
-     * 容器就有多高，画面刚好填满。
-     */
-    float rightAvail      = ImGui::GetContentRegionAvail().y;
-    float statusAreaWidth = 560;
-    float stageMaxW       = ImGui::GetContentRegionAvail().x - statusAreaWidth;
-
-    /* 倍数取宽、高两个上限里小的那个：
-     *   宽度给 7 倍但高度只够 4 倍 → 用 4 倍，容器高度按 4 倍算，
-     *   于是画面上下**刚好填满**，不会在底部留一条空带。
-     *
-     * 容器宽度**始终是 stageMaxW（撑满）**，不能缩 —— 它下面的文件浏览器
-     * 和 Log 是从这里开始向下排的，宽度一收右栏下半截就错位了。屏幕在
-     * 容器里水平居中（DrawPanel 自己做的），所以看起来仍然居中。
-     *
-     * 高度上限留 170 px 给下半截（文件浏览器 / 日志）。 */
-    float hLimit = rightAvail - 170.f;
-    if (hLimit < 128.f + 16.f) hLimit = 128.f + 16.f;
-
-    int scW = (int)((stageMaxW - 16.f) / 128.f);
-    int scH = (int)((hLimit     - 16.f) / 128.f);
-
-    int sc = scW < scH ? scW : scH;
-    if (sc < 1)  sc = 1;
-    if (sc > 10) sc = 10;
-
-    float topSectionHeight = 128.f * (float)sc + 16.f;
-    float stageW           = stageMaxW;
-
-    /* 上半整体成组，才能和右边状态区同一行（SameLine）；下面那排再另起 */
-    ImGui::BeginGroup();
-
-    /* 舞台 = 一整块屏幕区域。
-     *
-     * **旋钮和 SW 没有独立图标了**（用户要求）：鼠标落在屏幕上时
-     *   滚轮        = 旋钮转一格
-     *   左键/右键    = SW（按住 = 电平 1）
-     * 交互在 ScreenInput::Update() 里，这里只负责把屏幕画出来、
-     * 再把它的矩形交给它做命中判定。 */
-    ImGui::BeginChild("StageArea", ImVec2(stageW, topSectionHeight), true);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::BeginChild("StageArea", ImVec2(center, 0), false,
+                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar();
     OledPanel::Render();
     {
         ImVec2 mn, mx;
@@ -187,30 +156,15 @@ static void RenderOledWindow() {
         }
     }
     ImGui::EndChild();
-    ImGui::EndGroup();
-
     ImGui::SameLine();
-
-    ImGui::BeginChild("StatusArea", ImVec2(statusAreaWidth - 10, topSectionHeight), true);
-    DebugPanels::Render();
+    ImGui::BeginChild("RightPane", ImVec2(0, 0), true);
+    RenderTools();
     ImGui::EndChild();
-    // 下半：文件浏览器 | 日志 + 历史文件夹
-    ImGui::BeginChild("BottomLeft", ImVec2(ImGui::GetContentRegionAvail().x * 0.5f, 0), true);
-    RenderFileBrowserPanel();
-    ImGui::EndChild();
-
-    ImGui::SameLine();
-
-    ImGui::BeginChild("BottomRight", ImVec2(0, 0), true);
-    RenderLogPanel();
-    RenderFolderHistoryPanel();
-    ImGui::EndChild();
-
-    ImGui::EndChild();   // RightPane
     ImGui::End();
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
+    host_sidstate_init();
     (void)hInstance; (void)hPrevInstance; (void)nCmdShow;
     (void)lpCmdLine;
 
@@ -441,29 +395,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         }
     }
 
-    /* --play=<path>：启动就打开一首 .sid 播放（libsidplayfp 驱动）。
-     * 自检/给用户看都靠它 —— 不带这个参数时 Status 页画的是"没数据"的
-     * 退化形态（钢琴全未按、曲名是固定串）。 */
-    if (lpCmdLine) {
-        const char *p = strstr(lpCmdLine, "--play=");
-        if (p) {
-            char path[512];
-            int n = 0;
-            p += 7;
-            if (*p == '"') p++;
-            while (*p && *p != '"' && *p != ' ' && n < (int)sizeof(path) - 1)
-                path[n++] = *p++;
-            path[n] = '\0';
-            if (n > 0) {
-                if (host_player_open(path, 0) == 0) {
-                    LogPanel::Add("play: %s", path);
-                } else {
-                    LogPanel::Add("play failed: %s", path);
-                }
-            }
-        }
-    }
-
     /* --status：开局直接进 Status（播放器）页。
      * 自检要验钢琴/音量条时用，省得还要先转一格再按一下。 */
     int gotoStatus = (lpCmdLine && strstr(lpCmdLine, "--status")) ? 1 : 0;
@@ -555,9 +486,37 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     /* --hid：启动就进投屏模式（等价于点顶部那个按钮）。
      * 这是给自检/调试用的，正常使用直接点按钮。
      * 连不上就留在模拟模式并写一行日志，不弹窗、不影响本机模拟。 */
-    if (lpCmdLine && strstr(lpCmdLine, "--hid")) {
+    if (lpCmdLine && strstr(lpCmdLine, "--mpy=COM")) {
+        int port = atoi(strstr(lpCmdLine, "--mpy=COM") + 9);
+        if (port > 0 && port < 10000) MpyLink::Select(port);
+    }
+    if (MpyLink::Selected() || (lpCmdLine && strstr(lpCmdLine, "--hid"))) {
         if (!AppMode::SwitchTo(AppMode::MODE_MIRROR)) {
             LogPanel::Add("--hid: 连不上板子，留在模拟模式");
+        }
+    }
+
+    // Negotiate MPY output before opening the audio engine.
+    /* --play=<path>：启动就打开一首 .sid 播放（libsidplayfp 驱动）。
+     * 自检/给用户看都靠它 —— 不带这个参数时 Status 页画的是"没数据"的
+     * 退化形态（钢琴全未按、曲名是固定串）。 */
+    if (lpCmdLine) {
+        const char *p = strstr(lpCmdLine, "--play=");
+        if (p) {
+            char path[512];
+            int n = 0;
+            p += 7;
+            if (*p == '"') p++;
+            while (*p && *p != '"' && *p != ' ' && n < (int)sizeof(path) - 1)
+                path[n++] = *p++;
+            path[n] = '\0';
+            if (n > 0) {
+                if (host_player_open(path, 0) == 0) {
+                    LogPanel::Add("play: %s", path);
+                } else {
+                    LogPanel::Add("play failed: %s", path);
+                }
+            }
         }
     }
 
@@ -586,6 +545,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     bool done = false;
     DWORD tStart = GetTickCount();
     while (!done) {
+        if (!MpyLink::Active()) host_sidstate_sync_time();
         MSG msg;
         while (PeekMessage(&msg, nullptr, 0U, 0U, PM_REMOVE)) {
             TranslateMessage(&msg);
@@ -636,7 +596,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
         // 实时镜像：HID 优先（更快且不用开第二路 CDC），串口兜底
         if (MirrorHid::IsOpen()) {
-            MirrorHid::Poll();
+            if (MirrorHid::Poll() < 0) {
+                AppMode::SwitchTo(AppMode::MODE_SIM);
+                LogPanel::Add("MicroPython 串口断开，已切回本机模拟");
+            }
         } else if (MirrorClient::IsOpen()) {
             MirrorClient::Poll();
         }
@@ -705,8 +668,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
          * 主菜单是"轮播 + OK 进入"，光转不按只是把光标挪到 Status 上，
          * 页面不会换 —— 所以这里必须补一次短按（电平 1 -> 0，release 判 OK）。 */
         if (gotoStatus == 1 && (int)(GetTickCount() - tStart) > 3500) {
-            host_enc_post_steps(1);
-            gotoStatus = 2;
+            if (MpyLink::Active()) {
+                MpyLink::RequestPlayer();
+                gotoStatus = 0;
+            } else {
+                host_enc_post_steps(1);
+                gotoStatus = 2;
+            }
         } else if (gotoStatus == 2 && (int)(GetTickCount() - tStart) > 4200) {
             host_enc_set_sw(1);
             gotoStatus = 3;
@@ -719,6 +687,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         if (reqPlayerAt > 0 && (int)(GetTickCount() - tStart) >= reqPlayerAt * 1000) {
             reqPlayerAt = 0;
             host_sidstate_request_player();
+            MpyLink::RequestPlayer();
             LogPanel::Add("ui_req: request player page");
         }
 
@@ -726,8 +695,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         if (stepsAt > 0 && (int)(GetTickCount() - tStart) >= stepsAt * 1000) {
             stepsAt = 0;
             for (int i = 0; i < stepsN; i++) {
-                host_enc_post_steps(1);
-                Sleep(120);
+                if (MpyLink::Active()) MirrorHid::SendKey(1);
+                else { host_enc_post_steps(1); Sleep(120); }
             }
             LogPanel::Add("steps: posted %d", stepsN);
         }
@@ -738,12 +707,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             /* **必须压在 400 ms 以内**：LUMEN 的 3 键布局在松开时按按住
              * 时长判档，>= LM_KEY3_BACK_MS(400) 就变成 BACK（会退页），
              * >= 1200 直接回主页。所以"按住 SW 再转"只能用短按窗口。 */
-            host_enc_set_sw(1);
+            if (MpyLink::Active()) MirrorHid::SendSw(1);
+            else host_enc_set_sw(1);
             for (int i = 0; i < holdN; i++) {
-                host_enc_post_steps(1);
-                Sleep(60);
+                if (MpyLink::Active()) MirrorHid::SendKey(1);
+                else { host_enc_post_steps(1); Sleep(60); }
             }
-            host_enc_set_sw(0);
+            if (MpyLink::Active()) MirrorHid::SendSw(0);
+            else host_enc_set_sw(0);
             LogPanel::Add("holdsteps: posted %d while SW held", holdN);
         }
 
@@ -828,7 +799,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         HRESULT hr = g_pSwapChain->Present(1, 0);
         g_SwapChainOccluded = (hr == DXGI_STATUS_OCCLUDED);
 
-        Sleep(16);
+        if (!MpyLink::Active() && !host_player_is_playing()) Sleep(16);
     }
 
     ImGui_ImplDX11_Shutdown();
